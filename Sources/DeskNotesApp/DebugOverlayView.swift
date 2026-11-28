@@ -37,18 +37,6 @@ struct DebugOverlayView: View {
 
     // MARK: Hands
 
-    /// Bone segments: wrist to each finger base, along each finger, and across the knuckles.
-    static let bones: [(HandJoint, HandJoint)] = {
-        var b: [(HandJoint, HandJoint)] = []
-        for finger in Finger.allCases {
-            let j = finger.joints
-            b.append((.wrist, j[0]))
-            for k in 1..<j.count { b.append((j[k - 1], j[k])) }
-        }
-        b += [(.indexMCP, .middleMCP), (.middleMCP, .ringMCP), (.ringMCP, .littleMCP)]
-        return b
-    }()
-
     /// Overlay color for a hand role.
     static func color(for role: HandRole?) -> Color {
         switch role {
@@ -60,11 +48,7 @@ struct DebugOverlayView: View {
 
     /// Short label for a hand role.
     static func label(for role: HandRole?) -> String {
-        switch role {
-        case .penGrip: "pen"
-        case .pointing(let fingers): "point ×\(fingers.count)"
-        case .idle, nil: "idle"
-        }
+        HandSkeleton.roleLabel(role)
     }
 
     private func view(_ p: Vec2, _ size: CGSize) -> CGPoint {
@@ -76,21 +60,19 @@ struct DebugOverlayView: View {
             let role = i < snapshot.output.roles.count ? snapshot.output.roles[i] : nil
             let color = Self.color(for: role)
             var bones = Path()
-            for (a, b) in Self.bones {
-                guard let pa = hand.point(a), let pb = hand.point(b) else { continue }
-                bones.move(to: view(pa, size))
-                bones.addLine(to: view(pb, size))
+            for segment in HandSkeleton.drawableBones(hand) {
+                bones.move(to: view(segment.from, size))
+                bones.addLine(to: view(segment.to, size))
             }
             ctx.stroke(bones, with: .color(color.opacity(0.8)), lineWidth: 1.5)
-            for joint in HandJoint.allCases {
-                guard let p = hand.point(joint) else { continue }
+            for (joint, p) in HandSkeleton.drawableJoints(hand) {
                 let v = view(p, size)
                 let r: CGFloat = joint == .wrist ? 3 : 2
                 ctx.fill(
                     Path(ellipseIn: CGRect(x: v.x - r, y: v.y - r, width: 2 * r, height: 2 * r)), with: .color(color))
             }
-            if let wrist = hand.point(.wrist) {
-                let v = view(wrist, size)
+            if let anchor = HandSkeleton.labelAnchor(hand) {
+                let v = view(anchor, size)
                 ctx.draw(
                     Text(Self.label(for: role)).font(.system(size: 9, weight: .semibold)).foregroundColor(color),
                     at: CGPoint(x: v.x, y: v.y + 10))
