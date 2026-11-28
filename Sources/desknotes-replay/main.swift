@@ -9,6 +9,7 @@ do {
     case .bench: runBenchCommand(options)
     case .record: try runRecordCommand(options)
     case .live: try runLiveCommand(options)
+    case .label: try runLabelCommand(options)
     }
 } catch let error as UsageError {
     FileHandle.standardError.write(Data("error: \(error.message)\n\(ReplayOptions.usage)\n".utf8))

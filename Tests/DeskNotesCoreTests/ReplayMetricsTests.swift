@@ -85,3 +85,46 @@ import Testing
         #expect(abs(totals.zoom - expectedZoom) < 1e-9)
     }
 }
+
+@Suite struct ReplayMetricsLabelTests {
+    @Test func toleranceScoreAcceptsNearbyFrames() {
+        let truth = [false, false, true, true, true, false, false, false]
+        let predicted = [false, false, false, true, true, true, false, true]
+        let exact = ReplayMetrics.toleranceScore(predicted: predicted, truth: truth, tolerance: 0)
+        let loose = ReplayMetrics.toleranceScore(predicted: predicted, truth: truth, tolerance: 1)
+        let half: Double = 0.5
+        let twoThirds: Double = 2.0 / 3.0
+        #expect(abs(exact.precision - half) < 1e-9)
+        #expect(abs(exact.recall - twoThirds) < 1e-9)
+        let looseP: Double = 0.75
+        #expect(abs(loose.precision - looseP) < 1e-9)
+        #expect(loose.recall == 1)
+    }
+
+    @Test func toleranceScoreMatchesConfusionAtZero() {
+        let truth = [true, false, true, true, false]
+        let predicted = [true, true, false, true, false]
+        let c = ReplayMetrics.confusion(predicted: predicted, truth: truth)
+        let s = ReplayMetrics.toleranceScore(predicted: predicted, truth: truth, tolerance: 0)
+        #expect(abs(s.f1 - c.f1) < 1e-12)
+        let empty = ReplayMetrics.toleranceScore(predicted: [], truth: [], tolerance: 2)
+        #expect(empty.f1 == 0)
+    }
+
+    @Test func labelTipErrorsUseNearestLabelInWindow() {
+        let predicted: [Vec2?] = [Vec2(0, 0), Vec2(10, 0), nil, Vec2(30, 0)]
+        let down = [true, true, true, false]
+        let labels: [Vec2?] = [nil, Vec2(13, 4), Vec2(20, 0), Vec2(30, 0)]
+        let exact = ReplayMetrics.labelTipErrors(predicted: predicted, down: down, labels: labels, tolerance: 0)
+        #expect(exact == [5])
+        let loose = ReplayMetrics.labelTipErrors(predicted: predicted, down: down, labels: labels, tolerance: 1)
+        let first: Double = Vec2(13, 4).length
+        #expect(loose == [first, 5])
+    }
+
+    @Test func nearestFramesSnapsWithinHalfAFrame() {
+        let ts: [Double] = [10, 10.1, 10.2, 10.3]
+        let frames = ReplayMetrics.nearestFrames([10.04, 10.16, 10.31, 10.5, 9.0], timestamps: ts)
+        #expect(frames == [0, 2, 3, nil, nil])
+    }
+}

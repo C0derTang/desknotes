@@ -151,6 +151,75 @@ public enum ReplayMetrics {
         timestamps.map { t in intervals.contains { t >= $0.start && t <= $0.end } }
     }
 
+    /// Frame-level precision / recall / F1 where a frame matches when the other sequence is positive within
+    /// ±`tolerance` frames (ground truth from ink onset lags the touch by a frame or two); 0 tolerance is the plain
+    /// confusion.
+    public struct ToleranceScore: Sendable, Equatable {
+        public var precision: Double
+        public var recall: Double
+        public var f1: Double
+    }
+
+    /// Scores `predicted` against `truth` with a ±`tolerance` frame window (sequences are compared over their
+    /// common length).
+    public static func toleranceScore(predicted: [Bool], truth: [Bool], tolerance: Int) -> ToleranceScore {
+        let n = min(predicted.count, truth.count)
+        let k = max(tolerance, 0)
+        func near(_ flags: [Bool], _ i: Int) -> Bool {
+            (max(0, i - k)...min(n - 1, i + k)).contains { flags[$0] }
+        }
+        var hitP = 0
+        var predictedCount = 0
+        var hitT = 0
+        var truthCount = 0
+        for i in 0..<n {
+            if predicted[i] {
+                predictedCount += 1
+                if near(truth, i) { hitP += 1 }
+            }
+            if truth[i] {
+                truthCount += 1
+                if near(predicted, i) { hitT += 1 }
+            }
+        }
+        let p = predictedCount == 0 ? 0 : Double(hitP) / Double(predictedCount)
+        let r = truthCount == 0 ? 0 : Double(hitT) / Double(truthCount)
+        return ToleranceScore(precision: p, recall: r, f1: p + r == 0 ? 0 : 2 * p * r / (p + r))
+    }
+
+    /// Tip errors against labels: for every frame where `predicted[i]` exists and `down[i]`, the distance to the
+    /// nearest label tip within ±`tolerance` frames (frames without one are skipped). Same units as the inputs.
+    public static func labelTipErrors(predicted: [Vec2?], down: [Bool], labels: [Vec2?], tolerance: Int) -> [Double] {
+        let n = min(predicted.count, down.count, labels.count)
+        let k = max(tolerance, 0)
+        var errors: [Double] = []
+        for i in 0..<n where down[i] {
+            guard let p = predicted[i] else { continue }
+            let near = (max(0, i - k)...min(n - 1, i + k)).compactMap { labels[$0]?.distance(to: p) }
+            if let best = near.min() { errors.append(best) }
+        }
+        return errors
+    }
+
+    /// Index of the frame whose timestamp is nearest to each of `times`, or nil when it is farther than half the
+    /// median frame interval. `timestamps` must be sorted.
+    public static func nearestFrames(_ times: [Double], timestamps: [Double]) -> [Int?] {
+        guard !timestamps.isEmpty else { return times.map { _ in nil } }
+        let steps = zip(timestamps.dropFirst(), timestamps).map { $0 - $1 }
+        let half = 0.5 * (percentile(steps, 0.5) ?? .infinity) + 1e-9
+        return times.map { t in
+            var lo = 0
+            var hi = timestamps.count - 1
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if timestamps[mid] < t { lo = mid + 1 } else { hi = mid }
+            }
+            let candidates = [lo - 1, lo].filter { $0 >= 0 && $0 < timestamps.count }
+            let best = candidates.min { abs(timestamps[$0] - t) < abs(timestamps[$1] - t) }!
+            return abs(timestamps[best] - t) <= half ? best : nil
+        }
+    }
+
     /// Sum of pan deltas and product of zoom scales over `events`.
     public static func navigationTotals(_ events: [NavigationEvent]) -> (pan: Vec2, zoom: Double) {
         var pan = Vec2.zero
