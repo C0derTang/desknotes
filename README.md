@@ -46,11 +46,11 @@ macOS asks for camera access the first time the app starts capture. If you deny 
 | Pen tip pressed on the desk | Draw ink |
 | One finger on the desk | Pan the canvas |
 | Two fingers on the desk | Pinch to zoom |
-| Mouse or trackpad on the canvas | Draw (fallback input) |
+| Mouse or trackpad on the canvas | Draw with the mouse; two-finger trackpad scroll pans and pinch zooms |
 
 Toolbar controls:
 
-- **Colors**: Black, Blue, Red, Green (the three-dot palette).
+- **Colors**: Black, Blue, Red, Green.
 - **Pen width**: slider, 1–12 pt.
 - **Undo / Redo**, **Clear** (removes all strokes).
 - **Fit to Content**: zoom and pan so every stroke is visible.
@@ -120,7 +120,7 @@ Under **Camera → Frame rate**:
 - **Auto (brighter)**: the camera chooses its exposure. In low light it can drop to about 15 fps. Use it
   when the image is too dark to track, accepting less precise tracking.
 
-Changing this setting restarts tracking and ends any stroke in progress.
+The change takes effect immediately; capture is not restarted.
 
 ## Recording for bug reports
 
@@ -161,7 +161,7 @@ swift run desknotes-replay live --seconds 10 [--camera <name>] [--calibration <j
 | **Camera not found** | Check the **Device** picker, press **Refresh Devices**, and confirm the MacBook camera or iPhone Continuity Camera is connected. |
 | **Camera is in use by another app** (FaceTime, Zoom, Photo Booth, and others) or the status says **Camera interrupted** | Quit the other app, then click **Retry** in the Inspector. |
 | **Camera disconnected** | Reconnect it, then click **Retry**, or pick another device. The app does not restart on its own after a disconnect. |
-| **Camera access is denied** | Allow DeskNotes in **System Settings › Privacy & Security › Camera**, then click **Retry** or restart the app. |
+| **Camera access is denied** | Allow DeskNotes in **System Settings › Privacy & Security › Camera**, then restart DeskNotes. |
 | **Nothing is drawn after launch** | Confirm the camera status reads **Tracking**, the desk is calibrated, and the pen tip is inside the desk area. |
 
 If a problem persists, attach a recording (see above) and the app version to your issue.
