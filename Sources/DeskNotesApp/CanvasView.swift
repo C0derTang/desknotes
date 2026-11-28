@@ -118,11 +118,30 @@ struct HoverCursorView: View {
 
     var body: some View {
         Canvas { ctx, _ in
-            guard let h = hover.point else { return }
+            let color = CanvasRenderer.color(model.penColor)
             let r = max(model.penWidth * model.viewport.scale / 2, 2) + 1
-            let rect = CGRect(x: h.x - r, y: h.y - r, width: 2 * r, height: 2 * r)
-            ctx.stroke(
-                Path(ellipseIn: rect), with: .color(CanvasRenderer.color(model.penColor).opacity(0.7)), lineWidth: 1)
+            if let h = hover.point {
+                let rect = CGRect(x: h.x - r, y: h.y - r, width: 2 * r, height: 2 * r)
+                ctx.stroke(Path(ellipseIn: rect), with: .color(color.opacity(0.7)), lineWidth: 1)
+            }
+            // Tracked pen: solid dot while inking, crosshair ring while hovering.
+            if let pen = hover.pen {
+                let p = pen.point
+                if pen.isDown {
+                    let rect = CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)
+                    ctx.fill(Path(ellipseIn: rect), with: .color(color))
+                } else {
+                    let ring = r + 5
+                    let rect = CGRect(x: p.x - ring, y: p.y - ring, width: 2 * ring, height: 2 * ring)
+                    ctx.stroke(Path(ellipseIn: rect), with: .color(color.opacity(0.6)), lineWidth: 1.5)
+                    var cross = Path()
+                    cross.move(to: CGPoint(x: p.x - 3, y: p.y))
+                    cross.addLine(to: CGPoint(x: p.x + 3, y: p.y))
+                    cross.move(to: CGPoint(x: p.x, y: p.y - 3))
+                    cross.addLine(to: CGPoint(x: p.x, y: p.y + 3))
+                    ctx.stroke(cross, with: .color(color.opacity(0.6)), lineWidth: 1)
+                }
+            }
         }
     }
 }
