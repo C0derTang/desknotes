@@ -30,7 +30,8 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         public var detectHands: Bool = true
         public var maxHands: Int = 2
         /// Ask the capture output to scale to `analysisWidth` in hardware (preview frames are then that size too).
-        public var hardwareScaling: Bool = true
+        /// Off by default: Vision on the full-res buffer is cheaper end to end and its landmark accuracy is unproven at 960.
+        public var hardwareScaling: Bool = false
         public init() {}
     }
 
@@ -44,6 +45,7 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
     private var frameHandler: (@Sendable (FrameInput) -> Void)?
     private var timedHandler: (@Sendable (FrameInput, CaptureTiming) -> Void)?
     private var previewHandler: (@Sendable (CVPixelBuffer, TimeInterval) -> Void)?
+    private var activeCameraID: String?
     private var input: AVCaptureDeviceInput?
     private var output: AVCaptureVideoDataOutput?
 
@@ -59,7 +61,7 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         set { lock.withLock { timedHandler = newValue } }
     }
 
-    /// Called on the capture queue with the preview pixel buffer (analysis-sized when `hardwareScaling`; nil skips).
+    /// Called on the capture queue with the camera pixel buffer, no extra work (full-res unless `hardwareScaling`).
     public var onPreviewFrame: (@Sendable (CVPixelBuffer, TimeInterval) -> Void)? {
         get { lock.withLock { previewHandler } }
         set { lock.withLock { previewHandler = newValue } }
@@ -74,10 +76,26 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
     /// Whether capture has been started and not stopped.
     public var isRunning: Bool { lock.withLock { wantsRunning } }
 
+    /// What `start(cameraID:)` must do given the current state.
+    public enum StartAction: Sendable, Equatable {
+        /// Already running on the requested camera.
+        case none
+        /// Not running: configure and start.
+        case start
+        /// Running on a different camera: stop, reconfigure, start.
+        case reconfigure
+    }
+
+    /// Pure decision logic for `start(cameraID:)`; `requestedID` is the resolved device ID.
+    public static func startAction(running: Bool, activeCameraID: String?, requestedID: String) -> StartAction {
+        guard running else { return .start }
+        return activeCameraID == requestedID ? .none : .reconfigure
+    }
+
     /// Starts capture. `cameraID` nil = first Desk View camera (falls back to the first video device).
+    /// Calling it while running on a different camera switches cameras; the same camera is a no-op.
     public func start(cameraID: String?) throws {
         try sessionQueue.sync {
-            guard !lock.withLock({ wantsRunning }) else { return }
             let device: AVCaptureDevice
             if let cameraID {
                 guard let d = AVCaptureDevice(uniqueID: cameraID) else { throw DeskCameraError.noCamera }
@@ -87,6 +105,10 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
                 else { throw DeskCameraError.noCamera }
                 device = d
             }
+            let action = Self.startAction(
+                running: lock.withLock { wantsRunning }, activeCameraID: activeCameraID, requestedID: device.uniqueID)
+            if action == .none { return }
+            if action == .reconfigure { session.stopRunning() }
             session.beginConfiguration()
             do {
                 try configureSession(with: device)
@@ -95,6 +117,7 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
                 throw error
             }
             session.commitConfiguration()
+            activeCameraID = device.uniqueID
             lock.withLock { wantsRunning = true }
             sessionQueue.async { [session] in session.startRunning() }
         }
@@ -141,6 +164,7 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
     public func stop() {
         sessionQueue.async { [self] in
             lock.withLock { wantsRunning = false }
+            activeCameraID = nil
             session.stopRunning()
         }
     }

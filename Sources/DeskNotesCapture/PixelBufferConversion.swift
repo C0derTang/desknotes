@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import CoreImage
 import CoreVideo
@@ -18,6 +19,11 @@ public enum PixelBufferConversion {
             return copyBGRA(pixelBuffer)
         }
         let height = max(1, Int((Double(srcH) * Double(width) / Double(srcW)).rounded()))
+        if CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+            let scaled = vImageDownscale(pixelBuffer, width: width, height: height)
+        {
+            return scaled
+        }
         let scale = Double(width) / Double(srcW)
         let yScale = Double(height) / Double(srcH)
         let image = CIImage(cvPixelBuffer: pixelBuffer)
@@ -30,6 +36,28 @@ public enum PixelBufferConversion {
                 format: .BGRA8, colorSpace: CGColorSpaceCreateDeviceRGB())
         }
         return BGRAImage(width: width, height: height, pixels: pixels)
+    }
+
+    /// vImage scale of a 32BGRA buffer straight into the output array (no intermediate copy).
+    static func vImageDownscale(_ pixelBuffer: CVPixelBuffer, width: Int, height: Int) -> BGRAImage? {
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess,
+            let base = CVPixelBufferGetBaseAddress(pixelBuffer)
+        else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        var src = vImage_Buffer(
+            data: base, height: vImagePixelCount(CVPixelBufferGetHeight(pixelBuffer)),
+            width: vImagePixelCount(CVPixelBufferGetWidth(pixelBuffer)),
+            rowBytes: CVPixelBufferGetBytesPerRow(pixelBuffer))
+        var ok = true
+        let pixels = [UInt8](unsafeUninitializedCapacity: width * height * 4) { buf, count in
+            var dst = vImage_Buffer(
+                data: buf.baseAddress, height: vImagePixelCount(height), width: vImagePixelCount(width),
+                rowBytes: width * 4)
+            let err = vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags))
+            ok = err == kvImageNoError
+            count = ok ? width * height * 4 : 0
+        }
+        return ok ? BGRAImage(width: width, height: height, pixels: pixels) : nil
     }
 
     /// Row-by-row copy of a 32BGRA buffer (no scaling), honoring the buffer's row stride.

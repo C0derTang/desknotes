@@ -66,3 +66,25 @@ private final class TimedBox: @unchecked Sendable {
         #expect(item.1.cameraDelay > 0)
     }
 }
+
+@Suite struct StartActionTests {
+    @Test func notRunningStarts() {
+        let a = DeskCameraSession.startAction(running: false, activeCameraID: nil, requestedID: "A")
+        #expect(a == .start)
+    }
+
+    @Test func sameCameraIsNoOp() {
+        let a = DeskCameraSession.startAction(running: true, activeCameraID: "A", requestedID: "A")
+        #expect(a == .none)
+    }
+
+    @Test func differentCameraReconfigures() {
+        let a = DeskCameraSession.startAction(running: true, activeCameraID: "A", requestedID: "B")
+        #expect(a == .reconfigure)
+    }
+
+    @Test func staleActiveIDAfterStopStarts() {
+        let a = DeskCameraSession.startAction(running: false, activeCameraID: "A", requestedID: "B")
+        #expect(a == .start)
+    }
+}
