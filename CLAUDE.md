@@ -74,6 +74,8 @@ Need a contract change? Stop and flag it to master in the PR notes instead of ed
 - Tests use **Swift Testing** (`import Testing`, `@Suite`, `@Test`, `#expect`). Put them in
   `Tests/<Target>Tests/<Name>Tests.swift`. Tests that need camera hardware or permission must be skipped when
   unavailable (never fail CI because there is no camera).
+- CI runs an older Swift than local Xcode: keep `#expect(...)` expressions simple — hoist mixed-literal arithmetic
+  (`10 + 2.0 / 30`) into typed locals, or the CI type-checker times out.
 - Image-analysis code must be tested against `DeskNotesTestSupport` synthetic scenes with explicit accuracy
   thresholds (e.g. tip error < 4 px at 960×720), not just "does not crash".
 

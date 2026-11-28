@@ -53,6 +53,12 @@ public enum HandRole: Sendable, Equatable {
 public protocol HandRoleClassifying {
     /// Returns one role per entry of `frame.hands`, same order. Implementations may keep temporal state.
     mutating func classify(_ frame: FrameInput) -> [HandRole]
+    /// Forget temporal state (hand tracks, hysteresis).
+    mutating func reset()
+}
+
+extension HandRoleClassifying {
+    public mutating func reset() {}
 }
 
 // MARK: - Pen tip
@@ -90,6 +96,12 @@ public protocol PenTipDetecting {
     /// `handIndex` = index into `frame.hands` of the pen-grip hand, or nil when no grip hand was classified
     /// (detectors that do not need a hand, like color-marker tracking, still run).
     mutating func detect(_ frame: FrameInput, handIndex: Int?) -> PenTipEstimate?
+    /// Forget temporal state (priors, recent pen lengths).
+    mutating func reset()
+}
+
+extension PenTipDetecting {
+    public mutating func reset() {}
 }
 
 // MARK: - Contact (pen down)

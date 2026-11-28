@@ -1,0 +1,62 @@
+import CoreGraphics
+import CoreImage
+import CoreVideo
+import DeskNotesCore
+
+/// Conversions between camera pixel buffers, `CGImage`, and Core's `BGRAImage`.
+public enum PixelBufferConversion {
+    private static let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private static let bitmapInfo =
+        CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+
+    /// Downscale a BGRA/420 buffer to `width` (keeping aspect) and copy into a BGRAImage.
+    public static func bgraImage(from pixelBuffer: CVPixelBuffer, width: Int) -> BGRAImage? {
+        let srcW = CVPixelBufferGetWidth(pixelBuffer)
+        let srcH = CVPixelBufferGetHeight(pixelBuffer)
+        guard srcW > 0, srcH > 0, width > 0 else { return nil }
+        let height = max(1, Int((Double(srcH) * Double(width) / Double(srcW)).rounded()))
+        let scale = Double(width) / Double(srcW)
+        let yScale = Double(height) / Double(srcH)
+        let image = CIImage(cvPixelBuffer: pixelBuffer)
+            .transformed(by: CGAffineTransform(scaleX: scale, y: yScale))
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        pixels.withUnsafeMutableBytes { buf in
+            ciContext.render(
+                image, toBitmap: buf.baseAddress!, rowBytes: width * 4,
+                bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                format: .BGRA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        }
+        return BGRAImage(width: width, height: height, pixels: pixels)
+    }
+
+    /// Wrap a `BGRAImage` as an opaque `CGImage` (pixels are copied).
+    public static func cgImage(from image: BGRAImage) -> CGImage? {
+        let data = Data(image.pixels) as CFData
+        guard let provider = CGDataProvider(data: data) else { return nil }
+        return CGImage(
+            width: image.width, height: image.height, bitsPerComponent: 8, bitsPerPixel: 32,
+            bytesPerRow: image.width * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo), provider: provider, decode: nil,
+            shouldInterpolate: true, intent: .defaultIntent)
+    }
+
+    /// Draw a `CGImage` into a `BGRAImage`, optionally resizing to `width` (keeping aspect).
+    public static func bgraImage(from cgImage: CGImage, width: Int?) -> BGRAImage? {
+        let w = width ?? cgImage.width
+        guard w > 0, cgImage.width > 0 else { return nil }
+        let h = max(1, Int((Double(cgImage.height) * Double(w) / Double(cgImage.width)).rounded()))
+        var pixels = [UInt8](repeating: 0, count: w * h * 4)
+        let drawn = pixels.withUnsafeMutableBytes { buf -> Bool in
+            guard
+                let ctx = CGContext(
+                    data: buf.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bitmapInfo)
+            else { return false }
+            ctx.interpolationQuality = .high
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drawn else { return nil }
+        return BGRAImage(width: w, height: h, pixels: pixels)
+    }
+}
