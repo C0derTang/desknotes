@@ -1,0 +1,12 @@
+.DS_Store
+.build/
+.swiftpm/
+*.xcodeproj
+xcuserdata/
+DerivedData/
+build/
+dist/
+.worktrees/
+CLAUDE.local.md
+recordings/
+*.dnrec/

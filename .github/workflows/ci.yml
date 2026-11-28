@@ -1,0 +1,19 @@
+name: CI
+on:
+  pull_request:
+    branches: [development, main]
+  push:
+    branches: [development, main]
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: swift --version
+      - name: Check (lint + build + test)
+        run: ./scripts/check.sh

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>DeskNotes</string>
+    <key>CFBundleDisplayName</key><string>DeskNotes</string>
+    <key>CFBundleIdentifier</key><string>study.paradigm.desknotes</string>
+    <key>CFBundleExecutable</key><string>DeskNotes</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSCameraUsageDescription</key><string>DeskNotes uses the Desk View camera to track your pen and fingers on the desk.</string>
+</dict>
+</plist>
