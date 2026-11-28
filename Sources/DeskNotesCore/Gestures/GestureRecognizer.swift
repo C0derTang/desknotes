@@ -33,10 +33,17 @@ public struct GestureRecognizer: GestureRecognizing {
         public var maxScale: Double = 1.25
         /// Two fingers: no zoom until their distance differs by this fraction from its mean since the gesture engaged.
         public var minPinchZoomChange: Double = 0.08
-        /// Two fingers: how many past frames of index–middle distance are remembered for the zoom reference …
+        /// Two fingers: index–middle distances from at most this many frames before engaging seed the zoom reference …
         public var pinchBackdateFrames: Int = 4
         /// … and how many of the oldest of them seed it (the rest are the frames the role switch itself took).
         public var pinchBackdateSamples: Int = 2
+        /// Two fingers: weight of the newest frame in the lone hand's running index–middle distance average.
+        public var pinchAverageWeight: Double = 0.3
+        /// Two fingers: samples a zoom reference needs (running-average frames to seed it, reference samples before
+        /// a change can count).
+        public var minPinchReferenceSamples: Int = 3
+        /// Two fingers: consecutive frames the `minPinchZoomChange` change must persist before zoom starts.
+        public var minPinchZoomFrames: Int = 2
         /// Two fingers: no pan until their midpoint moved this many hand scales (knuckle widths) from where it engaged.
         public var minPinchPanKnuckles: Double = 0.1
         /// Two fingers: leash radius in hand scales (the pixel `deadzonePixels` applies when larger).
@@ -85,7 +92,14 @@ public struct GestureRecognizer: GestureRecognizing {
     /// Two-finger distances (pixels) while zoom is still locked, for its median reference.
     private var lockedDistances: [Double] = []
     /// Recent index–middle tip distances (pixels) of a lone hand, oldest first (see `recordPairDistance`).
-    private var pairHistory: [Double] = []
+    private var pairHistory: [(time: TimeInterval, distance: Double)] = []
+    /// Consecutive locked frames whose distance differed from the reference by at least `minPinchZoomChange`.
+    private var unlockStreak = 0
+    /// Zoom reference frozen at the start of the current `unlockStreak` run.
+    private var streakReference: Double?
+    /// Running average (pixels) of the lone hand's index–middle tip distance, this frame included (nil when absent).
+    private var pairAverage: Double?
+    private var pairAverageCount = 0
     /// Accepted raw fingertips (pixel space), their velocities (pixels/second), time and contributing hand count.
     private var lastTips: [Vec2] = []
     private var lastVelocities: [Vec2] = []
@@ -117,9 +131,8 @@ public struct GestureRecognizer: GestureRecognizing {
 
     /// Processes one frame; `roles` parallels `frame.hands`.
     public mutating func update(_ frame: FrameInput, roles: [HandRole], mapping: any DeskMapping) -> [NavigationEvent] {
-        let events = process(frame, roles: roles, mapping: mapping)
         recordPairDistance(frame, roles: roles)
-        return events
+        return process(frame, roles: roles, mapping: mapping)
     }
 
     private mutating func process(_ frame: FrameInput, roles: [HandRole], mapping: any DeskMapping)
@@ -169,7 +182,7 @@ public struct GestureRecognizer: GestureRecognizing {
             pendingCount += 1
             let (point, distance) = filtered(tips, at: t)
             if pendingCount >= max(1, parameters.engageFrames) {
-                engage(mode, point: point, distance: distance)
+                engage(mode, point: point, distance: distance, at: t)
             }
             return []
         }
@@ -183,7 +196,7 @@ public struct GestureRecognizer: GestureRecognizing {
                 // Different source finger/hand: restart from the current tips without emitting the jump.
                 resetFilters()
                 let (point, distance) = filtered(tips, at: t)
-                engage(current, point: point, distance: distance)
+                engage(current, point: point, distance: distance, at: t)
                 return []
             }
             let (point, distance) = filtered(tips, at: t)
@@ -201,7 +214,7 @@ public struct GestureRecognizer: GestureRecognizing {
                 // Re-engage on the new configuration from the current fingertips: no jump.
                 resetFilters()
                 let (point, distance) = filtered(tips, at: t)
-                engage(mode, point: point, distance: distance)
+                engage(mode, point: point, distance: distance, at: t)
                 return []
             }
         }
@@ -221,9 +234,12 @@ public struct GestureRecognizer: GestureRecognizing {
             pendingCount = 0
         }
         if missCount > parameters.releaseFrames || idleCount > parameters.idleReleaseFrames {
-            let history = pairHistory
+            // The lone-hand distance history belongs to the hand, not the gesture: it is already cleared on any
+            // frame without that hand and is only read within `pinchBackdateFrames`, so a hand that ends a pan and
+            // spreads its fingers right away still zooms from where the spread began.
+            let (history, average, count) = (pairHistory, pairAverage, pairAverageCount)
             reset()
-            pairHistory = history
+            (pairHistory, pairAverage, pairAverageCount) = (history, average, count)
             return [.ended]
         }
         return []
@@ -246,6 +262,8 @@ public struct GestureRecognizer: GestureRecognizing {
         outlierTips = []
         outlierCount = 0
         pairHistory = []
+        pairAverage = nil
+        pairAverageCount = 0
         resetFilters()
     }
 
@@ -316,7 +334,7 @@ public struct GestureRecognizer: GestureRecognizing {
         distanceFilter.reset()
     }
 
-    private mutating func engage(_ mode: Mode, point: Vec2, distance: Double) {
+    private mutating func engage(_ mode: Mode, point: Vec2, distance: Double, at t: TimeInterval) {
         engaged = mode
         pending = nil
         pendingCount = 0
@@ -328,17 +346,34 @@ public struct GestureRecognizer: GestureRecognizing {
         pinchPanUnlocked = false
         // Seed the zoom reference with the distance from just before the two-finger role was recognized (the role
         // classifier needs a few frames to switch, and users spread their fingers right then).
-        lockedDistances = mode == .pinch ? Array(pairHistory.prefix(parameters.pinchBackdateSamples)) : []
+        unlockStreak = 0
+        streakReference = nil
+        let oldest = t - Double(parameters.pinchBackdateFrames + 1) * parameters.nominalFrameInterval
+        let recent = pairHistory.filter { $0.time >= oldest && $0.time < t }.map(\.distance)
+        lockedDistances = mode == .pinch ? Array(recent.prefix(parameters.pinchBackdateSamples)) : []
     }
 
-    /// Remembers this frame's index–middle tip distance (pixels) of a lone hand that reports both tips, whatever
-    /// its role, so a two-finger gesture can measure zoom from before it was recognized.
+    /// Keeps a running average of the index–middle tip distance (pixels) of a lone hand that reports both tips,
+    /// whatever its role, and its recent history, so a two-finger gesture can measure zoom from just before it was
+    /// recognized without trusting single noisy frames. A frame without exactly one hand (or with a pen grip) clears
+    /// it, so it never outlives the hand; a frame where that hand misses a tip leaves it untouched.
     private mutating func recordPairDistance(_ frame: FrameInput, roles: [HandRole]) {
-        guard frame.hands.count == 1, !roles.contains(.penGrip),
-            let i = HandMetrics.pixel(.indexTip, frame.hands[0], frame.image.size),
+        guard frame.hands.count == 1, !roles.contains(.penGrip) else {
+            pairHistory = []
+            pairAverage = nil
+            pairAverageCount = 0
+            return
+        }
+        // The same lone hand with a tip missing this frame: keep what we have (entries expire by time anyway).
+        guard let i = HandMetrics.pixel(.indexTip, frame.hands[0], frame.image.size),
             let m = HandMetrics.pixel(.middleTip, frame.hands[0], frame.image.size)
         else { return }
-        pairHistory.append(i.distance(to: m))
+        let d = i.distance(to: m)
+        let average = pairAverage.map { $0 + (d - $0) * parameters.pinchAverageWeight } ?? d
+        pairAverage = average
+        pairAverageCount += 1
+        // Only a settled average may seed a zoom reference (the first frames of a new hand are single samples).
+        if pairAverageCount >= parameters.minPinchReferenceSamples { pairHistory.append((frame.timestamp, average)) }
         let keep = max(parameters.pinchBackdateFrames, 0)
         if pairHistory.count > keep { pairHistory.removeFirst(pairHistory.count - keep) }
     }
@@ -365,13 +400,22 @@ public struct GestureRecognizer: GestureRecognizing {
             // (re-anchored there, no jump).
             r = max(r, parameters.pinchDeadzoneKnuckles * lastScale)
             if !pinchZoomUnlocked, distance.isFinite, distance > 0 {
-                // Reference = median distance since (just before) engaging: one noisy sample cannot bias it, and a
-                // spread that has just begun does not drag it along.
-                lockedDistances.append(distance)
-                if lockedDistances.count > 31 { lockedDistances.removeFirst() }
+                // Compare a smoothed distance (the lone hand's running average, else the filtered one) with the
+                // median of those since (just before) engaging; during a run of moved frames the reference stays
+                // where the run began, so a spread in progress cannot drag it along.
+                let current = pairAverage ?? distance
+                if lockedDistances.isEmpty { lockedDistances.append(current) }
                 let sorted = lockedDistances.sorted()
-                anchorDistance = sorted[sorted.count / 2]
-                if abs(distance / anchorDistance - 1) >= parameters.minPinchZoomChange { pinchZoomUnlocked = true }
+                let reference = streakReference ?? sorted[sorted.count / 2]
+                anchorDistance = reference
+                let supported = lockedDistances.count + 1 >= parameters.minPinchReferenceSamples
+                let moved = supported && abs(current / reference - 1) >= parameters.minPinchZoomChange
+                streakReference = moved ? reference : nil
+                lockedDistances.append(current)
+                if lockedDistances.count > 31 { lockedDistances.removeFirst() }
+                // The change must persist: a noisy frame or two does not unlock zoom.
+                unlockStreak = moved ? unlockStreak + 1 : 0
+                if unlockStreak >= max(1, parameters.minPinchZoomFrames) { pinchZoomUnlocked = true }
             }
             if !pinchPanUnlocked, point.distance(to: anchorPoint) >= parameters.minPinchPanKnuckles * lastScale {
                 pinchPanUnlocked = true

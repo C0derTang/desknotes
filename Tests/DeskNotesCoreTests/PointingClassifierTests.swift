@@ -144,9 +144,10 @@ private enum RealLike {
         #expect(PointingClassifier().role(obs, imageSize: RealLike.size) == .idle)
     }
 
-    /// A resting spread hand with 3 % landmark jitter for 3 s neither zooms nor pans noticeably.
-    @Test func stationarySpreadHandDoesNotDrift() {
-        var noise = SeededRandom(seed: 15)
+    /// A resting spread hand with 3 % landmark jitter for 3 s neither zooms nor pans noticeably (several seeds).
+    @Test(arguments: [UInt64(15), 16, 17, 18, 19, 20, 21, 22, 23, 24])
+    func stationarySpreadHandDoesNotDrift(seed: UInt64) {
+        var noise = SeededRandom(seed: seed)
         var p = RealLike.Pipeline()
         let hand = DeskViewGestureHand(pose: .spread(0.5), knuckles: Vec2(470, 640), rotation: -0.2)
         for _ in 0..<90 {
@@ -154,9 +155,32 @@ private enum RealLike {
         }
         let zoom = p.zoomProduct
         let path = p.pans.reduce(0) { $0 + $1.length }
-        print("Stationary spread hand: zoom product \(zoom), pan path \(path) px")
+        print("Stationary spread hand seed \(seed): zoom product \(zoom), pan path \(path) px")
         #expect(zoom >= 0.97 && zoom <= 1.03)
         #expect(path < 10)
+    }
+
+    /// A hand that leaves and comes back already spread differently must not zoom against its old distances.
+    @Test(arguments: [(0.4, 0.6, 10), (0.4, 0.6, 8), (0.4, 0.6, 60), (0.6, 0.45, 10)])
+    func returningHandDoesNotZoomAgainstStaleDistances(from: Double, to: Double, absent: Int) {
+        var noise = SeededRandom(seed: 21)
+        var p = RealLike.Pipeline()
+        func hand(_ spread: Double) -> DeskViewGestureHand {
+            DeskViewGestureHand(pose: .spread(spread), knuckles: Vec2(470, 640), rotation: -0.2)
+        }
+        for _ in 0..<30 {
+            p.step(
+                hand(from).observation(
+                    imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise))
+        }
+        for _ in 0..<absent { p.step(nil) }
+        for _ in 0..<60 {
+            p.step(
+                hand(to).observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise))
+        }
+        let zoom = p.zoomProduct
+        print("Returning hand \(from)→\(to) after \(absent) frames: zoom product \(zoom)")
+        #expect(zoom >= 0.97 && zoom <= 1.03)
     }
 
     /// Frames too sparse to judge keep a pointing role only for `maxNoEvidenceFrames`, then it turns idle.
@@ -300,8 +324,8 @@ private enum RealLike {
         let coverage = Double(spreadFrames.filter { active[$0] }.count) / Double(spreadFrames.count)
         print("Real-like zoom: product \(zoom) vs tip-distance ratio \(truth), coverage \(coverage)")
         #expect(zoomError < 0.1)
-        // The first ~8 % of the spread only engages (stationary-jitter guard), so coverage < 100 %.
-        #expect(coverage >= 0.7)
+        // The first ~8 % of the spread, held for 3 frames, only engages (stationary-jitter guard): coverage < 100 %.
+        #expect(coverage >= 0.6)
     }
 
     /// A flat hand (fingers together) sliding 150 px and resting never navigates.
