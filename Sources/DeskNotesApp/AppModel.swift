@@ -81,6 +81,8 @@ final class AppModel: ObservableObject {
 
     private let controller: TrackingController
     private var keyMonitor: Any?
+    /// Set while refreshing devices after a disconnect so a changed selection does not auto-start another camera.
+    private var suppressCaptureRestart = false
 
     /// Wave-3 hook: invoked when the user picks another camera (nil = default). Fires on change only — never for
     /// the initial selection made in `init`; read `selectedCameraID` to start capture explicitly at launch.
@@ -111,13 +113,29 @@ final class AppModel: ObservableObject {
             forName: .AVCaptureSessionRuntimeError, object: nil, queue: .main
         ) { [weak self] note in
             let message = (note.userInfo?[AVCaptureSessionErrorKey] as? Error)?.localizedDescription
-            MainActor.assumeIsolated {
-                self?.cancelActiveStroke()
-                self?.cameraStatus = .failed(message ?? "Camera stopped unexpectedly")
-            }
+            MainActor.assumeIsolated { self?.haltCapture(status: .failed(message ?? "Camera stopped unexpectedly")) }
+        }
+        NotificationCenter.default.addObserver(
+            forName: AVCaptureSession.wasInterruptedNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.haltCapture(status: .failed("Camera interrupted")) }
+        }
+        NotificationCenter.default.addObserver(
+            forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let id = (note.object as? AVCaptureDevice)?.uniqueID
+            MainActor.assumeIsolated { self?.cameraDisconnected(id: id) }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.prepareForTermination() }
         }
         controller.setReceiver { [weak self] snapshot in self?.apply(snapshot) }
-        onCameraSelectionChanged = { [weak self] _ in self?.restartCapture() }
+        onCameraSelectionChanged = { [weak self] _ in
+            guard let self, !self.suppressCaptureRestart else { return }
+            self.restartCapture()
+        }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard event.keyCode == 49 else { return event }
             let isDown = event.type == .keyDown
@@ -184,6 +202,36 @@ final class AppModel: ObservableObject {
         startCapture()
     }
 
+    /// Stops capture after an error / interruption / disconnect: ends any tracker stroke and shows `status`.
+    /// Snapshots still in flight belong to an old generation and are dropped, so the status stays put until Retry.
+    private func haltCapture(status: CameraStatus) {
+        cancelActiveStroke()
+        controller.stop()
+        hover.pen = nil
+        setSpaceHeld(false)
+        cameraStatus = status
+    }
+
+    /// Handles a device disconnect: halts capture if it was the active camera and refreshes the device list without
+    /// auto-starting another camera (the user presses Retry or picks one).
+    private func cameraDisconnected(id: String?) {
+        let wasActive = id == nil || id == selectedCameraID
+        if wasActive { haltCapture(status: .failed("Camera disconnected")) }
+        suppressCaptureRestart = true
+        refreshCameras()
+        suppressCaptureRestart = false
+    }
+
+    /// App termination: close any stroke, stop capture, flush a running recording.
+    private func prepareForTermination() {
+        cancelActiveStroke()
+        controller.stop()
+        if isRecording {
+            controller.stopRecordingSynchronously()
+            isRecording = false
+        }
+    }
+
     /// Opens System Settings › Privacy & Security › Camera.
     func openCameraPrivacySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
@@ -193,6 +241,7 @@ final class AppModel: ObservableObject {
 
     /// Applies one frame of tracking output: ink, navigation, pen cursor, and (throttled) the preview/overlay state.
     private func apply(_ snapshot: TrackingSnapshot) {
+        guard snapshot.generation == controller.currentGeneration else { return }
         if snapshot.engineWasReset { cancelActiveStroke() }
         for event in snapshot.output.ink { applyInk(event, viewSize: viewSize) }
         for event in snapshot.output.navigation { applyNavigation(event, viewSize: viewSize) }
@@ -210,10 +259,16 @@ final class AppModel: ObservableObject {
 
     /// Space key handling; returns true when the event was consumed.
     private func handleSpaceKey(isDown: Bool, isRepeat: Bool) -> Bool {
+        // Always release on key-up, whatever has focus or mode is active, so Space can never stick.
+        if !isDown {
+            guard spaceHeld else { return false }
+            setSpaceHeld(false)
+            return true
+        }
         guard trackingSettings.penDownMode == .external else { return false }
         // Let text fields keep their spaces.
         if NSApp.keyWindow?.firstResponder is NSText { return false }
-        if !isRepeat { setSpaceHeld(isDown) }
+        if !isRepeat { setSpaceHeld(true) }
         return true
     }
 

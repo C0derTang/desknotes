@@ -127,17 +127,34 @@ struct SettingsView: View {
     }
 }
 
-/// Slider with a title and a numeric readout.
+/// Slider with a title and a numeric readout. While dragging it edits a local draft and commits to `value` only when
+/// the drag ends, so the tracking pipeline is rebuilt once per adjustment instead of on every tick.
 struct LabeledSlider: View {
     let title: String
     @Binding var value: Double
     let range: ClosedRange<Double>
+    @State private var draft: Double?
+    @State private var isEditing = false
 
     var body: some View {
         HStack {
             Text(title).frame(width: 64, alignment: .leading)
-            Slider(value: $value, in: range)
-            Text(String(format: "%.2f", value)).monospacedDigit().foregroundStyle(.secondary).frame(width: 36)
+            Slider(
+                value: Binding(
+                    get: { draft ?? value },
+                    set: { newValue in
+                        // Changes outside a drag (keyboard / accessibility) commit immediately.
+                        if isEditing { draft = newValue } else { value = newValue }
+                    }),
+                in: range
+            ) { editing in
+                isEditing = editing
+                if !editing, let d = draft {
+                    value = d
+                    draft = nil
+                }
+            }
+            Text(String(format: "%.2f", draft ?? value)).monospacedDigit().foregroundStyle(.secondary).frame(width: 36)
         }
     }
 }

@@ -18,6 +18,9 @@ struct TrackingSnapshot: @unchecked Sendable {
     var latencyMs: Double
     /// True when the engine was reset or rebuilt before this frame; the app must drop any tracker-owned stroke.
     var engineWasReset: Bool
+    /// Capture generation this frame belongs to; snapshots from an older generation (before a stop / start /
+    /// reset) must be ignored.
+    var generation: Int
     /// True on throttled (~15 fps) frames meant for display; only these carry images.
     var isDisplayFrame: Bool
     /// Preview image (display frames only, when the preview is enabled).
@@ -44,6 +47,9 @@ final class TrackingController: @unchecked Sendable {
     private var previewEnabled = true
     private var recorder: RecordingSink?
     private var deliver: (@MainActor (TrackingSnapshot) -> Void)?
+    private var generation = 0
+    /// False between `stop()` and the end of the next `start()`: frames still in flight are dropped.
+    private var accepting = false
 
     // Capture queue only.
     private var engine: TrackingEngine
@@ -63,16 +69,30 @@ final class TrackingController: @unchecked Sendable {
         lock.withLock { deliver = receiver }
     }
 
-    /// Starts capture off the main thread (`DeskCameraSession.start` blocks while configuring).
+    /// The current capture generation (bumped by `start`, `stop` and `requestReset`).
+    var currentGeneration: Int { lock.withLock { generation } }
+
+    /// Starts capture off the main thread (`DeskCameraSession.start` blocks while configuring). Bumps the generation
+    /// synchronously, before the first suspension.
     func start(cameraID: String?) async throws {
-        lock.withLock { pendingReset = true }
+        let startGeneration = lock.withLock { () -> Int in
+            generation += 1
+            pendingReset = true
+            return generation
+        }
         let session = self.session
         try await Task.detached(priority: .userInitiated) { try session.start(cameraID: cameraID) }.value
+        // Only accept frames if no stop / start happened meanwhile.
+        lock.withLock { if generation == startGeneration { accepting = true } }
     }
 
-    /// Stops capture; the engine is reset on the first frame after the next start.
+    /// Stops capture and drops frames until the next `start`; the engine is reset on the first frame after it.
     func stop() {
-        lock.withLock { pendingReset = true }
+        lock.withLock {
+            generation += 1
+            accepting = false
+            pendingReset = true
+        }
         session.stop()
     }
 
@@ -83,7 +103,12 @@ final class TrackingController: @unchecked Sendable {
     func update(mapping: any DeskMapping) { lock.withLock { pendingMapping = mapping } }
 
     /// Resets the engine on the next frame.
-    func requestReset() { lock.withLock { pendingReset = true } }
+    func requestReset() {
+        lock.withLock {
+            generation += 1
+            pendingReset = true
+        }
+    }
 
     /// Pen-down signal for `PenDownMode.external`.
     func setExternalPenDown(_ down: Bool) { lock.withLock { externalPenDown = down } }
@@ -103,17 +128,34 @@ final class TrackingController: @unchecked Sendable {
         sink?.finish(completion: completion)
     }
 
+    /// Stops recording and blocks until the files are flushed (app termination). Returns the summary, if recording.
+    @discardableResult
+    func stopRecordingSynchronously() -> RecordingSink.Summary? {
+        let sink = lock.withLock { () -> RecordingSink? in
+            defer { recorder = nil }
+            return recorder
+        }
+        return sink?.finishSynchronously()
+    }
+
     // MARK: Capture queue
 
     private func process(_ frame: FrameInput) {
-        let (newSettings, newMapping, reset, penDown, preview, sink, receiver) = lock.withLock {
+        let state = lock.withLock { () -> (FrameState)? in
+            guard accepting else { return nil }
             defer {
                 pendingSettings = nil
                 pendingMapping = nil
                 pendingReset = false
             }
-            return (pendingSettings, pendingMapping, pendingReset, externalPenDown, previewEnabled, recorder, deliver)
+            return FrameState(
+                settings: pendingSettings, mapping: pendingMapping, reset: pendingReset, penDown: externalPenDown,
+                preview: previewEnabled, sink: recorder, receiver: deliver, generation: generation)
         }
+        guard let state else { return }
+        let (newSettings, newMapping, reset, penDown, preview, sink, receiver) = (
+            state.settings, state.mapping, state.reset, state.penDown, state.preview, state.sink, state.receiver
+        )
 
         var engineWasReset = false
         if let newSettings {
@@ -151,11 +193,23 @@ final class TrackingController: @unchecked Sendable {
         let snapshot = TrackingSnapshot(
             output: output, hands: frame.hands, imageSize: frame.image.size, fps: fps,
             latencyMs: (CACurrentMediaTime() - frame.timestamp) * 1000, engineWasReset: engineWasReset,
-            isDisplayFrame: isDisplay,
+            generation: state.generation, isDisplayFrame: isDisplay,
             previewImage: isDisplay && preview ? PixelBufferConversion.cgImage(from: frame.image) : nil,
             frameImage: isDisplay ? frame.image : nil)
         guard let receiver else { return }
         DispatchQueue.main.async { MainActor.assumeIsolated { receiver(snapshot) } }
+    }
+
+    /// Lock-protected values read once at the start of each frame.
+    private struct FrameState {
+        var settings: TrackingSettings?
+        var mapping: (any DeskMapping)?
+        var reset: Bool
+        var penDown: Bool
+        var preview: Bool
+        var sink: RecordingSink?
+        var receiver: (@MainActor (TrackingSnapshot) -> Void)?
+        var generation: Int
     }
 }
 
@@ -179,6 +233,8 @@ final class RecordingSink: @unchecked Sendable {
     private var written = 0
     private var dropped = 0
     private var finished = false
+    /// Recording queue only.
+    private var closed = false
 
     /// Creates the recording directory and its files.
     init(directory: URL) throws {
@@ -202,33 +258,54 @@ final class RecordingSink: @unchecked Sendable {
     }
 
     /// Queues one frame (called on the capture queue); drops it if the encoder is too far behind.
+    /// Enqueuing happens under the same lock as the `finished` check, so no frame is queued after `finish`.
     func append(_ frame: FrameInput) {
-        let accept = lock.withLock { () -> Bool in
-            guard !finished else { return false }
+        lock.withLock {
+            guard !finished else { return }
             guard pending < Self.maxPending else {
                 dropped += 1
-                return false
+                return
             }
             pending += 1
-            return true
-        }
-        guard accept else { return }
-        queue.async { [self] in
-            let ok = (try? recorder.append(frame)) != nil
-            lock.withLock {
-                pending -= 1
-                if ok { written += 1 } else { dropped += 1 }
+            queue.async { [self] in
+                let ok = (try? recorder.append(frame)) != nil
+                lock.withLock {
+                    pending -= 1
+                    if ok { written += 1 } else { dropped += 1 }
+                }
             }
         }
     }
 
     /// Flushes and closes the files after queued frames are written, then reports on the main queue.
     func finish(completion: @escaping @MainActor (Summary) -> Void) {
-        lock.withLock { finished = true }
+        guard markFinished() else { return }
         queue.async { [self] in
-            try? recorder.finish()
-            let summary = lock.withLock { Summary(directory: directory, written: written, dropped: dropped) }
+            let summary = close()
             DispatchQueue.main.async { MainActor.assumeIsolated { completion(summary) } }
         }
+    }
+
+    /// Like `finish(completion:)` but blocks until the files are flushed.
+    func finishSynchronously() -> Summary {
+        _ = markFinished()
+        return queue.sync { close() }
+    }
+
+    /// Sets `finished`; false if it was already set.
+    private func markFinished() -> Bool {
+        lock.withLock {
+            defer { finished = true }
+            return !finished
+        }
+    }
+
+    /// Runs on `queue`.
+    private func close() -> Summary {
+        if !closed {
+            try? recorder.finish()
+            closed = true
+        }
+        return lock.withLock { Summary(directory: directory, written: written, dropped: dropped) }
     }
 }
