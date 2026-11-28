@@ -19,14 +19,26 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
     private let configuration: Configuration
     private let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "desknotes.capture", qos: .userInteractive)
+    private let sessionQueue = DispatchQueue(label: "desknotes.capture.session", qos: .userInitiated)
     private let detector: HandPoseDetector
+    private let lock = NSLock()
+    private var wantsRunning = false
+    private var frameHandler: (@Sendable (FrameInput) -> Void)?
+    private var previewHandler: (@Sendable (CVPixelBuffer, TimeInterval) -> Void)?
     private var input: AVCaptureDeviceInput?
     private var output: AVCaptureVideoDataOutput?
 
     /// Called on the capture queue for every analyzed frame. Must be cheap or hop queues.
-    public var onFrame: (@Sendable (FrameInput) -> Void)?
+    public var onFrame: (@Sendable (FrameInput) -> Void)? {
+        get { lock.withLock { frameHandler } }
+        set { lock.withLock { frameHandler = newValue } }
+    }
+
     /// Called on the capture queue with the full-resolution pixel buffer for preview (may be nil to skip).
-    public var onPreviewFrame: (@Sendable (CVPixelBuffer, TimeInterval) -> Void)?
+    public var onPreviewFrame: (@Sendable (CVPixelBuffer, TimeInterval) -> Void)? {
+        get { lock.withLock { previewHandler } }
+        set { lock.withLock { previewHandler = newValue } }
+    }
 
     public init(configuration: Configuration = .init()) {
         self.configuration = configuration
@@ -34,31 +46,33 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         super.init()
     }
 
-    public var isRunning: Bool { session.isRunning }
+    /// Whether capture has been started and not stopped.
+    public var isRunning: Bool { lock.withLock { wantsRunning } }
 
     /// Starts capture. `cameraID` nil = first Desk View camera (falls back to the first video device).
     public func start(cameraID: String?) throws {
-        guard !session.isRunning else { return }
-        let device: AVCaptureDevice
-        if let cameraID {
-            guard let d = AVCaptureDevice(uniqueID: cameraID) else { throw DeskCameraError.noCamera }
-            device = d
-        } else {
-            guard let id = CameraDiscovery.availableCameras().first?.id, let d = AVCaptureDevice(uniqueID: id) else {
-                throw DeskCameraError.noCamera
+        try sessionQueue.sync {
+            guard !lock.withLock({ wantsRunning }) else { return }
+            let device: AVCaptureDevice
+            if let cameraID {
+                guard let d = AVCaptureDevice(uniqueID: cameraID) else { throw DeskCameraError.noCamera }
+                device = d
+            } else {
+                guard let id = CameraDiscovery.availableCameras().first?.id, let d = AVCaptureDevice(uniqueID: id)
+                else { throw DeskCameraError.noCamera }
+                device = d
             }
-            device = d
-        }
-
-        session.beginConfiguration()
-        do {
-            try configureSession(with: device)
-        } catch {
+            session.beginConfiguration()
+            do {
+                try configureSession(with: device)
+            } catch {
+                session.commitConfiguration()
+                throw error
+            }
             session.commitConfiguration()
-            throw error
+            lock.withLock { wantsRunning = true }
+            sessionQueue.async { [session] in session.startRunning() }
         }
-        session.commitConfiguration()
-        queue.async { [session] in session.startRunning() }
     }
 
     private func configureSession(with device: AVCaptureDevice) throws {
@@ -90,7 +104,10 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
 
     /// Stops capture.
     public func stop() {
-        session.stopRunning()
+        sessionQueue.async { [self] in
+            lock.withLock { wantsRunning = false }
+            session.stopRunning()
+        }
     }
 
     public func captureOutput(
@@ -104,8 +121,9 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
             return
         }
         var hands: [HandObservation] = []
-        if configuration.detectHands, let cg = PixelBufferConversion.cgImage(from: image) {
-            hands = (try? detector.detect(in: cg)) ?? []
+        if configuration.detectHands {
+            // Vision runs on the camera buffer directly (no pixel copy); measured the same cost as 960 px.
+            hands = (try? detector.detect(in: buffer)) ?? []
         }
         handler(FrameInput(timestamp: time, image: image, hands: hands))
     }

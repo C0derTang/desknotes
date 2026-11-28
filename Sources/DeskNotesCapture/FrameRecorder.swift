@@ -75,15 +75,18 @@ public struct RecordingReader: Sequence {
         let dir = directory
         let recs = records
         return AnyIterator {
-            guard i < recs.count else { return nil }
-            let r = recs[i]
-            i += 1
-            let url = dir.appendingPathComponent("frames").appendingPathComponent(String(format: "%06d.jpg", r.index))
-            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-                let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
-                let img = PixelBufferConversion.bgraImage(from: cg, width: nil)
-            else { return nil }
-            return FrameInput(timestamp: r.timestamp, image: img, hands: r.hands)
+            while i < recs.count {
+                let r = recs[i]
+                i += 1
+                let url = dir.appendingPathComponent("frames").appendingPathComponent(
+                    String(format: "%06d.jpg", r.index))
+                guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                    let cg = CGImageSourceCreateImageAtIndex(src, 0, nil),
+                    let img = PixelBufferConversion.bgraImage(from: cg, width: nil)
+                else { continue }
+                return FrameInput(timestamp: r.timestamp, image: img, hands: r.hands)
+            }
+            return nil
         }
     }
 }

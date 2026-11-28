@@ -54,6 +54,11 @@ private func gradientImage(width: Int, height: Int) -> BGRAImage {
         #expect(abs(Int(out.pixels[i]) - 128) < 8)
         #expect(abs(Int(out.pixels[i + 1]) - 128) < 8)
         #expect(abs(Int(out.pixels[i + 2]) - 128) < 3)
+        // Green ramps top to bottom: a vertical flip would invert these.
+        let top = (2 * 64 + 32) * 4 + 1
+        let bottom = (45 * 64 + 32) * 4 + 1
+        #expect(out.pixels[top] < 40)
+        #expect(out.pixels[bottom] > 215)
     }
 }
 
@@ -136,8 +141,10 @@ private let cameraUsable =
         for _ in 0..<40 where box.count < 5 { try await Task.sleep(nanoseconds: 100_000_000) }
         let frame = try #require(box.first)
         #expect(frame.image.width == 960)
-        #expect(frame.image.height == 720)
         #expect(frame.luma.width == 960)
+        if CameraDiscovery.availableCameras().first?.isDeskView == true {
+            #expect(frame.image.height == 720)
+        }
         #expect(box.count >= 3)
     }
 }
