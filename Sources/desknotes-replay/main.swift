@@ -7,6 +7,8 @@ do {
     case .synthetic: runSyntheticCommand(options)
     case .recording: try runRecordingCommand(options)
     case .bench: runBenchCommand(options)
+    case .record: try runRecordCommand(options)
+    case .live: try runLiveCommand(options)
     }
 } catch let error as UsageError {
     FileHandle.standardError.write(Data("error: \(error.message)\n\(ReplayOptions.usage)\n".utf8))

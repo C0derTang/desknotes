@@ -4,7 +4,7 @@ struct UsageError: Error { var message: String }
 
 /// Parsed command line.
 struct ReplayOptions {
-    enum Command { case synthetic, recording, bench }
+    enum Command { case synthetic, recording, bench, record, live }
 
     var command: Command = .synthetic
     var scenarios: [String] = ["writing", "pan", "pinch"]
@@ -15,12 +15,17 @@ struct ReplayOptions {
     var labels: String?
     var overlayDir: String?
     var every = 1
+    var seconds: Double?
+    var camera: String?
+    var calibrationPath: String?
 
     static let usage = """
         usage:
           desknotes-replay synthetic [--scenario writing|pan|pinch|all] [--seeds N] [--no-shadow] [--json]
           desknotes-replay recording <dir> [--labels labels.json] [--dump-overlay <outdir> --every K] [--json]
           desknotes-replay bench
+          desknotes-replay record <dir> --seconds N [--camera <name-substring>]
+          desknotes-replay live --seconds N [--camera <name-substring>] [--calibration <json>] [--json]
         labels.json: [{"start": t0, "end": t1}] pen-down intervals in the recording's own timestamps (seconds).
         """
 
@@ -32,6 +37,8 @@ struct ReplayOptions {
         case "synthetic": o.command = .synthetic
         case "recording": o.command = .recording
         case "bench": o.command = .bench
+        case "record": o.command = .record
+        case "live": o.command = .live
         default: throw UsageError(message: "unknown command '\(name)'")
         }
         func value(_ flag: String) throws -> String {
@@ -56,11 +63,18 @@ struct ReplayOptions {
             case "--json": o.json = true
             case "--labels": o.labels = try value(arg)
             case "--dump-overlay": o.overlayDir = try value(arg)
+            case "--seconds":
+                guard let n = Double(try value(arg)), n > 0, n.isFinite else {
+                    throw UsageError(message: "--seconds needs N > 0")
+                }
+                o.seconds = n
+            case "--camera": o.camera = try value(arg)
+            case "--calibration": o.calibrationPath = try value(arg)
             case "--every":
                 guard let k = Int(try value(arg)), k > 0 else { throw UsageError(message: "--every needs K > 0") }
                 o.every = k
             default:
-                if o.command == .recording, o.recordingDir == nil, !arg.hasPrefix("--") {
+                if o.command == .recording || o.command == .record, o.recordingDir == nil, !arg.hasPrefix("--") {
                     o.recordingDir = arg
                 } else {
                     throw UsageError(message: "unexpected argument '\(arg)'")
@@ -68,6 +82,10 @@ struct ReplayOptions {
             }
         }
         if o.command == .recording, o.recordingDir == nil { throw UsageError(message: "recording needs <dir>") }
+        if o.command == .record, o.recordingDir == nil { throw UsageError(message: "record needs <dir>") }
+        if o.command == .record || o.command == .live, o.seconds == nil {
+            throw UsageError(message: "\(name) needs --seconds N")
+        }
         return o
     }
 }
