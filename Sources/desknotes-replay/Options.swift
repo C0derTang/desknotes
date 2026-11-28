@@ -18,11 +18,13 @@ struct ReplayOptions {
     var seconds: Double?
     var camera: String?
     var calibrationPath: String?
+    var redetect = false
 
     static let usage = """
         usage:
           desknotes-replay synthetic [--scenario writing|pan|pinch|all] [--seeds N] [--no-shadow] [--json]
           desknotes-replay recording <dir> [--labels labels.json] [--dump-overlay <outdir> --every K] [--json]
+                                          [--redetect]  (re-run hand pose on the frame JPEGs, ignore hands.jsonl)
           desknotes-replay bench
           desknotes-replay record <dir> --seconds N [--camera <name-substring>]
           desknotes-replay live --seconds N [--camera <name-substring>] [--calibration <json>] [--json]
@@ -63,6 +65,7 @@ struct ReplayOptions {
             case "--json": o.json = true
             case "--labels": o.labels = try value(arg)
             case "--dump-overlay": o.overlayDir = try value(arg)
+            case "--redetect": o.redetect = true
             case "--seconds":
                 guard let n = Double(try value(arg)), n > 0, n.isFinite else {
                     throw UsageError(message: "--seconds needs N > 0")

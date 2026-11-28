@@ -74,8 +74,10 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         public var detectHands: Bool = true
         public var maxHands: Int = 2
         /// Ask the capture output to scale to `analysisWidth` in hardware (preview frames are then that size too).
-        /// Off by default: Vision on the full-res buffer is cheaper end to end and its landmark accuracy is unproven at 960.
+        /// Off by default (the analysis copy is made with vImage either way).
         public var hardwareScaling: Bool = false
+        /// How hand-pose detection pads and orients the analysis image (Vision runs on that copy, not the buffer).
+        public var handPose: VisionInputPreparation = .init()
         /// Initial frame-rate policy; change it while running with `setFrameRate(_:)`.
         public var frameRate: FrameRatePolicy = .locked30
         public init() {}
@@ -126,7 +128,7 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
     public init(configuration: Configuration = .init()) {
         self.configuration = configuration
         frameRatePolicy = configuration.frameRate
-        detector = HandPoseDetector(maxHands: configuration.maxHands)
+        detector = HandPoseDetector(maxHands: configuration.maxHands, preparation: configuration.handPose)
         super.init()
     }
 
@@ -325,7 +327,8 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         }
         var hands: [HandObservation] = []
         if configuration.detectHands {
-            hands = (try? detector.detect(in: buffer)) ?? []
+            // The analysis copy, so live tracking and recordings (which store this image) see the same detector input.
+            hands = (try? detector.detect(in: image)) ?? []
         }
         let frame = FrameInput(timestamp: time, image: image, hands: hands)
         let done = CACurrentMediaTime()
