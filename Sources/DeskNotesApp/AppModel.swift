@@ -16,13 +16,17 @@ final class AppModel: ObservableObject {
     @Published var showCameraPreview = true
     @Published var showDebugOverlay = false
     @Published var showInspector = true
-    /// Cursor position in view points while hovering the canvas.
-    @Published var hoverPoint: CGPoint?
+    /// Cursor position while hovering the canvas. A separate object so hover moves do not invalidate views that
+    /// observe `AppModel` (toolbar, inspector, committed strokes).
+    let hover = HoverState()
+    /// Smoothed-polyline cache for committed strokes.
+    let strokeCache = StrokeRenderCache()
     /// Latest camera frame to show in the preview pane. Wave 3 capture wiring publishes into this.
     @Published var previewImage: CGImage?
     @Published private(set) var cameras: [CameraInfo] = []
 
-    /// Wave-3 hook: invoked when the user picks another camera (nil = default). Start/stop capture here.
+    /// Wave-3 hook: invoked when the user picks another camera (nil = default). Fires on change only — never for
+    /// the initial selection made in `init`; read `selectedCameraID` to start capture explicitly at launch.
     var onCameraSelectionChanged: ((String?) -> Void)?
 
     /// Size of the canvas view in points, kept up to date by `CanvasView`.
@@ -46,11 +50,16 @@ final class AppModel: ObservableObject {
     func applyInk(_ event: InkEvent, viewSize: CGSize) {
         switch event {
         case .began(let desk, let time):
+            guard activeSource == nil else { return }
+            activeSource = .tracker
             document.beginStroke(
                 at: canvasPoint(desk: desk, viewSize: viewSize), time: time, color: penColor, width: penWidth)
         case .moved(let desk, let time):
+            guard activeSource == .tracker else { return }
             document.extendStroke(to: canvasPoint(desk: desk, viewSize: viewSize), time: time)
         case .ended:
+            guard activeSource == .tracker else { return }
+            activeSource = nil
             document.endStroke()
         }
     }
@@ -74,21 +83,24 @@ final class AppModel: ObservableObject {
 
     // MARK: Mouse / trackpad input
 
-    private var mouseStrokeActive = false
+    private enum InkSource { case mouse, tracker }
+    /// Who owns the active stroke; the other source is ignored until it ends.
+    private var activeSource: InkSource?
 
     func mouseDown(at p: Vec2, time: TimeInterval) {
-        mouseStrokeActive = true
+        guard activeSource == nil else { return }
+        activeSource = .mouse
         document.beginStroke(at: viewport.toCanvas(p), time: time, color: penColor, width: penWidth)
     }
 
     func mouseDragged(to p: Vec2, time: TimeInterval) {
-        guard mouseStrokeActive else { return }
+        guard activeSource == .mouse else { return }
         document.extendStroke(to: viewport.toCanvas(p), time: time)
     }
 
     func mouseUp() {
-        guard mouseStrokeActive else { return }
-        mouseStrokeActive = false
+        guard activeSource == .mouse else { return }
+        activeSource = nil
         document.endStroke()
     }
 
@@ -114,4 +126,10 @@ final class AppModel: ObservableObject {
         viewport.fit(
             min: lo, max: hi, viewSize: Vec2(Double(viewSize.width), Double(viewSize.height)), padding: 48)
     }
+}
+
+/// Cursor position in view points while hovering the canvas (nil when outside).
+@MainActor
+final class HoverState: ObservableObject {
+    @Published var point: CGPoint?
 }
