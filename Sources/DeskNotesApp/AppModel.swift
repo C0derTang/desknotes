@@ -34,6 +34,11 @@ final class AppModel: ObservableObject {
 
     init() {
         refreshCameras()
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cancelActiveStroke() }
+        }
     }
 
     /// Re-enumerates capture devices and picks a default when nothing valid is selected.
@@ -48,6 +53,7 @@ final class AppModel: ObservableObject {
 
     /// Applies a pen event from the tracking pipeline.
     func applyInk(_ event: InkEvent, viewSize: CGSize) {
+        releaseStaleOwnership()
         switch event {
         case .began(let desk, let time):
             guard activeSource == nil else { return }
@@ -87,13 +93,28 @@ final class AppModel: ObservableObject {
     /// Who owns the active stroke; the other source is ignored until it ends.
     private var activeSource: InkSource?
 
+    /// Frees ownership when the document no longer has an active stroke (cleared, or a begin that was rejected).
+    private func releaseStaleOwnership() {
+        if activeSource != nil && document.activeStroke == nil { activeSource = nil }
+    }
+
+    /// Ends the in-progress stroke (keeping what was drawn) and releases ownership so either source can draw again.
+    /// The integration layer must call this when capture stops, the camera changes, or the engine resets mid-stroke;
+    /// it is also called on clear and when the window resigns key.
+    func cancelActiveStroke() {
+        document.endStroke()
+        activeSource = nil
+    }
+
     func mouseDown(at p: Vec2, time: TimeInterval) {
+        releaseStaleOwnership()
         guard activeSource == nil else { return }
         activeSource = .mouse
         document.beginStroke(at: viewport.toCanvas(p), time: time, color: penColor, width: penWidth)
     }
 
     func mouseDragged(to p: Vec2, time: TimeInterval) {
+        releaseStaleOwnership()
         guard activeSource == .mouse else { return }
         document.extendStroke(to: viewport.toCanvas(p), time: time)
     }
@@ -108,7 +129,10 @@ final class AppModel: ObservableObject {
 
     func undo() { document.undo() }
     func redo() { document.redo() }
-    func clear() { document.clear() }
+    func clear() {
+        document.clear()
+        activeSource = nil
+    }
 
     /// Zooms and pans so all strokes are visible.
     func fitToContent() {
