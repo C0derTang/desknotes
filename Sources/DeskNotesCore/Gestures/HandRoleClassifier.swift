@@ -16,6 +16,10 @@ public struct HandRoleClassifier: HandRoleClassifying {
         public var minPenIndexExtension: Double = 0.1
         /// Consecutive frames a new role must be observed before a hand switches to it.
         public var framesToSwitch: Int = 3
+        /// Consecutive frames needed to switch *into* `penGrip` (fast, so writing hands stop navigation at once).
+        public var framesToEnterPenGrip: Int = 1
+        /// Frames an unmatched track is kept alive, so a hand lost by Vision for a moment keeps its role.
+        public var maxMissedFrames: Int = 5
         /// Max wrist travel between frames (in palm sizes) for two observations to be the same hand.
         public var maxTrackJump: Double = 1.5
         /// Palm size assumed when it cannot be measured (pixels).
@@ -34,6 +38,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
         var role: HandRole
         var candidate: HandRole
         var candidateCount: Int
+        var missedFrames = 0
     }
 
     private var tracks: [Track] = []
@@ -76,8 +81,11 @@ public struct HandRoleClassifier: HandRoleClassifying {
             if let t = trackForHand[h] {
                 track = tracks[t]
             } else {
-                track = Track(anchor: .zero, palmSize: 0, role: .idle, candidate: .idle, candidateCount: 0)
+                // New hands start idle, except a pen grip, which is trusted at once (it only suppresses navigation).
+                let seed: HandRole = raw == .penGrip ? .penGrip : .idle
+                track = Track(anchor: .zero, palmSize: 0, role: seed, candidate: seed, candidateCount: 0)
             }
+            track.missedFrames = 0
             if let anchor = anchors[h] { track.anchor = anchor }
             track.palmSize = palms[h] ?? (track.palmSize > 0 ? track.palmSize : parameters.fallbackPalmSize)
             if raw == track.role {
@@ -90,13 +98,19 @@ public struct HandRoleClassifier: HandRoleClassifying {
                     track.candidate = raw
                     track.candidateCount = 1
                 }
-                if track.candidateCount >= max(1, parameters.framesToSwitch) {
+                let needed = raw == .penGrip ? parameters.framesToEnterPenGrip : parameters.framesToSwitch
+                if track.candidateCount >= max(1, needed) {
                     track.role = raw
                     track.candidateCount = 0
                 }
             }
             roles.append(track.role)
             if anchors[h] != nil { newTracks.append(track) }
+        }
+        // Keep unmatched tracks for a few frames so a brief detection dropout does not reset the hand's role.
+        for (t, var track) in tracks.enumerated() where !usedTracks.contains(t) {
+            track.missedFrames += 1
+            if track.missedFrames <= parameters.maxMissedFrames { newTracks.append(track) }
         }
         tracks = newTracks
         return roles

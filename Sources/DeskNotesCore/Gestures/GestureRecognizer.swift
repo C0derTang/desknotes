@@ -28,6 +28,11 @@ public struct GestureRecognizer: GestureRecognizing {
         public var maxScale: Double = 1.25
         /// Two fingers closer than this (pixels) produce no zoom (scale would be ill-conditioned).
         public var minPinchDistancePixels: Double = 4
+        /// A fingertip moving more than this many palm sizes in one frame is treated as a different finger
+        /// (e.g. one hand stopped pointing as another started): the gesture re-engages without emitting a jump.
+        public var maxTipJumpPalms: Double = 1.0
+        /// Palm size assumed when the pointing hand's palm cannot be measured (pixels).
+        public var fallbackPalmPixels: Double = 80
 
         /// Default parameters.
         public init() {}
@@ -48,6 +53,15 @@ public struct GestureRecognizer: GestureRecognizing {
     /// Leash anchors (pixel space) of the emitted position and two-finger distance.
     private var anchorPoint: Vec2 = .zero
     private var anchorDistance: Double = 0
+    /// Raw fingertips (pixel space) and number of contributing hands seen on the last frame with pointers.
+    private var lastTips: [Vec2] = []
+    private var lastHandCount = 0
+
+    private struct Pointers {
+        var tips: [Vec2] = []
+        var handCount = 0
+        var palm: Double?
+    }
 
     /// Creates an idle recognizer.
     public init(parameters: Parameters = .init()) {
@@ -69,7 +83,13 @@ public struct GestureRecognizer: GestureRecognizing {
             return wasEngaged ? [.ended] : []
         }
 
-        let tips = pointerTips(frame, roles: roles)
+        let pointers = pointerTips(frame, roles: roles)
+        let tips = pointers.tips
+        let discontinuous = isDiscontinuous(pointers)
+        if !tips.isEmpty {
+            lastTips = tips
+            lastHandCount = pointers.handCount
+        }
         let mode: Mode? =
             switch tips.count {
             case 1: .pan
@@ -84,7 +104,7 @@ public struct GestureRecognizer: GestureRecognizing {
                 pendingCount = 0
                 return []
             }
-            if mode != pending {
+            if mode != pending || discontinuous {
                 pending = mode
                 pendingCount = 0
                 resetFilters()
@@ -101,6 +121,13 @@ public struct GestureRecognizer: GestureRecognizing {
             missCount = 0
             pending = nil
             pendingCount = 0
+            if discontinuous {
+                // Different source finger/hand: restart from the current tips without emitting the jump.
+                resetFilters()
+                let (point, distance) = filtered(tips, at: t)
+                engage(current, point: point, distance: distance)
+                return []
+            }
             let (point, distance) = filtered(tips, at: t)
             return emit(point: point, distance: distance, mode: current, mapping: mapping, imageSize: frame.image.size)
         }
@@ -139,10 +166,25 @@ public struct GestureRecognizer: GestureRecognizing {
         missCount = 0
         anchorPoint = .zero
         anchorDistance = 0
+        lastTips = []
+        lastHandCount = 0
         resetFilters()
     }
 
     // MARK: - Internals
+
+    /// True when the pointers cannot be the same fingers as last frame: the tip or contributing hand count changed, or
+    /// some tip is farther than `maxTipJumpPalms` palm sizes from every previous tip.
+    private func isDiscontinuous(_ pointers: Pointers) -> Bool {
+        guard !pointers.tips.isEmpty, !lastTips.isEmpty else { return false }
+        if pointers.tips.count != lastTips.count || pointers.handCount != lastHandCount { return true }
+        let limit = parameters.maxTipJumpPalms * (pointers.palm ?? parameters.fallbackPalmPixels)
+        for tip in pointers.tips {
+            let nearest = lastTips.map { $0.distance(to: tip) }.min() ?? 0
+            if nearest > limit { return true }
+        }
+        return false
+    }
 
     private mutating func resetFilters() {
         pointFilter.reset()
@@ -205,16 +247,26 @@ public struct GestureRecognizer: GestureRecognizing {
         return events
     }
 
-    /// Fingertips (pixel space) of all pointing hands, ordered by hand then finger.
-    private func pointerTips(_ frame: FrameInput, roles: [HandRole]) -> [Vec2] {
-        var tips: [Vec2] = []
+    /// Fingertips (pixel space) of all pointing hands, ordered by hand then finger, with the hands' mean palm size.
+    private func pointerTips(_ frame: FrameInput, roles: [HandRole]) -> Pointers {
+        var out = Pointers()
+        var palmSum = 0.0
+        var palmCount = 0
         let size = frame.image.size
         for (i, role) in roles.enumerated() where i < frame.hands.count {
             guard case .pointing(let fingers) = role else { continue }
+            let before = out.tips.count
             for finger in fingers {
-                if let p = HandMetrics.pixel(finger.tip, frame.hands[i], size) { tips.append(p) }
+                if let p = HandMetrics.pixel(finger.tip, frame.hands[i], size) { out.tips.append(p) }
+            }
+            guard out.tips.count > before else { continue }
+            out.handCount += 1
+            if let palm = HandMetrics.palmSize(frame.hands[i], imageSize: size) {
+                palmSum += palm
+                palmCount += 1
             }
         }
-        return tips
+        if palmCount > 0 { out.palm = palmSum / Double(palmCount) }
+        return out
     }
 }

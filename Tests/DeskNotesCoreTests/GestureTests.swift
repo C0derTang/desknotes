@@ -327,6 +327,61 @@ private struct SyntheticHand {
         #expect(step(fist) == .idle)
     }
 
+    @Test func penGripSurvivesDetectionDropout() {
+        var rng = GestureRNG(state: 21)
+        let grip = SyntheticHand.make(.penGrip, rng: &rng)
+        var c = HandRoleClassifier()
+        var roles: [[HandRole]] = []
+        // Grip, 1 frame without a hand, grip; then a 5-frame dropout (the default `maxMissedFrames`), grip.
+        let present = [true, true, false, true, true, false, false, false, false, false, true, true]
+        for (i, visible) in present.enumerated() {
+            let obs = grip.observation(
+                rotation: 0.4, palmPixels: 110, center: Vec2(500 + Double(i), 450), chirality: .right,
+                noiseSigma: 1, rng: &rng)
+            roles.append(c.classify(Fixture.frame(visible ? [obs] : [], t: Double(i) / 30)))
+        }
+        for (i, visible) in present.enumerated() where visible {
+            #expect(roles[i] == [.penGrip], "frame \(i)")
+        }
+    }
+
+    @Test func dropoutLongerThanMaxMissedFramesStartsFresh() {
+        var rng = GestureRNG(state: 22)
+        let point = SyntheticHand.make(.pointOne, rng: &rng).observation(
+            rotation: 0, palmPixels: 120, center: Vec2(480, 400), chirality: .right, noiseSigma: 0, rng: &rng)
+        var c = HandRoleClassifier()
+        var i = 0
+        func step(_ hands: [HandObservation]) -> [HandRole] {
+            i += 1
+            return c.classify(Fixture.frame(hands, t: Double(i) / 30))
+        }
+        for _ in 0..<4 { _ = step([point]) }
+        for _ in 0..<5 { _ = step([]) }
+        #expect(step([point]) == [.pointing(fingers: [.index])])
+        for _ in 0..<6 { _ = step([]) }
+        #expect(step([point]) == [.idle])
+    }
+
+    @Test func entersPenGripImmediatelyButLeavesWithHysteresis() {
+        var rng = GestureRNG(state: 23)
+        let point = SyntheticHand.make(.pointOne, rng: &rng).observation(
+            rotation: 0, palmPixels: 120, center: Vec2(480, 400), chirality: .right, noiseSigma: 0, rng: &rng)
+        let grip = SyntheticHand.make(.penGrip, rng: &rng).observation(
+            rotation: 0, palmPixels: 120, center: Vec2(480, 400), chirality: .right, noiseSigma: 0, rng: &rng)
+        var c = HandRoleClassifier()
+        var i = 0
+        func step(_ h: HandObservation) -> HandRole {
+            i += 1
+            return c.classify(Fixture.frame([h], t: Double(i) / 30))[0]
+        }
+        for _ in 0..<4 { _ = step(point) }
+        #expect(step(point) == .pointing(fingers: [.index]))
+        #expect(step(grip) == .penGrip)
+        #expect(step(point) == .penGrip)
+        #expect(step(point) == .penGrip)
+        #expect(step(point) == .pointing(fingers: [.index]))
+    }
+
     @Test func tracksTwoHandsIndependentlyAcrossReordering() {
         var rng = GestureRNG(state: 5)
         let left = SyntheticHand.make(.pointOne, rng: &rng).observation(
@@ -581,6 +636,50 @@ private struct SyntheticHand {
         #expect(!events.contains(.ended))
         #expect(Self.totalPanLength(events) < 0.002)
         #expect(abs(Self.zoomProduct(events) - 1) < 1e-9)
+    }
+
+    @Test func sourceHandChangeDoesNotJump() {
+        var g = GestureRecognizer()
+        var events: [NavigationEvent] = []
+        for i in 0..<40 {
+            // Hand A points and drifts right; on frame 20 it stops pointing and hand B starts far away.
+            let a = Fixture.pointer(tips: [.index: Vec2(200 + Double(min(i, 19)) * 2, 400)])
+            let b = Fixture.pointer(tips: [.index: Vec2(700, 300 - Double(max(i - 20, 0)) * 2)])
+            let roles: [HandRole] =
+                i < 20 ? [.pointing(fingers: [.index]), .idle] : [.idle, .pointing(fingers: [.index])]
+            events += g.update(Fixture.frame([a, b], t: Double(i) / 30), roles: roles, mapping: IdentityDeskMapping())
+        }
+        let largest = events.reduce(0.0) { acc, e in
+            if case .pan(let d) = e { return max(acc, d.length) }
+            return acc
+        }
+        let total = Self.totalPanLength(events)
+        // Real motion: A 38 px along x, B 38 px along y (minus leash lag); the 500 px source jump is never emitted.
+        let realMotion = 76.0 / 720
+        #expect(largest < 0.01)
+        #expect(total < realMotion)
+        #expect(!events.contains(.ended))
+    }
+
+    @Test func pointingHandGrabbingPenStopsPanningImmediately() {
+        var rng = GestureRNG(state: 31)
+        let point = SyntheticHand.make(.pointOne, rng: &rng)
+        let grip = SyntheticHand.make(.penGrip, rng: &rng)
+        var classifier = HandRoleClassifier()
+        var recognizer = GestureRecognizer()
+        var afterGrip: [NavigationEvent] = []
+        var beforeGrip: [NavigationEvent] = []
+        for i in 0..<40 {
+            let pose = i < 20 ? point : grip
+            let obs = pose.observation(
+                rotation: 0.1, palmPixels: 110, center: Vec2(300 + Double(i) * 6, 500), chirality: .right,
+                noiseSigma: 1, rng: &rng)
+            let frame = Fixture.frame([obs], t: Double(i) / 30)
+            let events = recognizer.update(frame, roles: classifier.classify(frame), mapping: IdentityDeskMapping())
+            if i < 20 { beforeGrip += events } else { afterGrip += events }
+        }
+        #expect(Self.totalPanLength(beforeGrip) > 0.05)
+        #expect(afterGrip == [.ended])
     }
 
     @Test func classifierAndRecognizerEndToEnd() {
