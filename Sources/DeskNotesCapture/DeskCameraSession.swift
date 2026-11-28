@@ -114,6 +114,10 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
                 try configureSession(with: device)
             } catch {
                 session.commitConfiguration()
+                if action == .reconfigure {
+                    lock.withLock { wantsRunning = false }
+                    activeCameraID = nil
+                }
                 throw error
             }
             session.commitConfiguration()
@@ -174,7 +178,11 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
     ) {
         let delivered = CACurrentMediaTime()
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let time = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let time = CMTimeGetSeconds(pts)
+        let hostPTS = CMSyncConvertTime(
+            pts, from: session.synchronizationClock ?? CMClockGetHostTimeClock(), to: CMClockGetHostTimeClock())
+        let hostTime = CMTimeGetSeconds(hostPTS)
         onPreviewFrame?(buffer, time)
         let handler = onFrame
         let timedHandler = onFrameTimed
@@ -189,6 +197,6 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         let frame = FrameInput(timestamp: time, image: image, hands: hands)
         let done = CACurrentMediaTime()
         handler?(frame)
-        timedHandler?(frame, CaptureTiming(cameraDelay: delivered - time, processing: done - delivered))
+        timedHandler?(frame, CaptureTiming(cameraDelay: delivered - hostTime, processing: done - delivered))
     }
 }

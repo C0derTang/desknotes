@@ -88,3 +88,11 @@ private final class TimedBox: @unchecked Sendable {
         #expect(a == .start)
     }
 }
+
+@Suite struct FailedReconfigureTests {
+    @Test func startAfterFailedReconfigureStartsAgain() {
+        // After a failed reconfigure the session resets to not-running with no active camera.
+        let a = DeskCameraSession.startAction(running: false, activeCameraID: nil, requestedID: "old")
+        #expect(a == .start)
+    }
+}
