@@ -115,6 +115,9 @@ final class AppModel: ObservableObject {
         controller = TrackingController(settings: settings, mapping: mapping, frameRate: Self.storedFrameRate)
         controller.setPreviewEnabled(showCameraPreview)
         refreshCameras()
+        if CommandLine.arguments.contains(SyntheticCameraSource.launchArgument) {
+            selectedCameraID = SyntheticCameraSource.deviceID
+        }
         NotificationCenter.default.addObserver(
             forName: NSWindow.didResignKeyNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -164,9 +167,10 @@ final class AppModel: ObservableObject {
 
     /// Re-enumerates capture devices and picks a default when nothing valid is selected.
     func refreshCameras() {
-        cameras = CameraDiscovery.availableCameras()
+        let real = CameraDiscovery.availableCameras()
+        cameras = real + [SyntheticCameraSource.cameraInfo]
         if selectedCameraID == nil || !cameras.contains(where: { $0.id == selectedCameraID }) {
-            selectedCameraID = cameras.first?.id
+            selectedCameraID = real.first?.id
         }
     }
 
@@ -174,6 +178,10 @@ final class AppModel: ObservableObject {
 
     /// Starts capture on the selected camera, asking for camera permission first if needed.
     func startCapture() {
+        if selectedCameraID == SyntheticCameraSource.deviceID {
+            beginCapture()
+            return
+        }
         switch CameraDiscovery.authorizationStatus() {
         case .authorized:
             beginCapture()
@@ -192,7 +200,7 @@ final class AppModel: ObservableObject {
     }
 
     private func beginCapture() {
-        guard !cameras.isEmpty else {
+        guard selectedCameraID != nil else {
             cameraStatus = .failed("No camera found")
             return
         }
