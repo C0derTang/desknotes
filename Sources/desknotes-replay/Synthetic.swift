@@ -147,9 +147,8 @@ func runSyntheticCommand(_ options: ReplayOptions) {
             rows.append(runSynthetic(name, seed: UInt64(seed), options: options, timings: &timings))
         }
     }
-    let stubs = makeStages(options).stubs
     if options.json {
-        printJSON(Report(mode: "synthetic", stubs: stubs, results: rows + timingRows(timings)))
+        printJSON(Report(mode: "synthetic", results: rows + timingRows(timings)))
         return
     }
     printTable(
@@ -169,5 +168,4 @@ func runSyntheticCommand(_ options: ReplayOptions) {
         "columns: tip*/detect = TrackingOutput.tip vs rendered truth; prec/recall/f1 = contact.isDown per frame;"
             + " strokeErr/flicker/beganLat/endedLat/missed = ink-derived (began..ended active state);"
             + " pan%/zoom% = all motion vs events, *Post% = from the engage frame on")
-    printStubs(stubs)
 }

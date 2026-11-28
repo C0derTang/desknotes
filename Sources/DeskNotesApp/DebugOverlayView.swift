@@ -185,9 +185,6 @@ struct DebugStatsView: View {
                 row(
                     "contact",
                     String(format: "%.2f %@", s.output.contact.probability, s.output.contact.isDown ? "down" : "up"))
-                if StageFactory.contactIsStub {
-                    Text("contact stage is a stub (#8)").foregroundStyle(.secondary)
-                }
                 ForEach(s.output.contact.signals.keys.sorted(), id: \.self) { key in
                     row("  " + key, String(format: "%.3f", s.output.contact.signals[key] ?? 0))
                 }

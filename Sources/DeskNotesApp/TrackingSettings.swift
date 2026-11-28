@@ -21,12 +21,42 @@ struct TipSettings: Codable, Equatable, Sendable {
     var markerTolerance: Double = 0.12
 }
 
-/// Contact (pen-down) stage settings; mirror `ContactEstimator.Parameters` (#8).
+/// Contact (pen-down) stage settings; mirror `ContactEstimator.Parameters`. The settings UI edits only the thresholds
+/// and frame counts, but the fusion weights are persisted too so tuned defaults can ship later.
 struct ContactSettings: Codable, Equatable, Sendable {
-    var downThreshold: Double = 0.6
-    var upThreshold: Double = 0.4
-    var framesToDown: Int = 2
-    var framesToUp: Int = 2
+    var downThreshold: Double
+    var upThreshold: Double
+    var framesToDown: Int
+    var framesToUp: Int
+    var weights: [String: Double]
+
+    init() { self.init(ContactEstimator.Parameters()) }
+
+    init(_ p: ContactEstimator.Parameters) {
+        downThreshold = p.downThreshold
+        upThreshold = p.upThreshold
+        framesToDown = p.framesToDown
+        framesToUp = p.framesToUp
+        weights = p.weights
+    }
+
+    /// Decodes via `ContactEstimator.Parameters`, so missing fields and weight keys fall back to defaults.
+    init(from decoder: any Decoder) throws {
+        self.init(try ContactEstimator.Parameters(from: decoder))
+    }
+
+    func encode(to encoder: any Encoder) throws { try parameters.encode(to: encoder) }
+
+    /// The estimator parameters these settings describe.
+    var parameters: ContactEstimator.Parameters {
+        var p = ContactEstimator.Parameters()
+        p.downThreshold = downThreshold
+        p.upThreshold = upThreshold
+        p.framesToDown = framesToDown
+        p.framesToUp = framesToUp
+        p.weights = weights
+        return p
+    }
 }
 
 /// Every user-tunable tracking setting, persisted as one JSON blob in UserDefaults.

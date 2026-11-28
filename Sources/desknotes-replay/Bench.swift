@@ -20,12 +20,10 @@ func runBenchCommand(_ options: ReplayOptions) {
         }
     }
     let rows = timingRows(timings)
-    let stubs = makeStages(options).stubs
     if options.json {
-        printJSON(Report(mode: "bench", stubs: stubs, results: rows))
+        printJSON(Report(mode: "bench", results: rows))
         return
     }
     print("per-stage timing, \(inputs.count) frames x 2 passes at 960x720 (budget: total < 8 ms, release build)")
     printTable(rows, columns: [("mean_ms", "mean ms", 3), ("p95_ms", "p95 ms", 3), ("max_ms", "max ms", 3)])
-    printStubs(stubs)
 }
