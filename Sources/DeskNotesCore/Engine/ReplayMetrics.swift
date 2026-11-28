@@ -151,6 +151,69 @@ public enum ReplayMetrics {
         timestamps.map { t in intervals.contains { t >= $0.start && t <= $0.end } }
     }
 
+    /// Frame-by-frame confusion where the `tolerance` frames on each side of every truth transition (the start
+    /// and the end of each `true` run) are "don't care" and excluded from all counts: labels derived from ink onset
+    /// place transitions only to within a frame or two. A tolerance of 0 is the plain `confusion`.
+    public static func toleranceConfusion(predicted: [Bool], truth: [Bool], tolerance: Int) -> Confusion {
+        let n = min(predicted.count, truth.count)
+        let k = max(tolerance, 0)
+        var ignore = [Bool](repeating: false, count: n)
+        if k > 0 {
+            for seg in segments(Array(truth.prefix(n))) {
+                // Transitions sit between frames start-1 | start and end-1 | end.
+                for boundary in [seg.start, seg.end] {
+                    for i in max(0, boundary - k)..<min(n, boundary + k) { ignore[i] = true }
+                }
+            }
+        }
+        var p: [Bool] = []
+        var t: [Bool] = []
+        for i in 0..<n where !ignore[i] {
+            p.append(predicted[i])
+            t.append(truth[i])
+        }
+        return confusion(predicted: p, truth: t)
+    }
+
+    /// Tip errors against labels: for every frame where `predicted[i]` exists and `down[i]`, the distance to the
+    /// label tip at that frame's timestamp — linearly interpolated between the two label tips around it when they
+    /// are at most `maxGap` seconds apart (a label tip within 1 ms counts as exact); frames without one are
+    /// skipped. `labelTips` must be sorted by time; same units as `predicted`.
+    public static func labelTipErrors(
+        predicted: [Vec2?], down: [Bool], timestamps: [Double], labelTips: [(t: Double, position: Vec2)],
+        maxGap: Double
+    ) -> [Double] {
+        let n = min(predicted.count, down.count, timestamps.count)
+        var errors: [Double] = []
+        for i in 0..<n where down[i] {
+            guard let p = predicted[i], let label = interpolate(labelTips, at: timestamps[i], maxGap: maxGap) else {
+                continue
+            }
+            errors.append(label.distance(to: p))
+        }
+        return errors
+    }
+
+    /// Position of a time-sorted point track at `time` (see `labelTipErrors`).
+    static func interpolate(_ track: [(t: Double, position: Vec2)], at time: Double, maxGap: Double) -> Vec2? {
+        let exact = 1e-3
+        var lo = 0
+        var hi = track.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if track[mid].t < time { lo = mid + 1 } else { hi = mid }
+        }
+        // track[lo] is the first sample at or after `time`.
+        if lo < track.count, track[lo].t - time <= exact { return track[lo].position }
+        if lo > 0, time - track[lo - 1].t <= exact { return track[lo - 1].position }
+        guard lo > 0, lo < track.count else { return nil }
+        let a = track[lo - 1]
+        let b = track[lo]
+        let span = b.t - a.t
+        guard span <= maxGap, span > 0 else { return nil }
+        return Vec2.lerp(a.position, b.position, (time - a.t) / span)
+    }
+
     /// Sum of pan deltas and product of zoom scales over `events`.
     public static func navigationTotals(_ events: [NavigationEvent]) -> (pan: Vec2, zoom: Double) {
         var pan = Vec2.zero

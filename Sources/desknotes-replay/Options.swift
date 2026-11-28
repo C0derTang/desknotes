@@ -4,7 +4,7 @@ struct UsageError: Error { var message: String }
 
 /// Parsed command line.
 struct ReplayOptions {
-    enum Command { case synthetic, recording, bench, record, live }
+    enum Command { case synthetic, recording, bench, record, live, label }
 
     var command: Command = .synthetic
     var scenarios: [String] = ["writing", "pan", "pinch"]
@@ -18,17 +18,27 @@ struct ReplayOptions {
     var seconds: Double?
     var camera: String?
     var calibrationPath: String?
+    var labelsOut: String?
+    var labelDumpDir: String?
+    var labelTolerance = 1
     var redetect = false
 
     static let usage = """
         usage:
           desknotes-replay synthetic [--scenario writing|pan|pinch|all] [--seeds N] [--no-shadow] [--json]
-          desknotes-replay recording <dir> [--labels labels.json] [--dump-overlay <outdir> --every K] [--json]
-                                          [--redetect]  (re-run hand pose on the frame JPEGs, ignore hands.jsonl)
+          desknotes-replay recording <dir> [--labels labels.json [--label-tolerance K]]
+                                           [--dump-overlay <outdir> --every K] [--json]
+                                           [--redetect]  (re-run hand pose on the frame JPEGs, ignore hands.jsonl)
+          desknotes-replay label <dir> [--out labels.json] [--dump <outdir>] [--json]  (ground truth from ink onset)
+          desknotes-replay label synthetic [--seeds N] [--json]  (labeler accuracy on synthetic writing)
           desknotes-replay bench
           desknotes-replay record <dir> --seconds N [--camera <name-substring>]
           desknotes-replay live --seconds N [--camera <name-substring>] [--calibration <json>] [--json]
-        labels.json: [{"start": t0, "end": t1}] pen-down intervals in the recording's own timestamps (seconds).
+        labels.json: {"intervals": [{"start": t0, "end": t1}], "tips": [{"t": t, "x": nx, "y": ny}]}
+          (recording timestamps, image-space tips) or a bare [{"start", "end"}] array.
+          Label starts are the first new-ink frame minus 1 (estimated touch), ends the last new-ink frame, tips are
+          dated 1.2 frames before their ink appeared. --label-tolerance K (default 1) ignores the K frames on each
+          side of every labeled start/end when scoring contact; tips are compared at the same timestamp.
         """
 
     static func parse(_ args: [String]) throws -> ReplayOptions {
@@ -41,6 +51,7 @@ struct ReplayOptions {
         case "bench": o.command = .bench
         case "record": o.command = .record
         case "live": o.command = .live
+        case "label": o.command = .label
         default: throw UsageError(message: "unknown command '\(name)'")
         }
         func value(_ flag: String) throws -> String {
@@ -64,6 +75,13 @@ struct ReplayOptions {
             case "--no-shadow": o.shadow = false
             case "--json": o.json = true
             case "--labels": o.labels = try value(arg)
+            case "--out": o.labelsOut = try value(arg)
+            case "--dump": o.labelDumpDir = try value(arg)
+            case "--label-tolerance":
+                guard let k = Int(try value(arg)), k >= 0 else {
+                    throw UsageError(message: "--label-tolerance needs K >= 0")
+                }
+                o.labelTolerance = k
             case "--dump-overlay": o.overlayDir = try value(arg)
             case "--redetect": o.redetect = true
             case "--seconds":
@@ -77,7 +95,7 @@ struct ReplayOptions {
                 guard let k = Int(try value(arg)), k > 0 else { throw UsageError(message: "--every needs K > 0") }
                 o.every = k
             default:
-                if o.command == .recording || o.command == .record, o.recordingDir == nil, !arg.hasPrefix("--") {
+                if [.recording, .record, .label].contains(o.command), o.recordingDir == nil, !arg.hasPrefix("--") {
                     o.recordingDir = arg
                 } else {
                     throw UsageError(message: "unexpected argument '\(arg)'")
@@ -86,6 +104,7 @@ struct ReplayOptions {
         }
         if o.command == .recording, o.recordingDir == nil { throw UsageError(message: "recording needs <dir>") }
         if o.command == .record, o.recordingDir == nil { throw UsageError(message: "record needs <dir>") }
+        if o.command == .label, o.recordingDir == nil { throw UsageError(message: "label needs <dir>") }
         if o.command == .record || o.command == .live, o.seconds == nil {
             throw UsageError(message: "\(name) needs --seconds N")
         }
