@@ -3,8 +3,8 @@ import Foundation
 
 /// Deterministic software renderer for synthetic Desk View frames.
 ///
-/// Layer order: desk → ink → shadows (pen + hands, multiplied onto the desk) → hands → pen → ambient + sensor
-/// noise. All geometry is in pixel space with pixel centers at integer + 0.5. Identical specs give
+/// Layer order: desk → ink → shadows (pen + hands, multiplied onto the desk) → hands → pen (optionally
+/// motion-blurred) → optical Gaussian blur → ambient + sensor noise. All geometry is in pixel space with pixel centers at integer + 0.5. Identical specs give
 /// bit-identical output.
 public enum SceneRenderer {
     /// Renders `spec` and returns the image with its ground truth.
@@ -37,25 +37,20 @@ public enum SceneRenderer {
         let k = light.shadowPixelsPerMM
         var trueTipShadow: Vec2?
         if let pen = spec.pen {
+            // Lay the shadow out exactly like the pen body (apex cap centered `apexRadius` behind the tip), with
+            // each point displaced by its own height, so the shadow extremity is exactly `trueTipShadow`.
             let geo = PenGeometry(pen, imageSize: imageSize)
             let tipHeight = max(pen.height, 0)
-            let coneHeight = tipHeight + pen.gripHeightAboveTip * geo.coneLength / geo.length
-            let gripHeight = tipHeight + pen.gripHeightAboveTip
-            let tipS = geo.tip + shadowDir * (tipHeight * k)
-            let coneS = geo.tip + geo.axis * geo.coneLength + shadowDir * (coneHeight * k)
-            let gripS = geo.grip + shadowDir * (gripHeight * k)
-            let endHeight = tipHeight + pen.gripHeightAboveTip * (geo.length + geo.tail) / geo.length
-            let endS = geo.end + shadowDir * (endHeight * k)
-            let softTip = penumbra(tipHeight * k)
-            let softCone = penumbra(coneHeight * k)
-            let softGrip = penumbra(gripHeight * k)
-            mask.addCapsule(tipS, coneS, ra: geo.apexRadius, rb: geo.radius, softA: softTip, softB: softCone)
-            mask.addCapsule(coneS, gripS, ra: geo.radius, rb: geo.radius, softA: softCone, softB: softGrip)
-            if geo.tail > 0 {
-                let softEnd = penumbra(endHeight * k)
-                mask.addCapsule(gripS, endS, ra: geo.radius, rb: geo.radius, softA: softGrip, softB: softEnd)
+            func height(at s: Double) -> Double { tipHeight + pen.gripHeightAboveTip * s / geo.length }
+            func shadow(at s: Double) -> Vec2 { geo.tip + geo.axis * s + shadowDir * (height(at: s) * k) }
+            let stations = [geo.apexRadius, geo.coneLength, geo.length, geo.length + geo.tail]
+            let radii = [geo.apexRadius, geo.radius, geo.radius, geo.radius]
+            for i in 1..<stations.count where stations[i] > stations[i - 1] {
+                mask.addCapsule(
+                    shadow(at: stations[i - 1]), shadow(at: stations[i]), ra: radii[i - 1], rb: radii[i],
+                    softA: penumbra(height(at: stations[i - 1]) * k), softB: penumbra(height(at: stations[i]) * k))
             }
-            trueTipShadow = tipS / imageSize
+            trueTipShadow = (geo.tip + shadowDir * (tipHeight * k)) / imageSize
         }
         let handLandmarks = spec.hands.map {
             SyntheticHand.pixelLandmarks(
@@ -85,10 +80,13 @@ public enum SceneRenderer {
         }
         skin.blend(into: canvas, color: skinColor, alpha: 1)
 
-        // Pen on top of everything.
+        // Pen on top of everything, smeared over `penMotion` when the pen moved during the exposure.
         if let pen = spec.pen {
-            PenPainter.paint(PenGeometry(pen, imageSize: imageSize), pen: pen, into: canvas)
+            PenPainter.paint(pen, motion: spec.penMotion, imageSize: imageSize, into: canvas)
         }
+
+        // Optics: soft focus before sensor noise.
+        if spec.blurSigma > 0 { canvas.gaussianBlur(sigma: spec.blurSigma) }
 
         let image = canvas.quantize(ambient: light.ambient, noiseSigma: spec.noiseSigma, seed: spec.seed)
         return RenderedScene(
@@ -123,6 +121,93 @@ final class FloatCanvas {
     }
 
     deinit { rgb.deallocate() }
+
+    /// Separable Gaussian blur (kernel truncated at ±2σ, renormalized, edges clamped).
+    func gaussianBlur(sigma: Double) {
+        let radius = min(8, max(1, Int((2 * sigma).rounded(.up))))
+        let taps = 2 * radius + 1
+        let weights = UnsafeMutablePointer<Float>.allocate(capacity: taps)
+        let tmp = UnsafeMutablePointer<Float>.allocate(capacity: width * height * 3)
+        defer {
+            weights.deallocate()
+            tmp.deallocate()
+        }
+        var total = 0.0
+        var t = 0
+        while t < taps {
+            let d = Double(t - radius)
+            let wt = exp(-d * d / (2 * sigma * sigma))
+            weights[t] = Float(wt)
+            total += wt
+            t += 1
+        }
+        t = 0
+        while t < taps {
+            weights[t] /= Float(total)
+            t += 1
+        }
+        Self.blurPass(
+            from: rgb, to: tmp, count: width, lines: height, step: 3, lineStride: width * 3,
+            weights: weights, radius: radius)
+        Self.blurPass(
+            from: tmp, to: rgb, count: height, lines: width, step: width * 3, lineStride: 3,
+            weights: weights, radius: radius)
+    }
+
+    /// 1D convolution of interleaved RGB along `lines` lines of `count` pixels (`step` floats apart).
+    private static func blurPass(
+        from src: UnsafeMutablePointer<Float>, to dst: UnsafeMutablePointer<Float>, count: Int, lines: Int,
+        step: Int, lineStride: Int, weights: UnsafeMutablePointer<Float>, radius: Int
+    ) {
+        let last = count - 1
+        // Unrolled 5-tap interior path for the common sigma ≈ 1 kernel (the -Onone tap loop is the hot spot).
+        let fast = radius == 2
+        let w0 = weights[0]
+        let w1 = weights[1]
+        let w2 = weights[2]
+        let s2 = 2 * step
+        var line = 0
+        while line < lines {
+            let s = src + line * lineStride
+            let d = dst + line * lineStride
+            var i = 0
+            while i < count {
+                if fast && i >= 2 && i <= last - 2 {
+                    let c = s + i * step
+                    let m1 = c - step
+                    let m2 = c - s2
+                    let p1 = c + step
+                    let p2 = c + s2
+                    let o = d + i * step
+                    o[0] = c[0] * w2 + (m1[0] + p1[0]) * w1 + (m2[0] + p2[0]) * w0
+                    o[1] = c[1] * w2 + (m1[1] + p1[1]) * w1 + (m2[1] + p2[1]) * w0
+                    o[2] = c[2] * w2 + (m1[2] + p1[2]) * w1 + (m2[2] + p2[2]) * w0
+                    i += 1
+                    continue
+                }
+                var r: Float = 0
+                var g: Float = 0
+                var b: Float = 0
+                var k = -radius
+                while k <= radius {
+                    var j = i + k
+                    j = j < 0 ? 0 : (j > last ? last : j)
+                    let o = j * step
+                    let wt = weights[k + radius]
+                    r += s[o] * wt
+                    g += s[o + 1] * wt
+                    b += s[o + 2] * wt
+                    k += 1
+                }
+                let o = i * step
+                d[o] = r
+                d[o + 1] = g
+                d[o + 2] = b
+                i += 1
+            }
+            line += 1
+        }
+    }
 
     /// Applies ambient light and seeded gaussian sensor noise, then converts to BGRA bytes.
     func quantize(ambient: Double, noiseSigma: Double, seed: UInt64) -> BGRAImage {
@@ -493,6 +578,73 @@ struct PenGeometry {
 
 enum PenPainter {
     static let nibColor: (Float, Float, Float) = (34, 34, 39)
+
+    /// Paints `pen`; when `motion` (pixel displacement of the pen during the exposure, ending at the current
+    /// position) is non-zero, averages sub-frame renders along it so the pen is smeared like a real exposure.
+    static func paint(_ pen: PenSpec, motion: Vec2, imageSize: Vec2, into canvas: FloatCanvas) {
+        let g = PenGeometry(pen, imageSize: imageSize)
+        let travel = motion.length
+        guard travel >= 0.25, travel.isFinite else {
+            paint(g, pen: pen, into: canvas)
+            return
+        }
+        // Sub-frames at most ~1 px apart; a pure translation, so the union of the end bboxes covers all of them.
+        let steps = min(16, max(3, Int(travel.rounded(.up)) + 1))
+        let reach = g.radius + 2
+        let start = (tip: g.tip - motion, end: g.end - motion)
+        let x0 = max(0, Int((min(g.tip.x, g.end.x, start.tip.x, start.end.x) - reach).rounded(.down)))
+        let y0 = max(0, Int((min(g.tip.y, g.end.y, start.tip.y, start.end.y) - reach).rounded(.down)))
+        let x1 = min(canvas.width - 1, Int((max(g.tip.x, g.end.x, start.tip.x, start.end.x) + reach).rounded(.up)))
+        let y1 = min(canvas.height - 1, Int((max(g.tip.y, g.end.y, start.tip.y, start.end.y) + reach).rounded(.up)))
+        guard x0 <= x1, y0 <= y1 else { return }
+        let rowLen = (x1 - x0 + 1) * 3
+        let rows = y1 - y0 + 1
+        let base = UnsafeMutablePointer<Float>.allocate(capacity: rowLen * rows)
+        let acc = UnsafeMutablePointer<Float>.allocate(capacity: rowLen * rows)
+        defer {
+            base.deallocate()
+            acc.deallocate()
+        }
+        acc.initialize(repeating: 0, count: rowLen * rows)
+        let rgb = canvas.rgb
+        var r = 0
+        while r < rows {
+            (base + r * rowLen).update(from: rgb + ((y0 + r) * canvas.width + x0) * 3, count: rowLen)
+            r += 1
+        }
+        var step = 0
+        while step < steps {
+            var sub = pen
+            let back = 1 - Double(step) / Double(steps - 1)
+            sub.tip = (g.tip - motion * back) / imageSize
+            paint(PenGeometry(sub, imageSize: imageSize), pen: sub, into: canvas)
+            r = 0
+            while r < rows {
+                let row = rgb + ((y0 + r) * canvas.width + x0) * 3
+                let a = acc + r * rowLen
+                var i = 0
+                while i < rowLen {
+                    a[i] += row[i]
+                    i += 1
+                }
+                row.update(from: base + r * rowLen, count: rowLen)
+                r += 1
+            }
+            step += 1
+        }
+        let inv = 1 / Float(steps)
+        r = 0
+        while r < rows {
+            let row = rgb + ((y0 + r) * canvas.width + x0) * 3
+            let a = acc + r * rowLen
+            var i = 0
+            while i < rowLen {
+                row[i] = a[i] * inv
+                i += 1
+            }
+            r += 1
+        }
+    }
 
     /// Anti-aliased capsule tip → grip → tail end with a conical dark nib over the last ~8% and cylindrical shading.
     static func paint(_ g: PenGeometry, pen: PenSpec, into canvas: FloatCanvas) {

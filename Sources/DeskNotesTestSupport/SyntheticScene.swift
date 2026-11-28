@@ -122,13 +122,17 @@ public struct SceneSpec: Sendable {
     public var seed: UInt64
     /// Height of the hands above the desk for their shadows, in mm (a pen-grip hand also rises with the pen).
     public var handHeightMM: Double
+    /// Optical blur (Gaussian sigma in pixels) applied before sensor noise; real Desk View frames are soft.
+    public var blurSigma: Double
+    /// Pixel-space displacement of the pen during the exposure, ending at its current position (motion blur).
+    public var penMotion: Vec2
 
     /// Creates a scene; defaults to an empty 960×720 wood desk under the default light.
     public init(
         size: (width: Int, height: Int) = (960, 720), desk: DeskTexture = .wood(seed: 1),
         light: LightSpec = LightSpec(), pen: PenSpec? = nil, hands: [SyntheticHandPlacement] = [],
         inkPolyline: [Vec2] = [], inkStrokes: [[Vec2]] = [], noiseSigma: Double = 2.5, seed: UInt64 = 0,
-        handHeightMM: Double = 15
+        handHeightMM: Double = 15, blurSigma: Double = 1, penMotion: Vec2 = .zero
     ) {
         self.size = size
         self.desk = desk
@@ -140,6 +144,8 @@ public struct SceneSpec: Sendable {
         self.noiseSigma = noiseSigma
         self.seed = seed
         self.handHeightMM = handHeightMM
+        self.blurSigma = blurSigma
+        self.penMotion = penMotion
     }
 
     /// Image size in pixels as a vector.
@@ -151,7 +157,7 @@ public struct RenderedScene: Sendable {
     public var image: BGRAImage
     /// Ground-truth landmarks (image space, top-left), consistent with the drawn hands; same order as the spec.
     public var hands: [HandObservation]
-    /// Image space.
+    /// Image space; with motion blur this is the end-of-exposure position (the leading end of the smear).
     public var trueTip: Vec2?
     /// Image space: where the tip's shadow falls (equals `trueTip` when the pen touches).
     public var trueTipShadow: Vec2?

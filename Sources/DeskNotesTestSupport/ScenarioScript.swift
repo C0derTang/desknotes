@@ -32,21 +32,31 @@ public enum Scenarios {
     public static let travelSpeed = 450.0
     /// Distance from the camera to the desk in mm (drives apparent hand/pen scale with height).
     public static let cameraHeightMM = 350.0
+    /// Camera exposure time in seconds; the pen is motion-blurred over the distance it moves during it
+    /// (dim desk light keeps exposures long: ~3.7 px smear at writing speed and 30 fps).
+    public static let exposureTime = 1.0 / 60
 
     /// Writes `strokes` (image space) with the pen touching, lifting to `liftHeightMM` between strokes.
     /// Sequence: hover → descend → stroke → lift → travel → descend → … → lift → hover. Ink accumulates behind
-    /// the tip. The pen-grip hand follows the pen and grows slightly with height (perspective).
+    /// the tip. The pen-grip hand follows the pen and grows slightly with height (perspective), and the pen is
+    /// motion-blurred over `exposureTime`. `liftHeightMM` is clamped to at least 0.5 mm so lifted frames always
+    /// have a real gap. `strokeIndex` is the index into `strokes` as given (empty strokes are skipped but keep
+    /// their slot).
     public static func writingStrokes(strokes: [[Vec2]], fps: Double, liftHeightMM: Double, seed: UInt64)
         -> [ScenarioFrame]
     {
         let size = Vec2(Double(frameSize.width), Double(frameSize.height))
-        let paths = strokes.map { $0.map { $0 * size } }.filter { !$0.isEmpty }
-        guard let firstPoint = paths.first?.first, fps > 0 else { return [] }
+        let paths = strokes.enumerated().compactMap { k, stroke in
+            stroke.isEmpty ? nil : (index: k, points: stroke.map { $0 * size })
+        }
+        guard let firstPoint = paths.first?.points.first, fps > 0 else { return [] }
         let lift = max(liftHeightMM, 0.5)
         let transition = max(2, Int((0.2 * fps).rounded()))
         var rng = SeededRandom(seed: seed ^ 0x5EED_F00D)
         var frames: [ScenarioFrame] = []
         var finished: [[Vec2]] = []
+        var previousTip: Vec2?
+        let exposureFraction = min(max(exposureTime * fps, 0), 1)
 
         func emit(_ tipPx: Vec2, height: Double, current: [Vec2]?, stroke: Int?) {
             let wobble = 0.012 * rng.nextGaussian()
@@ -57,16 +67,18 @@ public enum Scenarios {
             let hand = SyntheticHand.penGripPlacement(for: pen, scale: handScale * persp, imageSize: size)
             var ink = finished.map { $0.map { $0 / size } }
             if let current, !current.isEmpty { ink.append(current.map { $0 / size }) }
+            let motion = previousTip.map { (tipPx - $0) * exposureFraction } ?? .zero
+            previousTip = tipPx
             let spec = SceneSpec(
                 size: frameSize, desk: .wood(seed: seed), pen: pen, hands: [hand], inkStrokes: ink,
-                seed: seed &+ UInt64(frames.count))
+                seed: seed &+ UInt64(frames.count), penMotion: motion)
             frames.append(
                 ScenarioFrame(
                     timestamp: Double(frames.count) / fps, spec: spec, penTouching: height <= 0, strokeIndex: stroke))
         }
 
         for _ in 0..<transition { emit(firstPoint, height: lift, current: nil, stroke: nil) }
-        for (k, path) in paths.enumerated() {
+        for (order, (k, path)) in paths.enumerated() {
             // Descend: heights stay strictly above zero until the first drawing frame.
             for i in 0..<transition {
                 let t = Double(i + 1) / Double(transition + 1)
@@ -82,8 +94,8 @@ public enum Scenarios {
                 let t = Double(i + 1) / Double(transition)
                 emit(end, height: lift * (0.5 - 0.5 * cos(Double.pi * t)), current: nil, stroke: nil)
             }
-            if k + 1 < paths.count {
-                let next = paths[k + 1][0]
+            if order + 1 < paths.count {
+                let next = paths[order + 1].points[0]
                 let n = max(1, Int((end.distance(to: next) / (travelSpeed / fps)).rounded(.up)))
                 for i in 1...n {
                     emit(Vec2.lerp(end, next, Double(i) / Double(n)), height: lift, current: nil, stroke: nil)
