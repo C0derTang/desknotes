@@ -135,10 +135,11 @@ public struct DeskViewGestureHand: Sendable {
             chains[.little] = chain(.little, angle: 0.18, foreshortening: resting)
             thumb = [Vec2(-0.45, -0.75), Vec2(-0.62, -0.42), Vec2(-0.66, -0.15), Vec2(-0.6, 0.08)]
         case .flat:
-            chains[.index] = chain(.index, angle: 0.07, foreshortening: straight)
+            // Converging so neighbouring tips end ≈ 0.2 knuckle widths apart, as on real clips.
+            chains[.index] = chain(.index, angle: 0.08, foreshortening: straight)
             chains[.middle] = chain(.middle, angle: 0.0, foreshortening: straight)
-            chains[.ring] = chain(.ring, angle: -0.05, foreshortening: straight)
-            chains[.little] = chain(.little, angle: -0.1, foreshortening: straight)
+            chains[.ring] = chain(.ring, angle: -0.1, foreshortening: straight)
+            chains[.little] = chain(.little, angle: -0.25, foreshortening: straight)
             thumb = [Vec2(-0.45, -0.75), Vec2(-0.7, -0.45), Vec2(-0.78, -0.15), Vec2(-0.75, 0.1)]
         case .spread(let spread):
             // Index tip sideways offset from the middle tip ≈ MCP gap + index length × sin(angle).

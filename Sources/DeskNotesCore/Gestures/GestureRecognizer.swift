@@ -31,6 +31,16 @@ public struct GestureRecognizer: GestureRecognizing {
         public var minScale: Double = 0.8
         /// Per-event zoom scale clamp.
         public var maxScale: Double = 1.25
+        /// Two fingers: no zoom until their distance differs by this fraction from its mean since the gesture engaged.
+        public var minPinchZoomChange: Double = 0.08
+        /// Two fingers: how many past frames of index–middle distance are remembered for the zoom reference …
+        public var pinchBackdateFrames: Int = 4
+        /// … and how many of the oldest of them seed it (the rest are the frames the role switch itself took).
+        public var pinchBackdateSamples: Int = 2
+        /// Two fingers: no pan until their midpoint moved this many hand scales (knuckle widths) from where it engaged.
+        public var minPinchPanKnuckles: Double = 0.1
+        /// Two fingers: leash radius in hand scales (the pixel `deadzonePixels` applies when larger).
+        public var pinchDeadzoneKnuckles: Double = 0.015
         /// Two fingers closer than this (pixels) produce no zoom (scale would be ill-conditioned).
         public var minPinchDistancePixels: Double = 4
         /// Outlier gate: a fingertip farther than this many hand scales (knuckle widths) per frame from its
@@ -69,6 +79,13 @@ public struct GestureRecognizer: GestureRecognizing {
     /// Leash anchors (pixel space) of the emitted position and two-finger distance.
     private var anchorPoint: Vec2 = .zero
     private var anchorDistance: Double = 0
+    /// Whether the engaged two-finger gesture has passed its zoom / pan engage thresholds.
+    private var pinchZoomUnlocked = false
+    private var pinchPanUnlocked = false
+    /// Two-finger distances (pixels) while zoom is still locked, for its median reference.
+    private var lockedDistances: [Double] = []
+    /// Recent index–middle tip distances (pixels) of a lone hand, oldest first (see `recordPairDistance`).
+    private var pairHistory: [Double] = []
     /// Accepted raw fingertips (pixel space), their velocities (pixels/second), time and contributing hand count.
     private var lastTips: [Vec2] = []
     private var lastVelocities: [Vec2] = []
@@ -100,6 +117,14 @@ public struct GestureRecognizer: GestureRecognizing {
 
     /// Processes one frame; `roles` parallels `frame.hands`.
     public mutating func update(_ frame: FrameInput, roles: [HandRole], mapping: any DeskMapping) -> [NavigationEvent] {
+        let events = process(frame, roles: roles, mapping: mapping)
+        recordPairDistance(frame, roles: roles)
+        return events
+    }
+
+    private mutating func process(_ frame: FrameInput, roles: [HandRole], mapping: any DeskMapping)
+        -> [NavigationEvent]
+    {
         // Writing must never navigate.
         if roles.contains(.penGrip) {
             let wasEngaged = engaged != nil
@@ -196,7 +221,9 @@ public struct GestureRecognizer: GestureRecognizing {
             pendingCount = 0
         }
         if missCount > parameters.releaseFrames || idleCount > parameters.idleReleaseFrames {
+            let history = pairHistory
             reset()
+            pairHistory = history
             return [.ended]
         }
         return []
@@ -218,6 +245,7 @@ public struct GestureRecognizer: GestureRecognizing {
         lastHandCount = 0
         outlierTips = []
         outlierCount = 0
+        pairHistory = []
         resetFilters()
     }
 
@@ -296,6 +324,23 @@ public struct GestureRecognizer: GestureRecognizing {
         idleCount = 0
         anchorPoint = point
         anchorDistance = distance
+        pinchZoomUnlocked = false
+        pinchPanUnlocked = false
+        // Seed the zoom reference with the distance from just before the two-finger role was recognized (the role
+        // classifier needs a few frames to switch, and users spread their fingers right then).
+        lockedDistances = mode == .pinch ? Array(pairHistory.prefix(parameters.pinchBackdateSamples)) : []
+    }
+
+    /// Remembers this frame's index–middle tip distance (pixels) of a lone hand that reports both tips, whatever
+    /// its role, so a two-finger gesture can measure zoom from before it was recognized.
+    private mutating func recordPairDistance(_ frame: FrameInput, roles: [HandRole]) {
+        guard frame.hands.count == 1, !roles.contains(.penGrip),
+            let i = HandMetrics.pixel(.indexTip, frame.hands[0], frame.image.size),
+            let m = HandMetrics.pixel(.middleTip, frame.hands[0], frame.image.size)
+        else { return }
+        pairHistory.append(i.distance(to: m))
+        let keep = max(parameters.pinchBackdateFrames, 0)
+        if pairHistory.count > keep { pairHistory.removeFirst(pairHistory.count - keep) }
     }
 
     /// Smoothed control point (single tip, or two-finger midpoint) and two-finger distance, pixel space.
@@ -311,9 +356,30 @@ public struct GestureRecognizer: GestureRecognizing {
         -> [NavigationEvent]
     {
         var events: [NavigationEvent] = []
-        let r = parameters.deadzonePixels
+        var r = parameters.deadzonePixels
 
-        if mode == .pinch, distance.isFinite, anchorDistance >= parameters.minPinchDistancePixels,
+        if mode == .pinch {
+            // Two-finger engage thresholds (hand-relative): landmark jitter on a resting spread hand must neither zoom
+            // nor pan. Zoom starts once the distance differs by `minPinchZoomChange` from its mean since engaging
+            // (zoom is then measured from that mean); pan starts once the midpoint moved `minPinchPanKnuckles`
+            // (re-anchored there, no jump).
+            r = max(r, parameters.pinchDeadzoneKnuckles * lastScale)
+            if !pinchZoomUnlocked, distance.isFinite, distance > 0 {
+                // Reference = median distance since (just before) engaging: one noisy sample cannot bias it, and a
+                // spread that has just begun does not drag it along.
+                lockedDistances.append(distance)
+                if lockedDistances.count > 31 { lockedDistances.removeFirst() }
+                let sorted = lockedDistances.sorted()
+                anchorDistance = sorted[sorted.count / 2]
+                if abs(distance / anchorDistance - 1) >= parameters.minPinchZoomChange { pinchZoomUnlocked = true }
+            }
+            if !pinchPanUnlocked, point.distance(to: anchorPoint) >= parameters.minPinchPanKnuckles * lastScale {
+                pinchPanUnlocked = true
+                anchorPoint = point
+            }
+        }
+
+        if mode == .pinch, pinchZoomUnlocked, distance.isFinite, anchorDistance >= parameters.minPinchDistancePixels,
             distance >= parameters.minPinchDistancePixels
         {
             let gap = distance - anchorDistance
@@ -326,14 +392,14 @@ public struct GestureRecognizer: GestureRecognizing {
                     events.append(.zoom(scale: scale, anchor: anchor))
                 }
             }
-        } else if mode == .pinch, distance.isFinite {
+        } else if mode == .pinch, pinchZoomUnlocked, distance.isFinite {
             // Distance too small to define a ratio: track it without zooming.
             anchorDistance = distance
         }
 
         let offset = point - anchorPoint
         let len = offset.length
-        if len > r, point.x.isFinite, point.y.isFinite {
+        if mode == .pan || pinchPanUnlocked, len > r, point.x.isFinite, point.y.isFinite {
             let next = anchorPoint + offset * ((len - r) / len)
             let delta =
                 mapping.deskPoint(fromImage: next / imageSize) - mapping.deskPoint(fromImage: anchorPoint / imageSize)

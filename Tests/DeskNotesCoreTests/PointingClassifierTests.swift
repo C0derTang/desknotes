@@ -105,6 +105,96 @@ private enum RealLike {
         #expect(error < 1)
     }
 
+    /// A writing hand seen from above: the real thumb reaches past the (bent) index tip. The thumb label must not
+    /// stand in for the pointer when the index tip is reported elsewhere.
+    @Test func leadingRealThumbWithIndexTipIsNotPointing() {
+        var rng = SeededRandom(seed: 3)
+        let hand = DeskViewGestureHand(pose: .pointResting, knuckles: Vec2(520, 640), rotation: -0.3)
+        let width = hand.knuckleWidth
+        let forward = Vec2(sin(hand.rotation), -cos(hand.rotation))
+        let across = Vec2(cos(hand.rotation), sin(hand.rotation))
+        let joints = hand.pixelJoints()
+        var obs = hand.observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0), rng: &rng)
+        // Index bent (tip folded back behind its PIP); thumb tip 0.3 knuckle widths beyond where the index tip was, to the side.
+        let indexTip = joints[.indexPIP]! - forward * (0.1 * width)
+        let thumbTip = joints[.indexTip]! + forward * (0.3 * width) - across * (0.3 * width)
+        obs.joints[.indexTip] = JointPoint(location: indexTip / RealLike.size, confidence: 0.9)
+        obs.joints[.thumbTip] = JointPoint(location: thumbTip / RealLike.size, confidence: 0.9)
+        let role = PointingClassifier().role(obs, imageSize: RealLike.size)
+        #expect(role == .idle)
+        let m = PointingClassifier.measure(obs, imageSize: RealLike.size)
+        #expect(m?.pointer == .index)
+    }
+
+    /// Only index and middle parted while ring and little stay together (a hand letting go of a pen): not a zoom.
+    @Test func partedIndexWithClosedOuterFingersIsNotTwoFingers() {
+        var rng = SeededRandom(seed: 4)
+        let hand = DeskViewGestureHand(pose: .flat, knuckles: Vec2(520, 640), rotation: -0.3)
+        let across = Vec2(cos(hand.rotation), sin(hand.rotation))
+        var obs = hand.observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0), rng: &rng)
+        for joint in [HandJoint.indexDIP, .indexTip] {
+            let p = obs.joints[joint]!.location * RealLike.size - across * (0.3 * hand.knuckleWidth)
+            obs.joints[joint] = JointPoint(location: p / RealLike.size, confidence: 0.9)
+        }
+        let m = PointingClassifier.measure(obs, imageSize: RealLike.size)
+        let spread = m?.pairSpread ?? 0
+        let outer = m?.outerSpread ?? 1
+        #expect(spread > 0.4)
+        #expect(outer < 0.26)
+        #expect(PointingClassifier().role(obs, imageSize: RealLike.size) == .idle)
+    }
+
+    /// A resting spread hand with 3 % landmark jitter for 3 s neither zooms nor pans noticeably.
+    @Test func stationarySpreadHandDoesNotDrift() {
+        var noise = SeededRandom(seed: 15)
+        var p = RealLike.Pipeline()
+        let hand = DeskViewGestureHand(pose: .spread(0.5), knuckles: Vec2(470, 640), rotation: -0.2)
+        for _ in 0..<90 {
+            p.step(hand.observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.03), rng: &noise))
+        }
+        let zoom = p.zoomProduct
+        let path = p.pans.reduce(0) { $0 + $1.length }
+        print("Stationary spread hand: zoom product \(zoom), pan path \(path) px")
+        #expect(zoom >= 0.97 && zoom <= 1.03)
+        #expect(path < 10)
+    }
+
+    /// Frames too sparse to judge keep a pointing role only for `maxNoEvidenceFrames`, then it turns idle.
+    @Test func pointingWithoutEvidenceExpires() {
+        var rng = SeededRandom(seed: 5)
+        var classifier = HandRoleClassifier()
+        let hand = DeskViewGestureHand(pose: .pointResting, knuckles: Vec2(480, 640))
+        let distal = Set(HandJoint.allCases).subtracting([.indexMCP, .middleMCP, .ringMCP, .littleMCP, .wrist])
+        var roles: [HandRole] = []
+        for i in 0..<20 {
+            let artifacts = DeskViewArtifacts(dropped: i < 5 ? [] : distal)
+            let obs = hand.observation(imageSize: RealLike.size, artifacts: artifacts, rng: &rng)
+            roles.append(classifier.classify(RealLike.frame([obs], t: Double(i) / 30))[0])
+        }
+        let limit = HandRoleClassifier.Parameters().maxNoEvidenceFrames
+        #expect(roles[4] == RealLike.one)
+        #expect(roles[4 + limit] == RealLike.one)
+        #expect(roles[5 + limit] == .idle)
+    }
+
+    /// The lone-track rule must not hand a pointing role to a hand that appears far away.
+    @Test func loneTrackRoleDoesNotJumpToADistantHand() {
+        var rng = SeededRandom(seed: 6)
+        var classifier = HandRoleClassifier()
+        let near = DeskViewGestureHand(pose: .pointResting, knuckles: Vec2(250, 640), knuckleWidth: 150)
+        let far = DeskViewGestureHand(pose: .flat, knuckles: Vec2(250 + 150 * 3.5, 640), knuckleWidth: 150)
+        var last: HandRole = .idle
+        for i in 0..<8 {
+            let obs = near.observation(imageSize: RealLike.size, rng: &rng)
+            last = classifier.classify(RealLike.frame([obs], t: Double(i) / 30))[0]
+        }
+        #expect(last == RealLike.one)
+        _ = classifier.classify(RealLike.frame([], t: 8.0 / 30))
+        let obs = far.observation(imageSize: RealLike.size, rng: &rng)
+        let role = classifier.classify(RealLike.frame([obs], t: 9.0 / 30))[0]
+        #expect(role == .idle)
+    }
+
     @Test func tooFewJointsIsUndetermined() {
         var rng = SeededRandom(seed: 2)
         let hand = DeskViewGestureHand(pose: .pointResting, knuckles: Vec2(480, 640))
@@ -210,7 +300,8 @@ private enum RealLike {
         let coverage = Double(spreadFrames.filter { active[$0] }.count) / Double(spreadFrames.count)
         print("Real-like zoom: product \(zoom) vs tip-distance ratio \(truth), coverage \(coverage)")
         #expect(zoomError < 0.1)
-        #expect(coverage >= 0.8)
+        // The first ~8 % of the spread only engages (stationary-jitter guard), so coverage < 100 %.
+        #expect(coverage >= 0.7)
     }
 
     /// A flat hand (fingers together) sliding 150 px and resting never navigates.

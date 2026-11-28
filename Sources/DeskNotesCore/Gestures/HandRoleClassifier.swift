@@ -19,6 +19,15 @@ public struct HandRoleClassifier: HandRoleClassifying {
         public var framesToSwitchFingers: Int = 2
         /// Consecutive frames needed to switch *into* `penGrip` (fast, so writing hands stop navigation at once).
         public var framesToEnterPenGrip: Int = 1
+        /// A pointing hand whose pose cannot be measured (too few joints) keeps pointing for at most this many
+        /// consecutive frames (≈ 0.27 s at 30 fps; blurred fast sweeps on real clips last about that long), then
+        /// turns idle.
+        public var maxNoEvidenceFrames: Int = 8
+        /// The single remaining track is given to the single visible hand beyond the normal `maxTrackJump` gate only
+        /// when it missed at most this many frames (a fast sweep often drops the hand for ~5 frames) …
+        public var maxMissedFramesForLoneTrack: Int = 5
+        /// … and the hand's anchor is within this many palm sizes of it (normal gate: `maxTrackJump`).
+        public var maxLoneTrackJump: Double = 2.5
         /// Frames an unmatched track is kept alive, so a hand lost by Vision for a moment keeps its role.
         public var maxMissedFrames: Int = 5
         /// Max wrist travel between frames (in palm sizes) for two observations to be the same hand.
@@ -40,6 +49,8 @@ public struct HandRoleClassifier: HandRoleClassifying {
         var candidate: HandRole
         var candidateCount: Int
         var missedFrames = 0
+        /// Consecutive frames in which a pointing role was kept only for lack of evidence.
+        var noEvidenceFrames = 0
     }
 
     private var tracks: [Track] = []
@@ -73,9 +84,14 @@ public struct HandRoleClassifier: HandRoleClassifying {
             trackForHand[p.hand] = p.track
             usedTracks.insert(p.track)
         }
-        // One hand and one track: during fast moves and Vision dropouts the anchor can leap past the gate (blurred
-        // frames report a handful of scattered joints), but it is still the same hand, so it keeps its role.
-        if hands.count == 1, tracks.count == 1, trackForHand[0] == nil, anchors[0] != nil {
+        // One hand and one track: during fast moves the anchor can leap past the gate (blurred frames report a
+        // handful of scattered joints), but it is still the same hand, so it keeps its role.
+        // Bounded in time and distance so a role does not carry over to a different hand.
+        if hands.count == 1, tracks.count == 1, trackForHand[0] == nil, let anchor = anchors[0],
+            tracks[0].missedFrames <= parameters.maxMissedFramesForLoneTrack,
+            anchor.distance(to: tracks[0].anchor)
+                <= parameters.maxLoneTrackJump * max(tracks[0].palmSize, palms[0] ?? 0)
+        {
             trackForHand[0] = 0
             usedTracks.insert(0)
         }
@@ -100,12 +116,18 @@ public struct HandRoleClassifier: HandRoleClassifying {
                 if let m = PointingClassifier.measure(hand, imageSize: imageSize) {
                     // Hysteresis: a pointing hand keeps its pose on weaker evidence than it took to enter it.
                     if PointingClassifier(parameters: parameters.pointing).holds(track.role, m) { raw = track.role }
-                } else {
+                } else if track.noEvidenceFrames < parameters.maxNoEvidenceFrames {
                     // Too few joints to judge the pose (motion blur, Vision dropout): no evidence either way, so
-                    // a pointing hand keeps pointing instead of decaying to idle.
+                    // a pointing hand keeps pointing for a while instead of decaying to idle.
                     evidence = false
+                } else {
+                    // Still nothing to judge: let it go idle at once rather than hold the pose indefinitely.
+                    track.role = .idle
+                    track.candidate = .idle
+                    track.candidateCount = 0
                 }
             }
+            track.noEvidenceFrames = evidence ? 0 : track.noEvidenceFrames + 1
             if evidence, raw == track.role {
                 track.candidate = raw
                 track.candidateCount = 0
@@ -142,18 +164,15 @@ public struct HandRoleClassifier: HandRoleClassifying {
 
     /// Single-frame role of `hand` (no hysteresis).
     public func instantaneousRole(_ hand: HandObservation, imageSize: Vec2) -> HandRole {
-        let pointing = PointingClassifier(parameters: parameters.pointing)
-        guard let index = HandMetrics.extension(of: .index, in: hand, imageSize: imageSize) else {
-            return pointing.role(hand, imageSize: imageSize)
-        }
         let p = parameters
-
-        if let pinch = HandMetrics.pinchRatio(hand, imageSize: imageSize), pinch < p.maxPenPinchRatio,
+        // Pen grip is decided first; only a hand that is not holding a pen can point.
+        if let index = HandMetrics.extension(of: .index, in: hand, imageSize: imageSize),
+            let pinch = HandMetrics.pinchRatio(hand, imageSize: imageSize), pinch < p.maxPenPinchRatio,
             index < p.maxPenIndexExtension, index >= p.minPenIndexExtension
         {
             return .penGrip
         }
 
-        return pointing.role(hand, imageSize: imageSize)
+        return PointingClassifier(parameters: p.pointing).role(hand, imageSize: imageSize)
     }
 }

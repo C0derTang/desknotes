@@ -29,6 +29,10 @@ public struct PointingClassifier: Sendable {
         public var maxPairReachTrail: Double = 0.75
         /// Two fingers: smallest sideways index–middle tip distance. A flat hand keeps its fingers together (≈ 0.2–0.3).
         public var minPairSpread: Double = 0.34
+        /// Two fingers with the ring finger extended (a spread hand): the larger middle–ring / ring–little sideways
+        /// tip gap must be at least this. A hand that only parts index and middle (e.g. after letting go of a pen)
+        /// keeps the others together (≈ 0.1–0.2); a real spread fans them all (≈ 0.26–0.5).
+        public var minOuterSpread: Double = 0.26
         /// A hand already pointing keeps one finger while its lead stays at least this (hysteresis).
         public var holdLeadMargin: Double = 0.12
         /// A hand already pointing with two fingers keeps them while their sideways spread stays at least this.
@@ -60,6 +64,9 @@ public struct PointingClassifier: Sendable {
         public var pairSpread: Double?
         /// The smaller of the index and middle tip reaches ahead of the knuckles.
         public var pairExtension: Double?
+        /// Larger sideways gap of middle–ring and ring–little tips, when the ring finger is extended; nil when it is
+        /// curled or unreported (a V sign).
+        public var outerSpread: Double?
     }
 
     /// Current parameters.
@@ -88,6 +95,7 @@ public struct PointingClassifier: Sendable {
     /// True when `m` shows index and middle extended side by side and spread apart.
     public func isTwoFingers(_ m: Measurement) -> Bool {
         guard let gap = m.pairReachGap, let spread = m.pairSpread, let ext = m.pairExtension else { return false }
+        if let outer = m.outerSpread, outer < parameters.minOuterSpread { return false }
         return gap <= parameters.maxPairReachGap && gap >= -parameters.maxPairReachTrail
             && spread >= parameters.minPairSpread
             && ext >= parameters.minExtension
@@ -137,7 +145,16 @@ public struct PointingClassifier: Sendable {
         func reach(_ p: Vec2) -> Double { (p - base).dot(forward) / scale }
 
         var m = Measurement(forward: forward, scale: scale, leadAgainstTips: false)
-        let candidates: [(Finger, Vec2)] = [Finger.index, .thumb].compactMap { f in px(f.tip).map { (f, $0) } }
+        // The thumb tip stands in for the pointer only when Vision put its label on the index tip: no index tip
+        // reported, or both labels on (almost) the same spot. A real thumb that leads (e.g. a writing grip) is not one.
+        var candidates: [(Finger, Vec2)] = []
+        let indexTip = px(.indexTip)
+        if let indexTip { candidates.append((.index, indexTip)) }
+        if let thumbTip = px(.thumbTip),
+            indexTip.map({ $0.distance(to: thumbTip) <= maxThumbStandInDistance * scale }) ?? true
+        {
+            candidates.append((.thumb, thumbTip))
+        }
         if let best = candidates.max(by: { reach($0.1) < reach($1.1) }) {
             m.pointer = best.0
             m.pointerTip = best.1
@@ -156,6 +173,12 @@ public struct PointingClassifier: Sendable {
             m.pairReachGap = reach(i) - reach(mid)
             m.pairSpread = abs((i - mid).cross(forward)) / scale
             m.pairExtension = min(reach(i), reach(mid))
+            // An extended ring finger must be spread too (a whole-hand spread), not lie against its neighbours.
+            if let ring = px(.ringTip), reach(ring) >= extendedRingReach {
+                var gaps = [abs((mid - ring).cross(forward)) / scale]
+                if let little = px(.littleTip) { gaps.append(abs((ring - little).cross(forward)) / scale) }
+                m.outerSpread = gaps.max()
+            }
         }
         return m
     }
@@ -173,6 +196,12 @@ public struct PointingClassifier: Sendable {
         case .little: 1.2
         }
     }
+
+    /// Ring tip reach (knuckle widths) above which the ring finger counts as extended for `outerSpread`.
+    static let extendedRingReach = 0.9
+
+    /// Largest index-tip ↔ thumb-tip distance (knuckle widths) at which the thumb label may stand in for the index.
+    static let maxThumbStandInDistance = 0.15
 
     /// Knuckle width ≈ palm size × this (adult proportions; used when only the wrist-based palm size is known).
     static let knuckleWidthPerPalm = 0.75
