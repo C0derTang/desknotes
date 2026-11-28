@@ -1,9 +1,19 @@
+import AVFoundation
 import AppKit
 import DeskNotesCapture
 import DeskNotesCore
 import SwiftUI
 
-/// Observable app state: the drawing, the viewport, pen settings and camera UI state.
+/// Camera / tracking pipeline status shown in the inspector.
+enum CameraStatus: Equatable {
+    case idle
+    case starting
+    case running
+    case denied
+    case failed(String)
+}
+
+/// Observable app state: the drawing, the viewport, pen settings, camera, calibration and tracking state.
 @MainActor
 final class AppModel: ObservableObject {
     @Published var document = CanvasDocument()
@@ -13,17 +23,64 @@ final class AppModel: ObservableObject {
     @Published var selectedCameraID: String? {
         didSet { if oldValue != selectedCameraID { onCameraSelectionChanged?(selectedCameraID) } }
     }
-    @Published var showCameraPreview = true
-    @Published var showDebugOverlay = false
+    @Published var showCameraPreview =
+        UserDefaults.standard.object(forKey: "DeskNotes.showCameraPreview") as? Bool ?? true
+    {
+        didSet {
+            controller.setPreviewEnabled(showCameraPreview)
+            UserDefaults.standard.set(showCameraPreview, forKey: "DeskNotes.showCameraPreview")
+        }
+    }
+    @Published var showDebugOverlay = UserDefaults.standard.bool(forKey: "DeskNotes.showDebugOverlay") {
+        didSet { UserDefaults.standard.set(showDebugOverlay, forKey: "DeskNotes.showDebugOverlay") }
+    }
     @Published var showInspector = true
     /// Cursor position while hovering the canvas. A separate object so hover moves do not invalidate views that
     /// observe `AppModel` (toolbar, inspector, committed strokes).
     let hover = HoverState()
     /// Smoothed-polyline cache for committed strokes.
     let strokeCache = StrokeRenderCache()
-    /// Latest camera frame to show in the preview pane. Wave 3 capture wiring publishes into this.
-    @Published var previewImage: CGImage?
+    /// Throttled live tracking data for the preview / debug overlay (separate object: it changes ~15×/s).
+    let tracking = TrackingState()
     @Published private(set) var cameras: [CameraInfo] = []
+    @Published private(set) var cameraStatus: CameraStatus = .idle
+
+    /// Tracking settings (pen-down mode, tip mode, contact thresholds); persisted and pushed to the engine live.
+    @Published var trackingSettings: TrackingSettings {
+        didSet {
+            let valid = trackingSettings.validated()
+            if valid != trackingSettings { trackingSettings = valid }
+            guard trackingSettings != oldValue else { return }
+            SettingsStore.save(trackingSettings)
+            controller.update(settings: trackingSettings)
+            if trackingSettings.penDownMode != .external { setSpaceHeld(false) }
+        }
+    }
+    /// Desk calibration; persisted and pushed to the engine live (the engine resets, dropping any active stroke).
+    @Published var calibration: Calibration {
+        didSet {
+            guard calibration != oldValue else { return }
+            SettingsStore.save(calibration)
+            deskMapping = calibration.makeMapping()
+            controller.update(mapping: deskMapping)
+        }
+    }
+    /// Image → desk mapping built from `calibration`.
+    private(set) var deskMapping: any DeskMapping
+    /// Corner handles are shown on the preview.
+    @Published var isEditingCalibration = false
+    /// The next click on the preview samples the marker color.
+    @Published var isPickingMarkerColor = false
+    /// Result of the last calibration action (e.g. "No paper found").
+    @Published var calibrationMessage: String?
+    @Published private(set) var isDetectingPaper = false
+    @Published private(set) var isRecording = false
+    @Published private(set) var recordingMessage: String?
+    /// Space is held while `PenDownMode.external` is active.
+    @Published private(set) var spaceHeld = false
+
+    private let controller: TrackingController
+    private var keyMonitor: Any?
 
     /// Wave-3 hook: invoked when the user picks another camera (nil = default). Fires on change only — never for
     /// the initial selection made in `init`; read `selectedCameraID` to start capture explicitly at launch.
@@ -33,12 +90,44 @@ final class AppModel: ObservableObject {
     var viewSize = CGSize(width: 800, height: 600)
 
     init() {
+        let settings = SettingsStore.loadSettings()
+        let calibration = SettingsStore.loadCalibration()
+        let mapping = calibration.makeMapping()
+        trackingSettings = settings
+        self.calibration = calibration
+        deskMapping = mapping
+        controller = TrackingController(settings: settings, mapping: mapping)
+        controller.setPreviewEnabled(showCameraPreview)
         refreshCameras()
         NotificationCenter.default.addObserver(
             forName: NSWindow.didResignKeyNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.cancelActiveStroke() }
+            MainActor.assumeIsolated {
+                self?.cancelActiveStroke()
+                self?.setSpaceHeld(false)
+            }
         }
+        NotificationCenter.default.addObserver(
+            forName: .AVCaptureSessionRuntimeError, object: nil, queue: .main
+        ) { [weak self] note in
+            let message = (note.userInfo?[AVCaptureSessionErrorKey] as? Error)?.localizedDescription
+            MainActor.assumeIsolated {
+                self?.cancelActiveStroke()
+                self?.cameraStatus = .failed(message ?? "Camera stopped unexpectedly")
+            }
+        }
+        controller.setReceiver { [weak self] snapshot in self?.apply(snapshot) }
+        onCameraSelectionChanged = { [weak self] _ in self?.restartCapture() }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            guard event.keyCode == 49 else { return event }
+            let isDown = event.type == .keyDown
+            let isRepeat = event.isARepeat
+            let consumed = MainActor.assumeIsolated {
+                self?.handleSpaceKey(isDown: isDown, isRepeat: isRepeat) ?? false
+            }
+            return consumed ? nil : event
+        }
+        startCapture()
     }
 
     /// Re-enumerates capture devices and picks a default when nothing valid is selected.
@@ -46,6 +135,196 @@ final class AppModel: ObservableObject {
         cameras = CameraDiscovery.availableCameras()
         if selectedCameraID == nil || !cameras.contains(where: { $0.id == selectedCameraID }) {
             selectedCameraID = cameras.first?.id
+        }
+    }
+
+    // MARK: Capture
+
+    /// Starts capture on the selected camera, asking for camera permission first if needed.
+    func startCapture() {
+        switch CameraDiscovery.authorizationStatus() {
+        case .authorized:
+            beginCapture()
+        case .notDetermined:
+            cameraStatus = .starting
+            Task { [weak self] in
+                let granted = await CameraDiscovery.requestAccess()
+                await MainActor.run {
+                    guard let self else { return }
+                    if granted { self.beginCapture() } else { self.cameraStatus = .denied }
+                }
+            }
+        default:
+            cameraStatus = .denied
+        }
+    }
+
+    private func beginCapture() {
+        guard !cameras.isEmpty else {
+            cameraStatus = .failed("No camera found")
+            return
+        }
+        cameraStatus = .starting
+        let id = selectedCameraID
+        Task { [weak self, controller] in
+            do {
+                try await controller.start(cameraID: id)
+            } catch {
+                self?.cameraStatus = .failed("Could not start the camera (\(error))")
+            }
+        }
+    }
+
+    /// Stops capture, ends any tracker stroke and restarts on the currently selected camera.
+    func restartCapture() {
+        cancelActiveStroke()
+        controller.stop()
+        tracking.clear()
+        hover.pen = nil
+        startCapture()
+    }
+
+    /// Opens System Settings › Privacy & Security › Camera.
+    func openCameraPrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Applies one frame of tracking output: ink, navigation, pen cursor, and (throttled) the preview/overlay state.
+    private func apply(_ snapshot: TrackingSnapshot) {
+        if snapshot.engineWasReset { cancelActiveStroke() }
+        for event in snapshot.output.ink { applyInk(event, viewSize: viewSize) }
+        for event in snapshot.output.navigation { applyNavigation(event, viewSize: viewSize) }
+        let pen = snapshot.output.smoothedTipDesk.map { d in
+            PenCursor(
+                point: CGPoint(x: d.x * Double(viewSize.width), y: d.y * Double(viewSize.height)),
+                isDown: activeSource == .tracker)
+        }
+        if hover.pen != pen { hover.pen = pen }
+        if snapshot.isDisplayFrame { tracking.update(snapshot) }
+        if cameraStatus != .running { cameraStatus = .running }
+    }
+
+    // MARK: Pen-down key (PenDownMode.external)
+
+    /// Space key handling; returns true when the event was consumed.
+    private func handleSpaceKey(isDown: Bool, isRepeat: Bool) -> Bool {
+        guard trackingSettings.penDownMode == .external else { return false }
+        // Let text fields keep their spaces.
+        if NSApp.keyWindow?.firstResponder is NSText { return false }
+        if !isRepeat { setSpaceHeld(isDown) }
+        return true
+    }
+
+    private func setSpaceHeld(_ held: Bool) {
+        if spaceHeld != held { spaceHeld = held }
+        controller.setExternalPenDown(held)
+    }
+
+    // MARK: Calibration
+
+    /// Runs paper detection on the latest analysis frame and uses the result as the desk quad.
+    func detectPaper() {
+        guard let frame = tracking.latestFrame else {
+            calibrationMessage = "No camera frame yet"
+            return
+        }
+        isDetectingPaper = true
+        calibrationMessage = nil
+        Task { [weak self] in
+            let corners = await Task.detached(priority: .userInitiated) { try? PaperDetector().detect(in: frame) }.value
+            guard let self else { return }
+            self.isDetectingPaper = false
+            if let corners {
+                if self.setCalibrationCorners(corners) { self.calibrationMessage = "Paper detected" }
+            } else {
+                self.calibrationMessage = "No paper found — drag the corners instead"
+            }
+        }
+    }
+
+    /// Sets the desk quad (image space, any order). Returns false (and keeps the old quad) if it is degenerate.
+    @discardableResult
+    func setCalibrationCorners(_ corners: [Vec2]) -> Bool {
+        guard let ordered = QuadGeometry.orderCorners(corners), QuadGeometry.isConvex(ordered),
+            QuadDeskMapping(corners: ordered) != nil
+        else {
+            calibrationMessage = "Corners must form a convex quadrilateral"
+            return false
+        }
+        var c = calibration
+        c.corners = ordered
+        c.cameraID = selectedCameraID
+        calibration = c
+        return true
+    }
+
+    /// Uses the whole camera frame as the desk.
+    func useWholeFrame() {
+        var c = calibration
+        c.corners = nil
+        c.cameraID = selectedCameraID
+        calibration = c
+        calibrationMessage = nil
+    }
+
+    /// Rotates desk space by one clockwise quarter turn.
+    func rotateCalibration() {
+        var c = calibration
+        c.rotationQuarterTurns = (c.rotationQuarterTurns + 1) % 4
+        calibration = c
+    }
+
+    /// Toggles the desk-space horizontal mirror.
+    func toggleMirror() {
+        var c = calibration
+        c.mirrored.toggle()
+        calibration = c
+    }
+
+    // MARK: Color marker
+
+    /// Sets the marker color from a 5×5 average around a normalized point of the latest analysis frame.
+    func pickMarkerColor(atNormalized p: Vec2) {
+        isPickingMarkerColor = false
+        guard let image = tracking.latestFrame else { return }
+        let cx = Int(p.x * Double(image.width)), cy = Int(p.y * Double(image.height))
+        var sum = (r: 0, g: 0, b: 0)
+        var n = 0
+        for y in (cy - 2)...(cy + 2) where y >= 0 && y < image.height {
+            for x in (cx - 2)...(cx + 2) where x >= 0 && x < image.width {
+                let c = image.rgb(x: x, y: y)
+                sum = (sum.r + Int(c.r), sum.g + Int(c.g), sum.b + Int(c.b))
+                n += 1
+            }
+        }
+        guard n > 0 else { return }
+        trackingSettings.tip.markerColor = RGB8(r: UInt8(sum.r / n), g: UInt8(sum.g / n), b: UInt8(sum.b / n))
+    }
+
+    // MARK: Recording
+
+    /// Starts or stops recording analyzed frames to `~/Library/Application Support/DeskNotes/Recordings/<timestamp>/`.
+    func toggleRecording() {
+        if isRecording {
+            isRecording = false
+            recordingMessage = "Finishing recording…"
+            controller.stopRecording { [weak self] summary in
+                self?.recordingMessage =
+                    "Saved \(summary.written) frames (\(summary.dropped) dropped) to \(summary.directory.path)"
+            }
+            return
+        }
+        do {
+            let directory = try RecordingSink.newRecordingDirectory()
+            let sink = try RecordingSink(directory: directory)
+            try? calibration.encoded().write(to: directory.appendingPathComponent("calibration.json"))
+            controller.startRecording(sink)
+            isRecording = true
+            recordingMessage = "Recording to \(directory.path)"
+        } catch {
+            recordingMessage = "Could not start recording: \(error.localizedDescription)"
         }
     }
 
@@ -152,8 +431,39 @@ final class AppModel: ObservableObject {
     }
 }
 
-/// Cursor position in view points while hovering the canvas (nil when outside).
+/// Tracked pen tip in canvas-view points, and whether it is currently inking.
+struct PenCursor: Equatable {
+    var point: CGPoint
+    var isDown: Bool
+}
+
+/// Cursor position in view points while hovering the canvas (nil when outside), plus the tracked pen cursor.
 @MainActor
 final class HoverState: ObservableObject {
     @Published var point: CGPoint?
+    /// Pen tip from the tracker (nil when no tip is inside the desk region).
+    @Published var pen: PenCursor?
+}
+
+/// Throttled tracking data for the camera preview and debug overlay.
+@MainActor
+final class TrackingState: ObservableObject {
+    @Published private(set) var previewImage: CGImage?
+    @Published private(set) var snapshot: TrackingSnapshot?
+    /// Latest analysis frame, for color picking and paper detection (not published).
+    private(set) var latestFrame: BGRAImage?
+
+    /// Publishes a display frame.
+    func update(_ s: TrackingSnapshot) {
+        if let image = s.previewImage { previewImage = image }
+        if let frame = s.frameImage { latestFrame = frame }
+        snapshot = s
+    }
+
+    /// Forgets everything (camera change / stop).
+    func clear() {
+        previewImage = nil
+        snapshot = nil
+        latestFrame = nil
+    }
 }
