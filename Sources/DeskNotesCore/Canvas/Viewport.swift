@@ -23,11 +23,13 @@ public struct Viewport: Sendable, Codable, Equatable {
 
     /// Pan by a delta in VIEW points (content follows the finger: positive delta moves content right/down).
     public mutating func pan(byView delta: Vec2) {
+        guard delta.x.isFinite && delta.y.isFinite else { return }
         origin -= delta / scale
     }
 
     /// Zoom by a factor keeping the canvas point under `anchorView` fixed; clamps to [minScale, maxScale].
     public mutating func zoom(by factor: Double, anchorView: Vec2) {
+        guard factor.isFinite && factor > 0 else { return }
         let anchorCanvas = toCanvas(anchorView)
         scale = Swift.min(Swift.max(scale * factor, minScale), maxScale)
         origin = anchorCanvas - anchorView / scale
