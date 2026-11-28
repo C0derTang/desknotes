@@ -31,6 +31,8 @@ private final class Script: @unchecked Sendable {
     var steps: [Step] = []
     var gestureRoles: [[HandRole]] = []
     var detectHandIndices: [Int?] = []
+    var roleResets = 0
+    var tipResets = 0
     var contactResets = 0
     var gestureResets = 0
     func step(_ frame: FrameInput) -> Step {
@@ -42,6 +44,7 @@ private final class Script: @unchecked Sendable {
 private struct FakeRoles: HandRoleClassifying {
     let script: Script
     mutating func classify(_ frame: FrameInput) -> [HandRole] { script.step(frame).roles }
+    mutating func reset() { script.roleResets += 1 }
 }
 
 private struct FakeTip: PenTipDetecting {
@@ -50,6 +53,7 @@ private struct FakeTip: PenTipDetecting {
         script.detectHandIndices.append(handIndex)
         return script.step(frame).tip.map { PenTipEstimate(position: $0, confidence: 1, source: .imageTrace) }
     }
+    mutating func reset() { script.tipResets += 1 }
 }
 
 private struct FakeContact: ContactEstimating {
@@ -94,8 +98,11 @@ private func hand(at p: Vec2) -> HandObservation {
     return HandObservation(joints: joints)
 }
 
+/// Timestamp of scripted frame `i` (30 fps).
+private func ft(_ i: Int) -> Double { Double(i) / 30 }
+
 private func frame(_ i: Int, hands: [HandObservation]) -> FrameInput {
-    FrameInput(timestamp: Double(i) / 30, image: tinyImage, hands: hands)
+    FrameInput(timestamp: ft(i), image: tinyImage, hands: hands)
 }
 
 private func makeEngine(
@@ -153,17 +160,17 @@ private func checkInkInvariants(_ events: [InkEvent]) -> Bool {
         let ink = outputs.flatMap(\.ink)
         #expect(checkInkInvariants(ink))
         #expect(ink.filter { if case .began = $0 { true } else { false } }.count == 1)
-        #expect(ink.last == .ended(time: 15.0 / 30))
+        #expect(ink.last == .ended(time: ft(15)))
 
-        // Down edge at frame 5 back-dates 2 frames: began at frame 3's raw position/time, then moved for 4 and 5.
+        // Down edge at frame 5 back-dates 1 frame (default): began at frame 4's raw position/time, then moved for 5.
         let downFrame = outputs[5].ink
         guard case .began(let p, let time) = downFrame.first else {
             Issue.record("expected .began, got \(downFrame)")
             return
         }
-        #expect(abs(p.x - 0.23) < 1e-12 && abs(p.y - 0.5) < 1e-12)
-        #expect(abs(time - 3.0 / 30) < 1e-12)
-        #expect(downFrame.count == 3)
+        #expect(abs(p.x - 0.24) < 1e-12 && abs(p.y - 0.5) < 1e-12)
+        #expect(abs(time - ft(4)) < 1e-12)
+        #expect(downFrame.count == 2)
         #expect(outputs[4].ink.isEmpty)
         // One moved per frame while down (spacing 0.01 ≫ minInkSpacingDesk), none after up.
         for i in 6...14 { #expect(outputs[i].ink.count == 1) }
@@ -183,7 +190,7 @@ private func checkInkInvariants(_ events: [InkEvent]) -> Bool {
         }
         // Filter was reset at .began: the stroke starts exactly at the raw tip, while hover filter lags behind it.
         #expect(abs(p.x - 0.25) < 1e-12)
-        #expect(abs(time - 5.0 / 30) < 1e-12)
+        #expect(abs(time - ft(5)) < 1e-12)
         #expect(outputs[5].ink.count == 1)
         let hover = outputs[5].smoothedTipDesk!
         #expect(hover.x < 0.25 - 1e-4)
@@ -195,15 +202,15 @@ private func checkInkInvariants(_ events: [InkEvent]) -> Bool {
         s.steps = (0..<10).map { i in
             Step(roles: [.penGrip], tip: Vec2(0.1 * Double(i), 0.5), down: [2, 3, 4, 6, 7].contains(i))
         }
-        var engine = makeEngine(s)
+        var engine = makeEngine(s) { $0.backdateFrames = 2 }
         let outputs = run(&engine, s)
         #expect(checkInkInvariants(outputs.flatMap(\.ink)))
-        #expect(outputs[5].ink == [.ended(time: 5.0 / 30)])
+        #expect(outputs[5].ink == [.ended(time: ft(5))])
         guard case .began(_, let time) = outputs[6].ink.first else {
             Issue.record("expected .began at frame 6")
             return
         }
-        #expect(time > 5.0 / 30)
+        #expect(time > ft(5))
     }
 
     @Test func minInkSpacingDropsJitter() {
@@ -226,6 +233,21 @@ private func checkInkInvariants(_ events: [InkEvent]) -> Bool {
         #expect(s.detectHandIndices == [1, nil])
     }
 
+    @Test func penHandPrefersGripInsideDesk() throws {
+        // Desk = bottom 80% of the frame; the first pen-grip hand rests on the palm rest (image y = 0.1).
+        let mapping = try #require(
+            QuadDeskMapping(corners: [Vec2(0, 0.2), Vec2(1, 0.2), Vec2(1, 1), Vec2(0, 1)]))
+        let s = Script()
+        s.steps = [Step(roles: [.penGrip, .idle, .penGrip]), Step(roles: [.penGrip, .penGrip])]
+        var engine = makeEngine(s, mapping: mapping)
+        let onDesk = hand(at: Vec2(0.5, 0.6))
+        let onPalmRest = hand(at: Vec2(0.5, 0.1))
+        _ = engine.process(frame(0, hands: [onPalmRest, onDesk, onDesk]))
+        // No grip inside the desk: fall back to the first pen-grip hand.
+        _ = engine.process(frame(1, hands: [onPalmRest, onPalmRest]))
+        #expect(s.detectHandIndices == [2, 0])
+    }
+
     @Test func navigationSuppressedWhileInking() {
         let s = Script()
         // Pointing hand + pen hand. Pointing pans frames 0..3; pen down 4..7; pointing continues to frame 11.
@@ -243,7 +265,7 @@ private func checkInkInvariants(_ events: [InkEvent]) -> Bool {
         // Gesture stage saw only idle hands while the stroke was active.
         for i in 4...7 { #expect(s.gestureRoles[i] == [.idle, .idle]) }
         // Stroke ends at frame 8; navigation resumes, and the recognizer's own stray .ended is not forwarded.
-        #expect(outputs[8].ink == [.ended(time: 8.0 / 30)])
+        #expect(outputs[8].ink == [.ended(time: ft(8))])
         #expect(outputs[8].navigation == [.pan(delta: Vec2(0.01, 0))])
     }
 
@@ -261,7 +283,7 @@ private func checkInkInvariants(_ events: [InkEvent]) -> Bool {
             return
         }
         #expect(outputs[3].contact.isDown == false && outputs[3].contact.probability == 0.1)
-        #expect(outputs[6].ink == [.ended(time: 6.0 / 30)])
+        #expect(outputs[6].ink == [.ended(time: ft(6))])
         #expect(checkInkInvariants(outputs.flatMap(\.ink)))
     }
 
@@ -280,7 +302,7 @@ private func checkInkInvariants(_ events: [InkEvent]) -> Bool {
             return
         }
         #expect(abs(p.x - 0.43) < 1e-12)
-        #expect(ink[7] == [.ended(time: 7.0 / 30)])
+        #expect(ink[7] == [.ended(time: ft(7))])
     }
 
     @Test func shortTipDropoutKeepsStrokeLongDropoutEndsIt() {
@@ -296,7 +318,7 @@ private func checkInkInvariants(_ events: [InkEvent]) -> Bool {
         #expect(checkInkInvariants(ink))
         #expect(outputs[4].ink.isEmpty)
         #expect(outputs[5].ink.count == 1)
-        #expect(outputs[10].ink == [.ended(time: 10.0 / 30)])
+        #expect(outputs[10].ink == [.ended(time: ft(10))])
         guard case .began = outputs[11].ink.first else {
             Issue.record("expected a new stroke at frame 11")
             return
@@ -364,15 +386,16 @@ private func checkInkInvariants(_ events: [InkEvent]) -> Bool {
         var ink: [InkEvent] = []
         for i in 0..<4 { ink += engine.process(frame(i, hands: hands)).ink }
         engine.reset()
+        #expect(s.roleResets == 1 && s.tipResets == 1)
         #expect(s.contactResets == 1 && s.gestureResets == 1)
         let next = engine.process(frame(4, hands: hands))
         // Pending .ended first, then (contact still down) a fresh stroke without back-dating into pre-reset frames.
-        #expect(next.ink.first == .ended(time: 4.0 / 30))
+        #expect(next.ink.first == .ended(time: ft(4)))
         guard next.ink.count == 2, case .began(let p, let time) = next.ink[1] else {
             Issue.record("expected .ended then .began, got \(next.ink)")
             return
         }
-        #expect(abs(p.x - 0.34) < 1e-12 && abs(time - 4.0 / 30) < 1e-12)
+        #expect(abs(p.x - 0.34) < 1e-12 && abs(time - ft(4)) < 1e-12)
         ink += next.ink
         for i in 5..<10 { ink += engine.process(frame(i, hands: hands)).ink }
         #expect(checkInkInvariants(ink))

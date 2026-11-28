@@ -3,7 +3,8 @@ import Foundation
 /// Per-frame orchestrator: composes the injected pipeline stages and turns `FrameInput`s into ink and navigation
 /// events.
 ///
-/// Per frame: roles → pen hand (first `.penGrip`) → tip → contact → ink → gestures.
+/// Per frame: roles → pen hand → tip → contact → ink → gestures. The pen hand is the first `.penGrip` hand whose
+/// grip point (thumb-tip/index-tip midpoint) maps inside the desk region, falling back to the first `.penGrip`.
 ///
 /// Stream guarantees (hold across `reset()` and mode changes):
 /// - ink: never `.moved` without a preceding `.began`, never two `.began` without an `.ended` between them;
@@ -21,7 +22,8 @@ import Foundation
 /// Point-of-contact back-dating (`.auto` mode only): the contact stage needs a few frames to confirm a touch.
 /// The engine keeps a ring buffer of the last `ringCapacity` in-desk tip positions (raw desk space + timestamp +
 /// frame number). On a down edge it resets the stroke One Euro filter and replays the buffered samples from the
-/// last `backdateFrames` frames (never reaching back to or before the frame of the previous `.ended`) through it:
+/// `backdateFrames` frames before the down-edge frame, plus that frame (never reaching back to or before the frame
+/// of the previous `.ended`), through it:
 /// `.began` carries the oldest sample's (filtered = raw) position and timestamp, followed by `.moved` for the
 /// rest. Replaying raw samples through the freshly reset filter means the stroke starts without hover lag; the
 /// separate hover filter keeps running for `smoothedTipDesk`.
@@ -36,9 +38,11 @@ public struct TrackingEngine {
         public var minInkSpacingDesk: Double = 0.0008
         /// Tolerance around the unit desk square before a tip / fingertip counts as outside the desk.
         public var deskMargin: Double = 0.02
-        /// Contact-stage confirmation latency in frames, used to back-date `.began` in `.auto` mode (clamped to
-        /// `0...ringCapacity - 1`). Matches `ContactEstimator.Parameters.framesToDown`'s default.
-        public var backdateFrames: Int = 2
+        /// How many frames before the down-edge frame the stroke starts, in `.auto` mode (clamped to
+        /// `0...ringCapacity - 1`). A debounced estimator that needs `framesToDown` consecutive above-threshold
+        /// frames reports down on frame n for a touch first seen on frame n - (framesToDown - 1), so set this to
+        /// `framesToDown - 1` (default 1 = `ContactEstimator.Parameters.framesToDown` default of 2).
+        public var backdateFrames: Int = 1
         /// Consecutive frames an active stroke survives without an in-desk tip before the engine ends it itself.
         public var tipLossToleranceFrames: Int = 2
 
@@ -137,7 +141,8 @@ public struct TrackingEngine {
         output.roles = roles
         split("roles", &output.timings)
 
-        let penIndex = roles.firstIndex(of: .penGrip)
+        let gripIndices = roles.indices.filter { roles[$0] == .penGrip }
+        let penIndex = gripIndices.first { gripInsideDesk(frame.hands[$0]) } ?? gripIndices.first
         let tip = tipStage.detect(frame, handIndex: penIndex)
         output.tip = tip
         split("tip", &output.timings)
@@ -186,7 +191,7 @@ public struct TrackingEngine {
         return output
     }
 
-    /// Forgets all temporal state (filters, back-dating buffer, contact and gesture stages). Emits nothing itself:
+    /// Forgets all temporal state (filters, back-dating buffer, and every stage via its `reset()`). Emits nothing itself:
     /// if a stroke (or gesture) was active, the next `process(_:)` starts its output with `.ended` (timestamped
     /// with that frame), so consumers always see a closed stroke.
     public mutating func reset() {
@@ -199,6 +204,8 @@ public struct TrackingEngine {
         ring.removeAll(keepingCapacity: true)
         hoverFilter.reset()
         strokeFilter.reset()
+        roleStage.reset()
+        tipStage.reset()
         contactStage.reset()
         gestureStage.reset()
     }
@@ -260,9 +267,21 @@ public struct TrackingEngine {
     /// A pointing hand counts as on the desk when the centroid of its listed fingertips maps inside the desk region.
     private func pointingInsideDesk(_ hand: HandObservation, fingers: [Finger]) -> Bool {
         var tips = fingers.compactMap { hand.point($0.tip) }
-        if tips.isEmpty { tips = hand.joints.values.map(\.location) }
-        guard !tips.isEmpty else { return false }
-        let centroid = tips.reduce(Vec2.zero, +) / Double(tips.count)
+        if tips.isEmpty { tips = HandJoint.allCases.compactMap { hand.point($0) } }
+        return centroidInsideDesk(tips)
+    }
+
+    /// A pen-grip hand counts as on the desk when its grip point (thumb-tip/index-tip midpoint, else whichever of
+    /// the two is present, else all confident joints) maps inside the desk region.
+    private func gripInsideDesk(_ hand: HandObservation) -> Bool {
+        var points = [hand.point(.thumbTip), hand.point(.indexTip)].compactMap { $0 }
+        if points.isEmpty { points = HandJoint.allCases.compactMap { hand.point($0) } }
+        return centroidInsideDesk(points)
+    }
+
+    private func centroidInsideDesk(_ points: [Vec2]) -> Bool {
+        guard !points.isEmpty else { return false }
+        let centroid = points.reduce(Vec2.zero, +) / Double(points.count)
         return insideDesk(mapping.deskPoint(fromImage: centroid))
     }
 
