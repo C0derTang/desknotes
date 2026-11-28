@@ -6,28 +6,36 @@ import Vision
 import enum DeskNotesCore.Chirality
 
 /// Runs Vision hand-pose detection and converts results to Core's `HandObservation` (image space, top-left).
-public struct HandPoseDetector {
+public final class HandPoseDetector: @unchecked Sendable {
     public let maxHands: Int
+    private let lock = NSLock()
+    private let request = VNDetectHumanHandPoseRequest()
+    private let sequenceHandler = VNSequenceRequestHandler()
 
+    /// Creates a detector that reuses one Vision request and sequence handler across calls (thread-safe).
     public init(maxHands: Int = 2) {
         self.maxHands = maxHands
+        request.maximumHandCount = maxHands
     }
 
     /// Runs VNDetectHumanHandPoseRequest. Returns observations in IMAGE SPACE (top-left origin).
     public func detect(in pixelBuffer: CVPixelBuffer) throws -> [HandObservation] {
-        try run(VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:]))
+        try lock.withLock {
+            try sequenceHandler.perform([request], on: pixelBuffer)
+            return collect()
+        }
     }
 
     /// Same as `detect(in:)` for a `CGImage`.
     public func detect(in cgImage: CGImage) throws -> [HandObservation] {
-        try run(VNImageRequestHandler(cgImage: cgImage, options: [:]))
+        try lock.withLock {
+            try sequenceHandler.perform([request], on: cgImage)
+            return collect()
+        }
     }
 
-    private func run(_ handler: VNImageRequestHandler) throws -> [HandObservation] {
-        let request = VNDetectHumanHandPoseRequest()
-        request.maximumHandCount = maxHands
-        try handler.perform([request])
-        return (request.results ?? []).compactMap(Self.observation(from:))
+    private func collect() -> [HandObservation] {
+        (request.results ?? []).compactMap(Self.observation(from:))
     }
 
     // MARK: - Pure mappings

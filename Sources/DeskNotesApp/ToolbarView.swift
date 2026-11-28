@@ -1,7 +1,7 @@
 import DeskNotesCore
 import SwiftUI
 
-/// Toolbar content: pen colors and width, history, view, export and inspector toggle.
+/// Toolbar content: pen colors and width, history, view, export, recording, debug overlay and inspector toggle.
 struct ToolbarView: ToolbarContent {
     @EnvironmentObject var model: AppModel
 
@@ -63,6 +63,20 @@ struct ToolbarView: ToolbarContent {
                 Label("Export", systemImage: "square.and.arrow.up")
             }
             .disabled(model.document.strokes.isEmpty)
+            Button {
+                model.toggleRecording()
+            } label: {
+                Label(
+                    model.isRecording ? "Stop Recording" : "Record",
+                    systemImage: model.isRecording ? "stop.circle.fill" : "record.circle")
+            }
+            .foregroundStyle(model.isRecording ? Color.red : Color.primary)
+            .disabled(!model.isRecording && model.cameraStatus != .running)
+            .help(model.isRecording ? "Stop recording camera frames" : "Record camera frames for offline replay")
+            Toggle(isOn: $model.showDebugOverlay) {
+                Label("Debug Overlay", systemImage: "scope")
+            }
+            .help("Show tracking debug overlay on the camera preview")
             Button {
                 model.showInspector.toggle()
             } label: {
