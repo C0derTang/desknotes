@@ -35,9 +35,9 @@ func writeOverlay(frame: FrameInput, output: TrackingOutput, to url: URL) throws
             ctx.addLine(to: point(segment.to))
         }
         ctx.strokePath()
-        if let wrist = hand.point(.wrist, minConfidence: HandMetrics.minJointConfidence) {
+        if let anchor = HandSkeleton.labelAnchor(hand) {
             let role = i < output.roles.count ? output.roles[i] : nil
-            let w = point(wrist)
+            let w = point(anchor)
             drawLabel(HandSkeleton.roleLabel(role), at: CGPoint(x: w.x + 6, y: w.y + 12), in: ctx)
         }
     }

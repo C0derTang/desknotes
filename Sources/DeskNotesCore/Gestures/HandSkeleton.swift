@@ -35,6 +35,17 @@ public enum HandSkeleton {
         }
     }
 
+    /// Where to anchor a hand's role label (image space): the wrist when drawable, else the centroid of the drawable
+    /// joints, else nil when no joint is drawable.
+    public static func labelAnchor(_ hand: HandObservation) -> Vec2? {
+        if let wrist = hand.point(.wrist, minConfidence: HandMetrics.minJointConfidence), isFinite(wrist) {
+            return wrist
+        }
+        let joints = drawableJoints(hand)
+        guard !joints.isEmpty else { return nil }
+        return joints.reduce(Vec2.zero) { $0 + $1.location } / Double(joints.count)
+    }
+
     /// Short overlay label for a hand role.
     public static func roleLabel(_ role: HandRole?) -> String {
         switch role {

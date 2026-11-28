@@ -71,8 +71,8 @@ struct DebugOverlayView: View {
                 ctx.fill(
                     Path(ellipseIn: CGRect(x: v.x - r, y: v.y - r, width: 2 * r, height: 2 * r)), with: .color(color))
             }
-            if let wrist = hand.point(.wrist, minConfidence: HandMetrics.minJointConfidence) {
-                let v = view(wrist, size)
+            if let anchor = HandSkeleton.labelAnchor(hand) {
+                let v = view(anchor, size)
                 ctx.draw(
                     Text(Self.label(for: role)).font(.system(size: 9, weight: .semibold)).foregroundColor(color),
                     at: CGPoint(x: v.x, y: v.y + 10))

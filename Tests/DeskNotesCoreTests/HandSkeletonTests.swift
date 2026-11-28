@@ -46,6 +46,30 @@ import Testing
         #expect(HandSkeleton.drawableBones(hand()).count == all)
     }
 
+    @Test func labelAnchorUsesWristWhenDrawable() {
+        let wrist = JointPoint(location: Vec2(0.3, 0.6), confidence: 1)
+        #expect(HandSkeleton.labelAnchor(hand([.wrist: wrist])) == Vec2(0.3, 0.6))
+    }
+
+    @Test func labelAnchorFallsBackToCentroidWhenWristLow() {
+        let low = JointPoint(location: Vec2(0.5, 1.2), confidence: 0)
+        let h = hand([.wrist: low])
+        let drawable = HandSkeleton.drawableJoints(h)
+        var sum = Vec2.zero
+        for d in drawable { sum += d.location }
+        let expected = sum / Double(drawable.count)
+        let anchor = HandSkeleton.labelAnchor(h)
+        #expect(anchor != nil)
+        #expect(anchor?.x == expected.x)
+        #expect(anchor?.y == expected.y)
+    }
+
+    @Test func labelAnchorNilWhenNoJointDrawable() {
+        let none = Dictionary(
+            uniqueKeysWithValues: HandJoint.allCases.map { ($0, JointPoint(location: Vec2(0.5, 0.5), confidence: 0)) })
+        #expect(HandSkeleton.labelAnchor(HandObservation(joints: none)) == nil)
+    }
+
     @Test func roleLabels() {
         #expect(HandSkeleton.roleLabel(.penGrip) == "pen")
         #expect(HandSkeleton.roleLabel(.pointing(fingers: [.index, .middle])) == "point ×2")
