@@ -15,11 +15,11 @@ func makeStages(_ options: ReplayOptions) -> Stages {
         gestures: GestureRecognizer())
 }
 
-/// Builds an engine over `stages` with an identity desk mapping.
-func makeEngine(_ stages: Stages) -> TrackingEngine {
+/// Builds an engine over `stages` with `mapping` (identity by default).
+func makeEngine(_ stages: Stages, mapping: any DeskMapping = IdentityDeskMapping()) -> TrackingEngine {
     var config = TrackingEngine.Configuration()
     config.backdateFrames = ContactEstimator.Parameters().framesToDown - 1
     return TrackingEngine(
         roles: stages.roles, tip: stages.tip, contact: stages.contact, gestures: stages.gestures,
-        mapping: IdentityDeskMapping(), configuration: config)
+        mapping: mapping, configuration: config)
 }
