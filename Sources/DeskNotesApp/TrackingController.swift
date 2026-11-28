@@ -12,8 +12,10 @@ struct TrackingSnapshot: @unchecked Sendable {
     var hands: [HandObservation]
     /// Analysis image size in pixels.
     var imageSize: Vec2
-    /// Capture rate estimated from frame timestamps.
+    /// Frame rate the tracking pipeline actually completes (host time between processed frames).
     var fps: Double
+    /// Frame rate delivered by the camera (from presentation timestamps).
+    var cameraFPS: Double
     /// Host time between frame capture and the end of engine processing, in ms (includes Vision + conversion).
     var latencyMs: Double
     /// True when the engine was reset or rebuilt before this frame; the app must drop any tracker-owned stroke.
@@ -58,11 +60,15 @@ final class TrackingController: @unchecked Sendable {
     private var lastFrameTime: Double?
     private var fps = 0.0
 
-    init(settings: TrackingSettings, mapping: any DeskMapping) {
+    init(settings: TrackingSettings, mapping: any DeskMapping, frameRate: FrameRatePolicy = .locked30) {
         self.settings = settings
+        session.setFrameRate(frameRate)
         engine = StageFactory.makeEngine(settings: settings, mapping: mapping)
-        session.onFrame = { [weak self] frame in self?.process(frame) }
+        session.onFrameTimed = { [weak self] frame, timing in self?.process(frame, cameraFPS: timing.cameraFPS) }
     }
+
+    /// Changes the camera frame-rate policy; applied live by the capture session.
+    func setFrameRate(_ policy: FrameRatePolicy) { session.setFrameRate(policy) }
 
     /// Sets the main-actor receiver of per-frame snapshots.
     func setReceiver(_ receiver: @escaping @MainActor (TrackingSnapshot) -> Void) {
@@ -140,7 +146,7 @@ final class TrackingController: @unchecked Sendable {
 
     // MARK: Capture queue
 
-    private func process(_ frame: FrameInput) {
+    private func process(_ frame: FrameInput, cameraFPS: Double) {
         let state = lock.withLock { () -> (FrameState)? in
             guard accepting else { return nil }
             defer {
@@ -181,17 +187,17 @@ final class TrackingController: @unchecked Sendable {
         sink?.append(frame)
         let output = engine.process(frame)
 
-        if let last = lastFrameTime, frame.timestamp > last {
-            let instant = 1 / (frame.timestamp - last)
-            fps = fps == 0 ? instant : fps * 0.9 + instant * 0.1
+        let now = CACurrentMediaTime()
+        if let last = lastFrameTime, now > last {
+            fps = FrameRatePolicy.rolling(previous: fps, instant: 1 / (now - last))
         }
-        lastFrameTime = frame.timestamp
+        lastFrameTime = now
 
         let isDisplay =
             frame.timestamp - lastDisplayTime >= 1 / Self.displayRate - 0.005 || frame.timestamp < lastDisplayTime
         if isDisplay { lastDisplayTime = frame.timestamp }
         let snapshot = TrackingSnapshot(
-            output: output, hands: frame.hands, imageSize: frame.image.size, fps: fps,
+            output: output, hands: frame.hands, imageSize: frame.image.size, fps: fps, cameraFPS: cameraFPS,
             latencyMs: (CACurrentMediaTime() - frame.timestamp) * 1000, engineWasReset: engineWasReset,
             generation: state.generation, isDisplayFrame: isDisplay,
             previewImage: isDisplay && preview ? PixelBufferConversion.cgImage(from: frame.image) : nil,

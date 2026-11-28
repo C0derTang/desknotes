@@ -34,6 +34,20 @@ final class AppModel: ObservableObject {
     @Published var showDebugOverlay = UserDefaults.standard.bool(forKey: "DeskNotes.showDebugOverlay") {
         didSet { UserDefaults.standard.set(showDebugOverlay, forKey: "DeskNotes.showDebugOverlay") }
     }
+    /// Camera frame-rate policy (persisted). Changing it applies live, ends any tracker stroke and resets the engine.
+    @Published var frameRate = AppModel.storedFrameRate {
+        didSet {
+            guard frameRate != oldValue else { return }
+            UserDefaults.standard.set(frameRate.rawValue, forKey: "DeskNotes.frameRate")
+            cancelActiveStroke()
+            controller.setFrameRate(frameRate)
+            controller.requestReset()
+        }
+    }
+    private static var storedFrameRate: FrameRatePolicy {
+        UserDefaults.standard.string(forKey: "DeskNotes.frameRate").flatMap(FrameRatePolicy.init(rawValue:))
+            ?? .locked30
+    }
     @Published var showInspector = true
     /// Cursor position while hovering the canvas. A separate object so hover moves do not invalidate views that
     /// observe `AppModel` (toolbar, inspector, committed strokes).
@@ -98,7 +112,7 @@ final class AppModel: ObservableObject {
         trackingSettings = settings
         self.calibration = calibration
         deskMapping = mapping
-        controller = TrackingController(settings: settings, mapping: mapping)
+        controller = TrackingController(settings: settings, mapping: mapping, frameRate: Self.storedFrameRate)
         controller.setPreviewEnabled(showCameraPreview)
         refreshCameras()
         NotificationCenter.default.addObserver(

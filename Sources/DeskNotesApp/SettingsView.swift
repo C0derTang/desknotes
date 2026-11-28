@@ -20,6 +20,10 @@ struct SettingsView: View {
                         }
                     }
                 }
+                Picker("Frame rate", selection: $model.frameRate) {
+                    Text("30 fps (sharper)").tag(FrameRatePolicy.locked30)
+                    Text("Auto (brighter)").tag(FrameRatePolicy.auto)
+                }
                 Button("Refresh Devices", systemImage: "arrow.clockwise") { model.refreshCameras() }
                 cameraStatusRow
             }
