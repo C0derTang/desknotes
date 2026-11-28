@@ -22,6 +22,7 @@ public struct CanvasDocument: Sendable, Codable, Equatable {
 
     /// Starts a stroke; any stroke already in progress is committed first.
     public mutating func beginStroke(at p: Vec2, time: TimeInterval, color: RGBAColor, width: Double) {
+        guard p.x.isFinite && p.y.isFinite else { return }
         if activeStroke != nil { endStroke() }
         activeStroke = Stroke(
             color: color, baseWidth: width, points: [StrokePoint(position: p, time: time, width: width)])
@@ -29,6 +30,7 @@ public struct CanvasDocument: Sendable, Codable, Equatable {
 
     /// Appends a point (at the stroke's base width) to the active stroke; no-op when none is active.
     public mutating func extendStroke(to p: Vec2, time: TimeInterval) {
+        guard p.x.isFinite && p.y.isFinite else { return }
         guard activeStroke != nil else { return }
         let w = activeStroke!.baseWidth
         activeStroke!.points.append(StrokePoint(position: p, time: time, width: w))
