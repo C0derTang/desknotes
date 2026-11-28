@@ -21,6 +21,7 @@ struct ReplayOptions {
           desknotes-replay synthetic [--scenario writing|pan|pinch|all] [--seeds N] [--no-shadow] [--json]
           desknotes-replay recording <dir> [--labels labels.json] [--dump-overlay <outdir> --every K] [--json]
           desknotes-replay bench
+        labels.json: [{"start": t0, "end": t1}] pen-down intervals in the recording's own timestamps (seconds).
         """
 
     static func parse(_ args: [String]) throws -> ReplayOptions {
