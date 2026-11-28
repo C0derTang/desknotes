@@ -3,14 +3,19 @@ import Foundation
 /// Monocular pen-down estimator: fuses the tip–shadow gap, new ink behind the tip, hand scale, tip motion and tip
 /// confidence with a logistic model, then debounces with hysteresis.
 ///
-/// Per frame (ROI around the pen only, ~0.9 ms release at 960×720): refine the pen line from its body edges →
-/// 3×3-smoothed ROI + mask of pen, hand and thin-ink pixels → shadow gap and contact-vs-lifted fit margin (learned
-/// light) → ink trail vs. the background model → background update → hand-scale and motion readings →
-/// `p = σ(bias + Σ wᵢ·fᵢ)` → hysteresis. Ink keeps a stroke alive and confirms a touch, but cannot start a stroke from
-/// nothing: while up, its positive term is gated by the probability of the other signals. Frames whose new ink
-/// confirms contact also calibrate the shadow (contact gap bias and divergence), so a slightly wrong learned light
-/// does not read as a lift. A missing tip is neutral for an ongoing debounce streak, and `framesToUp` consecutive
-/// missing tips release.
+/// Per frame (ROI around the pen only, ~1 ms release at 960×720):
+/// 1. Pen geometry: refine the pen line from its body edges, check the tip estimate is on the pen (a tip that slid
+///    onto the shadow's tip, off the line through the grip or away from the end of the pen body, is skipped like a
+///    missing tip) and move a tip that slid past the pen's end back to where the body begins.
+/// 2. 3×3-smoothed ROI + mask of pen, hand and thin-ink pixels → shadow gap and contact-vs-lifted fit margin at the
+///    learned light → ink trail vs. the background model (gain-normalized, stale values ignored) → background update
+///    → hand-scale (jitter-scaled) and motion (jitter-scaled) readings.
+/// 3. `p = σ(bias + Σ wᵢ·fᵢ)` → hysteresis with a refractory period after each release.
+///
+/// Ink keeps a stroke alive and confirms a touch, but cannot start a stroke from nothing: while up, its positive
+/// term is gated by the probability of the other signals; a trail left clean while the tip moved on weighs extra.
+/// Frames whose new ink confirms contact also calibrate the shadow (contact gap bias and divergence). A missing tip is
+/// neutral for an ongoing debounce streak, and `framesToUp` consecutive missing tips release.
 ///
 /// Every feature `fᵢ` is in [-1, 1] (positive = touching) and is reported in `ContactEstimate.signals` along with
 /// the raw measurements (see `signalKeys`).
@@ -32,6 +37,23 @@ public struct ContactEstimator: ContactEstimating {
         public init() {
             weights = ContactEstimator.defaultWeights
         }
+
+        private enum CodingKeys: String, CodingKey {
+            case downThreshold, upThreshold, framesToDown, framesToUp, weights
+        }
+
+        /// Decodes leniently: missing fields keep their defaults and missing weight keys are filled from
+        /// `ContactEstimator.defaultWeights`, so settings saved by an older build keep working.
+        public init(from decoder: any Decoder) throws {
+            self.init()
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            downThreshold = try c.decodeIfPresent(Double.self, forKey: .downThreshold) ?? downThreshold
+            upThreshold = try c.decodeIfPresent(Double.self, forKey: .upThreshold) ?? upThreshold
+            framesToDown = try c.decodeIfPresent(Int.self, forKey: .framesToDown) ?? framesToDown
+            framesToUp = try c.decodeIfPresent(Int.self, forKey: .framesToUp) ?? framesToUp
+            let stored = try c.decodeIfPresent([String: Double].self, forKey: .weights) ?? [:]
+            weights = ContactEstimator.defaultWeights.merging(stored) { _, new in new }
+        }
     }
 
     /// Default logistic weights: features are in [-1, 1], positive = touching.
@@ -40,26 +62,32 @@ public struct ContactEstimator: ContactEstimating {
         "tipConfidence": 0.5, "statePrior": 0.25,
     ]
 
-    /// Keys present in `ContactEstimate.signals` on every frame with a tip (without a tip: `tipConfidence` = -1 and
-    /// `statePrior` only).
+    /// Keys present in `ContactEstimate.signals` on every frame with a tip (without a tip: `tipConfidence` = -1,
+    /// `statePrior` and `tipRejected` only).
     ///
     /// Weighted features in [-1, 1] (positive = touching; `statePrior` is 0/1): `shadowGap`, `shadowMargin`,
-    /// `inkTrail`, `handScale`, `tipMotion`, `tipConfidence`, `statePrior`. Raw values: `shadowGapPixels` (px ≥ 0),
+    /// `inkTrail`, `handScale`, `tipMotion`, `tipConfidence`, `statePrior`. `refractory` (0/1): the stricter
+    /// re-touch bar right after a release is active. Raw values: `shadowGapPixels` (px ≥ 0),
     /// `shadowGapNorm` (gap / palm), `shadowGapBias` (learned gap reading at confirmed contact, gap / palm),
     /// `shadowContrast` (relative darkness 0…0.6), `shadowConfidence` (0…1), `shadowNoise` (fit noise floor),
     /// `lightAngle` (rad, pixel space), `lightConfidence` (0…1), `shadowSlope` (divergence ≥ 0),
     /// `shadowObservability` (0…1), `shadowContactScore` / `shadowHoverScore` (best contact / clearly-lifted fit,
     /// relative darkness), `inkFound` / `inkClean` (judged trail positions), `inkRatio` (current / background 0…1),
-    /// `handScaleRatio` (≈ 1), `tipSpeed` (palm/s), `tipAxialJump` (palm/frame), `penRadius` (px), `penEdge` (edge
-    /// strength, 8-bit units), `palm` (px), `logit`.
+    /// `handScaleRatio` (≈ 1), `handScaleJitter`
+    /// (relative palm-size deviation while writing), `tipJitter` (palm/frame, running second-difference noise), `tipSpeed` (palm/s), `tipAxialJump` (palm/frame), `penRadius` (px), `penEdge` (edge
+    /// strength, 8-bit units), `tipAxialShift` (px the tip was moved along the axis to the pen body's start),
+    /// `tipRejected` (0/1: the tip estimate was not on the pen — off the line through the grip where a stronger pen
+    /// body lies, or not at the end of the pen body — and the frame was skipped),
+    /// `tipShadowContinuation` (0/1: shadow-like strip past a corrected tip; shadow features damped), `palm` (px), `logit`.
     public static let signalKeys = [
         "shadowGap", "shadowMargin", "inkTrail", "handScale", "tipMotion", "tipConfidence", "statePrior",
-        "shadowGapPixels", "shadowGapNorm",
+        "refractory", "handScaleJitter", "tipJitter", "shadowGapPixels", "shadowGapNorm",
         "shadowGapBias", "shadowContrast", "shadowConfidence", "shadowNoise", "lightAngle", "lightConfidence",
         "shadowSlope",
         "shadowObservability", "shadowContactScore",
         "shadowHoverScore", "inkFound", "inkClean", "inkRatio", "handScaleRatio", "tipSpeed", "tipAxialJump",
-        "penRadius", "penEdge",
+        "penRadius", "penEdge", "tipAxialShift", "tipRejected",
+        "tipShadowContinuation",
         "palm", "logit",
     ]
 
@@ -70,6 +98,14 @@ public struct ContactEstimator: ContactEstimating {
 
     /// Contact-minus-lifted fit difference (relative darkness) at which the margin feature saturates.
     static let marginScale = 0.05
+
+    /// Frames after a release during which going down again in place needs `refractoryThreshold` and one extra frame.
+    static let refractoryFrames = 4
+    /// Extra weight of negative (clean-trail) ink evidence relative to found ink.
+    static let cleanTrailFactor = 1.75
+
+    /// Down threshold during the refractory period.
+    static let refractoryThreshold = 0.7
 
     /// Largest learned contact-gap bias (gap / palm).
     static let maxContactGapBias = 0.07
@@ -89,6 +125,7 @@ public struct ContactEstimator: ContactEstimating {
     private var lastPalm: Double?
     private var lastTipPixel: Vec2?
     private var penRadius: Double?
+    private var releaseTip: Vec2?
     /// Typical shadow-gap reading (gap / palm) on frames where new ink confirms contact: removes the bias of a
     /// slightly wrong learned light or pen geometry from the gap feature.
     private var contactGapBias = 0.0
@@ -110,6 +147,7 @@ public struct ContactEstimator: ContactEstimating {
         lastPalm = nil
         lastTipPixel = nil
         penRadius = nil
+        releaseTip = nil
         contactGapBias = 0
     }
 
@@ -118,13 +156,7 @@ public struct ContactEstimator: ContactEstimating {
         frameIndex += 1
         let p = parameters
         guard let tip, tip.position.x.isFinite, tip.position.y.isFinite else {
-            _ = motion.update(tip: nil, time: frame.timestamp, axis: Vec2(0, 1), palm: 1)
-            _ = handScale.read(palm: nil)
-            lastTipPixel = nil
-            let down = hysteresis.update(
-                nil, down: p.downThreshold, up: p.upThreshold, framesToDown: p.framesToDown, framesToUp: p.framesToUp)
-            let signals = ["tipConfidence": -1.0, "statePrior": hysteresis.isDown ? 1.0 : 0.0]
-            return ContactEstimate(probability: 0, isDown: down, signals: signals)
+            return missingTip(frame, rejected: false)
         }
 
         let imageSize = frame.image.size
@@ -142,15 +174,30 @@ public struct ContactEstimator: ContactEstimating {
         var axis = tip.axis.map { $0.normalized } ?? .zero
         if axis == .zero, let grip { axis = (grip - tipPx).normalized }
         if axis == .zero { axis = Vec2(0.6, 0.8) }
-        var length = 0.6 * palm
-        if let grip {
-            let along = (grip - tipPx).dot(axis)
-            if along > 0 { length = min(max(along, 0.3 * palm), 1.1 * palm) }
+
+        func observation(_ tip: Vec2) -> PenObservation {
+            var length = 0.6 * palm
+            if let grip {
+                let along = (grip - tip).dot(axis)
+                if along > 0 { length = min(max(along, 0.3 * palm), 1.1 * palm) }
+            }
+            return PenObservation(tip: tip, axis: axis, length: length, radius: 0.05 * palm, coneLength: 0.08 * length)
         }
-        let initial = PenObservation(
-            tip: tipPx, axis: axis, length: length, radius: 0.05 * palm, coneLength: 0.08 * length)
-        // The pen's width does not change: once learned, search only around it.
+        // The pen does not change width: a learned radius is the refinement prior.
+        let initial = observation(tipPx)
         var (pen, edge) = PenLineRefiner.refine(initial, image: frame.image, palm: palm, radiusPrior: penRadius)
+        // The pen passes between thumb and index. An estimate well off the line through the grip along the pen axis,
+        // where the line through the grip shows the stronger pen body, is on something else (typically the shadow's
+        // tip while hovering): skip the frame.
+        if let grip {
+            let off = (tipPx - grip).dot(axis.perpendicular)
+            if abs(off) > max(7, 0.045 * palm) {
+                let onLine = PenLineRefiner.refine(
+                    observation(tipPx - axis.perpendicular * off), image: frame.image, palm: palm,
+                    radiusPrior: penRadius)
+                if onLine.quality > edge { return missingTip(frame, rejected: true) }
+            }
+        }
         if edge > 8 {
             let learned = penRadius.map { $0 + 0.1 * (pen.radius - $0) } ?? (0.5 * (pen.radius + initial.radius))
             penRadius = learned
@@ -159,6 +206,13 @@ public struct ContactEstimator: ContactEstimating {
             pen.radius = learned
         }
         pen.coneLength = 0.08 * pen.length
+        let along = PenLineRefiner.refineAlongAxis(pen, image: frame.image)
+        if along.implausible { return missingTip(frame, rejected: true) }
+        pen = along.pen
+        // A tip estimate that is not at the end of the pen body (it slid onto the shadow's tip or into the desk ahead)
+        // says nothing about contact: the frame is skipped. A dark strip continuing past a tip that had to be corrected
+        // (or could not be checked) is the same signature in a milder form: the shadow reading is damped.
+        let shadowSuspect = along.continuesPastTip && (!along.confident || abs(along.shift) >= 6)
 
         // ROI: pen, its possible shadow and the recent ink trail.
         let maxGap = ShadowGapSignal.maxGap(palm: palm)
@@ -169,8 +223,17 @@ public struct ContactEstimator: ContactEstimating {
         roi.compute(frame.luma, rect: rect)
         mask.reset(to: rect)
         mask.markThinDark(roi, distance: 3, contrast: 0.28)
-        let smear = lastTipPixel.map { 0.5 * $0.distance(to: pen.tip) } ?? 0
-        Self.maskPen(pen, smear: smear, palm: palm, into: &mask)
+        Self.maskPen(pen, smear: 0, palm: palm, into: &mask)
+        // Motion blur smears the pen back along its path during the exposure: mask the swept pen too, or the smear
+        // reads as a strip attached to the tip.
+        if let last = lastTipPixel, last.distance(to: pen.tip) > 1.5 {
+            var swept = pen
+            swept.tip = pen.tip + (last - pen.tip) * 0.6
+            Self.maskPen(swept, smear: 0, palm: palm, into: &mask)
+            var mid = pen
+            mid.tip = pen.tip + (last - pen.tip) * 0.3
+            Self.maskPen(mid, smear: 0, palm: palm, into: &mask)
+        }
         for h in frame.hands { Self.maskHand(h, palm: palm, imageSize: imageSize, into: &mask) }
 
         let shadowReading = shadow.measure(roi, mask: mask, pen: pen, palm: palm, contactBias: contactGapBias * palm)
@@ -182,18 +245,20 @@ public struct ContactEstimator: ContactEstimating {
         ink.markKeepOut(&mask, frame: frameIndex, palm: palm)
         background.update(
             roi, mask: mask, imageWidth: frame.image.width, imageHeight: frame.image.height,
-            blockingBits: RegionMask.body | RegionMask.penShadow | RegionMask.trail)
-        let handReading = handScale.read(palm: measuredPalm)
+            blockingBits: RegionMask.body | RegionMask.penShadow | RegionMask.trail, frame: frameIndex)
+        let handReading = handScale.read(palm: hand.flatMap { HandScaleSignal.palmSize($0, imageSize: imageSize) })
         let motionReading = motion.update(tip: pen.tip, time: frame.timestamp, axis: pen.axis, palm: palm)
         lastTipPixel = pen.tip
 
         // Features in [-1, 1], positive = touching.
         let gapTerm = (Self.gapReference - (shadowReading.gapNormalized - contactGapBias)) / Self.gapScale
-        let fShadow = shadowReading.confidence * min(max(gapTerm, -1), 1)
+        let shadowTrust = shadowSuspect ? 0.3 : 1.0
+        let fShadow = shadowTrust * shadowReading.confidence * min(max(gapTerm, -1), 1)
         // Contact vs. clearly-lifted hypotheses: how much better the best strip at the tip fits than the best
         // detached one (relative darkness), trusted as far as the light is known and observable.
         let marginTerm = (shadowReading.contactScore - shadowReading.hoverScore) / Self.marginScale
-        let fMargin = shadowReading.lightConfidence * shadowReading.observability * min(max(marginTerm, -1), 1)
+        let fMargin =
+            shadowTrust * shadowReading.lightConfidence * shadowReading.observability * min(max(marginTerm, -1), 1)
         // Contact persists: a small prior toward the current state (on top of the hysteresis thresholds).
         let fState = hysteresis.isDown ? 1.0 : 0.0
         let fInk = inkReading.evidence
@@ -209,7 +274,8 @@ public struct ContactEstimator: ContactEstimating {
         logit += w["handScale", default: 0] * fHand
         logit += w["tipMotion", default: 0] * fMotion
         logit += w["tipConfidence", default: 0] * fTip
-        var inkTerm = w["inkTrail", default: 0] * fInk
+        // A trail left clean while the tip moved on is near-certain evidence of hovering; it weighs more than ink.
+        var inkTerm = w["inkTrail", default: 0] * fInk * (fInk < 0 ? Self.cleanTrailFactor : 1)
         if !hysteresis.isDown, inkTerm > 0 {
             // Ink confirms a touch the other signals already suggest; it never starts one from nothing.
             let gate = min(max((Self.sigmoid(logit) - 0.3) / 0.25, 0), 1)
@@ -217,9 +283,17 @@ public struct ContactEstimator: ContactEstimating {
         }
         logit += inkTerm
         let probability = Self.sigmoid(logit)
+        // Refractory period: right after a release, touching down again at the same spot needs stronger and longer
+        // evidence (a lift is often followed by a few ambiguous frames); moving away lifts the restriction.
+        let refractory =
+            !hysteresis.isDown && hysteresis.framesSinceRelease < Self.refractoryFrames
+            && (releaseTip.map { $0.distance(to: pen.tip) < InkTrailSignal.minDistance(palm: palm) } ?? false)
+        let wasDown = hysteresis.isDown
         let down = hysteresis.update(
-            probability, down: p.downThreshold, up: p.upThreshold, framesToDown: p.framesToDown,
+            probability, down: refractory ? max(p.downThreshold, Self.refractoryThreshold) : p.downThreshold,
+            up: p.upThreshold, framesToDown: refractory ? p.framesToDown + 1 : p.framesToDown,
             framesToUp: p.framesToUp)
+        if wasDown, !down { releaseTip = pen.tip }
         handScale.learn(isDown: down, probability: probability)
         if inkReading.found > 0, inkReading.clean == 0, shadowReading.confidence > 0.2 {
             // New ink behind the tip: the pen was down a frame or two ago, independently of the shadow.
@@ -229,7 +303,8 @@ public struct ContactEstimator: ContactEstimating {
         }
 
         let signals: [String: Double] = [
-            "shadowGap": fShadow, "shadowMargin": fMargin, "statePrior": fState, "inkTrail": fInk, "handScale": fHand,
+            "shadowGap": fShadow, "shadowMargin": fMargin, "statePrior": fState, "refractory": refractory ? 1 : 0,
+            "inkTrail": fInk, "handScale": fHand,
             "tipMotion": fMotion, "tipConfidence": fTip,
             "shadowGapPixels": shadowReading.gapPixels, "shadowGapNorm": shadowReading.gapNormalized,
             "shadowGapBias": contactGapBias,
@@ -240,11 +315,35 @@ public struct ContactEstimator: ContactEstimating {
             "shadowContactScore": shadowReading.contactScore,
             "shadowHoverScore": shadowReading.hoverScore,
             "inkFound": Double(inkReading.found), "inkClean": Double(inkReading.clean),
-            "inkRatio": inkReading.minRatio, "handScaleRatio": handReading.ratio, "tipSpeed": motionReading.speed,
-            "tipAxialJump": motionReading.axialJump, "penRadius": pen.radius, "penEdge": edge, "palm": palm,
+            "inkRatio": inkReading.minRatio, "handScaleRatio": handReading.ratio,
+            "handScaleJitter": handReading.jitter, "tipJitter": motionReading.jitter, "tipSpeed": motionReading.speed,
+            "tipAxialJump": motionReading.axialJump, "penRadius": pen.radius, "penEdge": edge,
+            "tipAxialShift": along.shift, "tipRejected": 0, "tipShadowContinuation": shadowSuspect ? 1 : 0,
+            "palm": palm,
             "logit": logit,
         ]
         return ContactEstimate(probability: probability, isDown: down, signals: signals)
+    }
+
+    /// A frame without a usable tip: a missing tip is neutral for an ongoing debounce streak and `framesToUp` in a
+    /// row release; a rejected (implausible) tip changes nothing.
+    private mutating func missingTip(_ frame: FrameInput, rejected: Bool) -> ContactEstimate {
+        let p = parameters
+        _ = motion.update(tip: nil, time: frame.timestamp, axis: Vec2(0, 1), palm: 1)
+        _ = handScale.read(palm: nil)
+        // A rejected jump leaves the debounce untouched; a missing tip counts toward release.
+        let wasDown = hysteresis.isDown
+        let down =
+            rejected
+            ? hysteresis.isDown
+            : hysteresis.update(
+                nil, down: p.downThreshold, up: p.upThreshold, framesToDown: p.framesToDown, framesToUp: p.framesToUp)
+        if wasDown, !down { releaseTip = lastTipPixel }
+        if !rejected { lastTipPixel = nil }
+        let signals = [
+            "tipConfidence": -1.0, "statePrior": hysteresis.isDown ? 1.0 : 0.0, "tipRejected": rejected ? 1 : 0,
+        ]
+        return ContactEstimate(probability: 0, isDown: down, signals: signals)
     }
 
     // MARK: - Helpers

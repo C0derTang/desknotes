@@ -41,6 +41,8 @@ struct RegionMask: Sendable {
     static let trail: UInt8 = 4
     /// Thin dark line (ink): much darker than both sides along some direction. Shadows are too wide and too faint.
     static let ink: UInt8 = 8
+    /// Pixels that passed the thin-dark test themselves (`ink` also covers their 4-neighbours).
+    static let inkCore: UInt8 = 16
 
     private(set) var rect = PixelRect()
     private(set) var bits: [UInt8] = []
@@ -156,6 +158,24 @@ struct RegionMask: Sendable {
                         {
                             out[i] |= Self.ink
                         }
+                    }
+                }
+                // Grow by one pixel: the blurred edges of a line are dark too but fail the both-sides test.
+                for y in 1..<(h - 1) {
+                    for x in 1..<(w - 1) {
+                        let i = y * w + x
+                        guard out[i] & Self.ink != 0, out[i] & Self.inkCore == 0 else { continue }
+                        out[i] |= Self.inkCore
+                    }
+                }
+                for y in 1..<(h - 1) {
+                    for x in 1..<(w - 1) {
+                        let i = y * w + x
+                        guard out[i] & Self.inkCore != 0 else { continue }
+                        out[i - 1] |= Self.ink
+                        out[i + 1] |= Self.ink
+                        out[i - w] |= Self.ink
+                        out[i + w] |= Self.ink
                     }
                 }
             }
@@ -389,6 +409,111 @@ enum PenLineRefiner {
         out.radius = best.r
         return (out, quality)
     }
+
+    /// Along-axis tip refinement: where does the pen body really begin?
+    ///
+    /// A tip detector can slide along the axis — onto the dark strip of the shadow continuing past the nib while the
+    /// pen hovers, or back onto the body. The body color is taken from the middle of the pen (`0.25…0.5` of the tip →
+    /// grip length) and the desk from both flanks there. Walking the center line from 24 px ahead of the estimate,
+    /// the body starts at the first run of 4 stations that match the body color across its full width and are not a
+    /// multiplicative darkening of the desk (a shadow keeps the desk's chroma: equal per-channel current/desk ratios).
+    /// The tip is put one nib-cone length before that (less for a nib of the body's color), and only moved back
+    /// toward the grip, by at least `minAxialShift`. `continuesPastTip` reports a dark, shadow-like strip on the center line
+    /// just beyond the refined tip.
+    static func refineAlongAxis(_ pen: PenObservation, image: BGRAImage) -> (
+        pen: PenObservation, shift: Double, confident: Bool, continuesPastTip: Bool, implausible: Bool
+    ) {
+        let a = pen.axis
+        let n = pen.normal
+        func rgb(_ p: Vec2) -> SIMD3<Double> {
+            let c = sampleRGB(image, p)
+            return SIMD3(c.0, c.1, c.2)
+        }
+        func length3(_ v: SIMD3<Double>) -> Double { (v * v).sum().squareRoot() }
+        var body = SIMD3<Double>(repeating: 0)
+        var desk = SIMD3<Double>(repeating: 0)
+        let refStations = [0.25, 0.32, 0.39, 0.46].map { pen.length * $0 }
+        for s in refStations {
+            let q = pen.tip + a * s
+            body += rgb(q) + rgb(q + n * (0.35 * pen.radius)) + rgb(q - n * (0.35 * pen.radius))
+            let f1 = rgb(q + n * (pen.radius + 6))
+            let f2 = rgb(q - n * (pen.radius + 6))
+            // The brighter flank: the other one may be in the pen's shadow.
+            desk += f1.sum() >= f2.sum() ? f1 : f2
+        }
+        body /= Double(refStations.count * 3)
+        desk /= Double(refStations.count)
+        let contrast = length3(body - desk)
+        let maxShift = 24
+        guard contrast >= 25, pen.length > 20 else { return (pen, 0, false, false, false) }
+        // Ratio spread (max - min) / mean of current/desk per channel: ≈ 0 for a shadow or plain desk.
+        func spread(_ c: SIMD3<Double>, _ ref: SIMD3<Double>) -> Double {
+            let r = c / SIMD3(max(ref.x, 8), max(ref.y, 8), max(ref.z, 8))
+            let mean = r.sum() / 3
+            return (r.max() - r.min()) / max(mean, 0.05)
+        }
+        let bodySpread = spread(body, desk)
+        func isBody(_ s: Double) -> Bool {
+            let q = pen.tip + a * s
+            let c = rgb(q)
+            guard length3(c - body) <= 0.5 * contrast else { return false }
+            // Full body width (a 3 px ink line on the center line is not the pen).
+            let side = n * (0.5 * pen.radius)
+            guard length3(rgb(q + side) - body) <= 0.5 * contrast, length3(rgb(q - side) - body) <= 0.5 * contrast
+            else { return false }
+            // A neutral-colored pen on a neutral desk cannot be told from a shadow by chroma; magnitude decides then.
+            if bodySpread >= 0.15 {
+                let localDesk =
+                    rgb(q + n * (pen.radius + 6)).sum() >= rgb(q - n * (pen.radius + 6)).sum()
+                    ? rgb(q + n * (pen.radius + 6)) : rgb(q - n * (pen.radius + 6))
+                if spread(c, localDesk) < 0.4 * bodySpread { return false }
+            }
+            return true
+        }
+        let cone = pen.coneLength
+        var start: Int?
+        var s = -maxShift
+        while s <= maxShift {
+            let base = Double(s) + cone
+            if isBody(base), isBody(base + 1.5), isBody(base + 3), isBody(base + 4.5) {
+                start = s
+                break
+            }
+            s += 1
+        }
+        // No pen body anywhere near the estimate although the pen is clearly visible: the estimate is off the pen.
+        guard let shiftInt = start else { return (pen, 0, false, false, true) }
+        // The run starts where the full body width begins. With a distinct (dark) nib that is one cone length past the
+        // tip; a nib of the body's own color already reaches half the body width ~40 % into the cone.
+        let nibMatchesBody = length3(rgb(pen.tip + a * (Double(shiftInt) + 0.5 * cone)) - body) <= 0.5 * contrast
+        var shift = Double(shiftInt) + (nibMatchesBody ? 0.6 * cone : 0)
+        // Small corrections are within the refinement's own noise; only a clear slide past the pen's end (onto the
+        // shadow or desk ahead of it) is corrected. Moving the tip further out is never done: what lies ahead of a
+        // pen-colored run is usually ink or shadow, not more pen.
+        if shift < Self.minAxialShift { shift = 0 }
+        // Far behind the estimate: not a small slide but a tip on something else (shadow tip, ink, desk).
+        if shift > Self.maxAxialShift { return (pen, shift, true, false, true) }
+        var out = pen
+        out.tip = pen.tip + a * shift
+        // Dark, shadow-like strip continuing past the refined tip on the center line.
+        var dark = 0
+        var probes = 0
+        for t in stride(from: 3.0, through: 12.0, by: 1.5) {
+            let q = out.tip - a * t
+            let c = rgb(q)
+            let f1 = rgb(q + n * (pen.radius + 6))
+            let f2 = rgb(q - n * (pen.radius + 6))
+            let localDesk = f1.sum() >= f2.sum() ? f1 : f2
+            probes += 1
+            if c.sum() < 0.9 * localDesk.sum(), spread(c, localDesk) < 0.15 { dark += 1 }
+        }
+        return (out, shift, true, dark * 10 >= probes * 6, false)
+    }
+
+    /// Smallest along-axis correction (pixels) applied by `refineAlongAxis`.
+    static let minAxialShift = 5.0
+    /// Largest along-axis correction (pixels); beyond it the estimate is reported implausible.
+    static let maxAxialShift = 12.0
 
     /// Bilinear (r, g, b) at a pixel-space point (pixel centers at integer + 0.5), clamped to the border.
     static func sampleRGB(_ image: BGRAImage, _ p: Vec2) -> (Double, Double, Double) {

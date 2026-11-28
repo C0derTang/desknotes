@@ -11,12 +11,15 @@ struct Hysteresis: Sendable, Equatable {
     private(set) var isDown = false
     private(set) var streak = 0
     private(set) var missing = 0
+    /// Frames since the last down → up switch (`Int.max / 2` before the first one).
+    private(set) var framesSinceRelease = Int.max / 2
 
     /// Forgets state (up).
     mutating func reset() { self = Hysteresis() }
 
     /// Feeds one frame's probability (nil = no measurement) and returns the debounced state.
     mutating func update(_ probability: Double?, down: Double, up: Double, framesToDown: Int, framesToUp: Int) -> Bool {
+        if !isDown, framesSinceRelease < Int.max / 2 { framesSinceRelease += 1 }
         guard let probability else {
             missing += 1
             if isDown {
@@ -39,6 +42,7 @@ struct Hysteresis: Sendable, Equatable {
 
     private mutating func switchState() {
         isDown.toggle()
+        if !isDown { framesSinceRelease = 0 }
         streak = 0
         missing = 0
     }

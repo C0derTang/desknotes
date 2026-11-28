@@ -78,7 +78,7 @@ struct InkTrailSignal: Sendable {
                 }
                 guard
                     let ratio = Self.darkness(
-                        at: e.position, radius: radius, roi: roi, background: background, mask: mask)
+                        at: e.position, radius: radius, roi: roi, background: background, mask: mask, frame: frame)
                 else { continue }
                 judged += 1
                 reading.minRatio = min(reading.minRatio, ratio.ratio)
@@ -131,44 +131,59 @@ struct InkTrailSignal: Sendable {
         }
     }
 
-    /// Judges the window around `p`: ink = thin dark line pixels (`RegionMask.ink`) that are new (darker than the
-    /// background model, where known); clean = no thin dark line and no darkening. Nil when too little of the
-    /// window is observable.
+    /// Judges the window around `p` on frame `frame`: ink = thin dark line pixels (`RegionMask.ink`) that are new
+    /// (darker than the background model, where known); clean = no thin dark line and no darkening. Ratios are
+    /// divided by the window's own gain (median current/background of its non-ink pixels), so exposure drift and a
+    /// hand shadow over old ink do not read as new ink. Stale background pixels are ignored. Nil when too little of
+    /// the window is observable.
     static func darkness(
-        at p: Vec2, radius: Int, roi: SmoothedROI, background: BackgroundModel, mask: RegionMask
+        at p: Vec2, radius: Int, roi: SmoothedROI, background: BackgroundModel, mask: RegionMask, frame: Int
     ) -> (ratio: Double, ink: Bool, clean: Bool)? {
         let cx = Int(p.x.rounded(.down))
         let cy = Int(p.y.rounded(.down))
-        var minRatio = 1.0
-        var valid = 0
-        var total = 0
-        var newInk = 0
-        var nearInk = 0
         // "Clean" looks a little wider than "ink" so tip jitter does not make a drawn line look missing.
         let wide = radius + 2
+        var total = 0
+        var valid = 0
+        var desk: [Float] = []
+        var lines: [(ratio: Float, inner: Bool)] = []
+        desk.reserveCapacity((2 * wide + 1) * (2 * wide + 1))
         for y in (cy - wide)...(cy + wide) {
             for x in (cx - wide)...(cx + wide) {
                 let inner = abs(x - cx) <= radius && abs(y - cy) <= radius
                 if inner { total += 1 }
-                let c = Vec2(Double(x) + 0.5, Double(y) + 0.5)
-                let bits = mask.value(at: c)
+                let bits = mask.value(at: Vec2(Double(x) + 0.5, Double(y) + 0.5))
                 guard bits & RegionMask.body == 0, let v = roi.value(x: x, y: y) else { continue }
-                if inner { valid += 1 }
-                // Unknown background (never seen before the pen got here): a thin dark line counts as new ink.
-                var ratio = 0.0
-                if let b = background.value(x: x, y: y), b > 4 {
-                    ratio = Double(v) / Double(b)
-                    minRatio = min(minRatio, ratio)
+                // Unknown background (never seen before the pen got here): a thin dark line there counts as new.
+                var ratio: Float = 0
+                switch background.sample(x: x, y: y, frame: frame) {
+                case .stale: continue
+                case .unknown: break
+                case .fresh(let b): ratio = b > 4 ? v / b : 0
                 }
-                if bits & RegionMask.ink != 0, ratio <= inkRatio {
-                    nearInk += 1
-                    if inner { newInk += 1 }
+                if inner { valid += 1 }
+                if bits & RegionMask.inkCore != 0 {
+                    lines.append((ratio, inner))
+                } else if bits & RegionMask.ink != 0 {
+                    continue
+                } else if ratio > 0 {
+                    desk.append(ratio)
                 }
             }
         }
         guard valid * 5 >= total * 2 else { return nil }
-        let ink = newInk >= 2
-        let clean = nearInk == 0 && minRatio >= cleanRatio
-        return (minRatio, ink, clean)
+        var gain: Float = 1
+        var minRatio: Float = 1
+        if desk.count >= 8 {
+            desk.sort()
+            gain = min(max(desk[desk.count / 2], 0.3), 2)
+            minRatio = desk[0] / gain
+        }
+        let threshold = Float(inkRatio) * gain
+        let newInner = lines.filter { $0.inner && $0.ratio <= threshold }.count
+        let newNear = lines.filter { $0.ratio <= threshold }.count
+        let ink = newInner >= 2
+        let clean = newNear == 0 && Double(minRatio) >= cleanRatio
+        return (Double(minRatio), ink, clean)
     }
 }
