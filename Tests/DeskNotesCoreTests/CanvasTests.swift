@@ -52,7 +52,8 @@ import Testing
         let c = v.toView(Vec2(50, 25))
         #expect(abs(c.x - 110) < 1e-9 && abs(c.y - 60) < 1e-9)
         let lo = v.toView(Vec2(0, 0))
-        #expect(lo.x >= 10 - 1e-9 && lo.y >= 10 - 1e-9)
+        let minLo: Double = 10 - 1e-9
+        #expect(lo.x >= minLo && lo.y >= minLo)
     }
 }
 

@@ -114,7 +114,8 @@ private func gradientImage(width: Int, height: Int) -> BGRAImage {
         let reader = try RecordingReader(directory: dir)
         let frames = Array(reader)
         #expect(frames.count == 3)
-        #expect(frames[2].timestamp == 10 + 2.0 / 30)
+        let expectedTimestamp: TimeInterval = 10 + 2.0 / 30
+        #expect(abs(frames[2].timestamp - expectedTimestamp) < 1e-9)
         #expect(frames[1].hands == [hand])
         #expect(frames[0].hands.isEmpty)
         #expect(frames[0].image.width == 64 && frames[0].image.height == 48)
