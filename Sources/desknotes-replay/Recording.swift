@@ -7,63 +7,27 @@ private struct LabelInterval: Codable {
     var end: Double
 }
 
-private func roleName(_ role: HandRole) -> String {
-    switch role {
-    case .penGrip: "penGrip"
-    case .pointing(let fingers): "pointing\(fingers.count)"
-    case .idle: "idle"
-    }
-}
-
 func runRecordingCommand(_ options: ReplayOptions) throws {
     let dir = URL(fileURLWithPath: options.recordingDir!)
     let reader = try RecordingReader(directory: dir)
     var engine = makeEngine(makeStages(options))
-    var roleCounts: [String: Int] = [:]
-    var timings: [String: [Double]] = [:]
-    var timestamps: [Double] = []
-    var contactDown: [Bool] = []
-    var inkActive: [Bool] = []
-    var tipFrames = 0
-    var beganCount = 0
-    var active = false
-    var frames = 0
+    var acc = RunAccumulator()
     if let out = options.overlayDir {
         try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
     }
     for (index, frame) in reader.enumerated() {
         let out = engine.process(frame)
-        frames += 1
-        timestamps.append(frame.timestamp)
-        for role in out.roles { roleCounts[roleName(role), default: 0] += 1 }
-        if out.tip != nil { tipFrames += 1 }
-        contactDown.append(out.contact.isDown)
-        for e in out.ink {
-            switch e {
-            case .began:
-                beganCount += 1
-                active = true
-            case .ended: active = false
-            case .moved: break
-            }
-        }
-        inkActive.append(active)
-        for (k, v) in out.timings { timings[k, default: []].append(v) }
+        acc.add(timestamp: frame.timestamp, output: out)
         if let outDir = options.overlayDir, index % options.every == 0 {
             let url = URL(fileURLWithPath: outDir).appendingPathComponent(String(format: "%06d.png", index + 1))
             try writeOverlay(frame: frame, output: out, to: url)
         }
     }
-
-    let total = Double(max(frames, 1))
-    var m: [String: Double] = [
-        "tip_detect": Double(tipFrames) / total,
-        "contact_down_ratio": Double(contactDown.filter { $0 }.count) / total,
-        "ink_segments": Double(beganCount),
-        "flicker": Double(ReplayMetrics.flickerCount(inkActive)),
-    ]
-    let roleTotal = Double(max(roleCounts.values.reduce(0, +), 1))
-    for (name, n) in roleCounts { m["role_\(name)"] = Double(n) / roleTotal }
+    var m = acc.metrics()
+    let frames = acc.frames
+    let timestamps = acc.timestamps
+    let contactDown = acc.contactDown
+    let timings = acc.timings
     var notes: [String: String] = [:]
     if let labelPath = options.labels {
         let data = try Data(contentsOf: URL(fileURLWithPath: labelPath))

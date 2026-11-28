@@ -32,6 +32,11 @@ let package = Package(
             dependencies: ["DeskNotesCore", "DeskNotesCapture", "DeskNotesTestSupport"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .testTarget(
+            name: "desknotes-replayTests",
+            dependencies: ["desknotes-replay", "DeskNotesCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .testTarget(name: "DeskNotesCoreTests", dependencies: ["DeskNotesCore", "DeskNotesTestSupport"]),
         .testTarget(
             name: "DeskNotesCaptureTests",
