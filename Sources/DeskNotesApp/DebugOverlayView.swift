@@ -18,7 +18,10 @@ struct DebugOverlayView: View {
                 drawTip(&ctx, size: size)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(String(format: "%.1f fps · %.0f ms lag", snapshot.fps, snapshot.latencyMs))
+                Text(
+                    String(
+                        format: "cam %.1f · track %.1f fps · %.0f ms lag", snapshot.cameraFPS, snapshot.fps,
+                        snapshot.latencyMs))
                 Text(String(format: "engine %.2f ms", snapshot.output.timings["total"] ?? 0))
             }
             .font(.system(size: 9, design: .monospaced))
@@ -171,7 +174,8 @@ struct DebugStatsView: View {
     var body: some View {
         if let s = tracking.snapshot {
             VStack(alignment: .leading, spacing: 3) {
-                row("fps", String(format: "%.1f", s.fps))
+                row("camera fps", String(format: "%.1f", s.cameraFPS))
+                row("tracking fps", String(format: "%.1f", s.fps))
                 row("latency", String(format: "%.0f ms", s.latencyMs))
                 row(
                     "roles",

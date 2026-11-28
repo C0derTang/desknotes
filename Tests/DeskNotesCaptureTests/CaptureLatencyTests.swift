@@ -96,3 +96,50 @@ private final class TimedBox: @unchecked Sendable {
         #expect(a == .start)
     }
 }
+
+@Suite struct FrameRatePolicyTests {
+    @Test func lockedTargetsThirtyWhenSupported() {
+        let t = FrameRatePolicy.targetFPS(for: .locked30, supported: [1.0...30.0])
+        #expect(t == 30.0)
+    }
+
+    @Test func lockedClampsToSupportedRange() {
+        let low = FrameRatePolicy.targetFPS(for: .locked30, supported: [1.0...24.0])
+        #expect(low == 24.0)
+        let high = FrameRatePolicy.targetFPS(for: .locked30, supported: [60.0...120.0])
+        #expect(high == 60.0)
+    }
+
+    @Test func lockedPicksNearestOfSeveralRanges() {
+        let t = FrameRatePolicy.targetFPS(for: .locked30, supported: [1.0...10.0, 25.0...28.0])
+        #expect(t == 28.0)
+    }
+
+    @Test func autoAndEmptyRangesLeaveRateToCamera() {
+        let auto = FrameRatePolicy.targetFPS(for: .auto, supported: [1.0...30.0])
+        #expect(auto == nil)
+        let empty = FrameRatePolicy.targetFPS(for: .locked30, supported: [])
+        #expect(empty == nil)
+    }
+
+    @Test func reapplyDetectsDriftedDurations() {
+        let ok = FrameRatePolicy.needsReapply(targetFPS: 30, minDuration: 1.0 / 30, maxDuration: 1.0 / 30)
+        #expect(!ok)
+        let reset = FrameRatePolicy.needsReapply(targetFPS: 30, minDuration: 1.0 / 30, maxDuration: 1.0 / 15)
+        #expect(reset)
+        let auto = FrameRatePolicy.needsReapply(targetFPS: nil, minDuration: 1.0 / 30, maxDuration: 1.0 / 15)
+        #expect(!auto)
+    }
+
+    @Test func rollingAverageSeedsThenSmooths() {
+        let seed = FrameRatePolicy.rolling(previous: 0, instant: 30)
+        #expect(seed == 30)
+        let next = FrameRatePolicy.rolling(previous: 30, instant: 20)
+        #expect(abs(next - 29) < 1e-9)
+    }
+
+    @Test func timingDefaultsCameraFPSToZero() {
+        let t = CaptureTiming(cameraDelay: 0.01, processing: 0.01)
+        #expect(t.cameraFPS == 0)
+    }
+}

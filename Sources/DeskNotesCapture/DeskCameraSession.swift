@@ -7,16 +7,60 @@ public enum DeskCameraError: Error {
     case cannotAddOutput
 }
 
+/// How the capture device's frame rate is chosen.
+public enum FrameRatePolicy: String, Sendable, CaseIterable {
+    /// Min and max frame duration pinned to 1/30 s (clamped to what the format supports): sharper, less motion blur,
+    /// darker in dim rooms.
+    case locked30
+    /// The camera decides; in low light auto-exposure may drop to 15 fps (brighter image).
+    case auto
+
+    /// Frame rate the device must be pinned to, or nil to leave it to the camera. `supported` are the active
+    /// format's `videoSupportedFrameRateRanges`; a 30 fps request outside them is clamped to the nearest bound.
+    public static func targetFPS(for policy: FrameRatePolicy, supported: [ClosedRange<Double>]) -> Double? {
+        guard policy == .locked30, !supported.isEmpty else { return nil }
+        let want = 30.0
+        if supported.contains(where: { $0.contains(want) }) { return want }
+        var best = want
+        var bestDistance = Double.infinity
+        for range in supported {
+            let clamped = min(max(want, range.lowerBound), range.upperBound)
+            if abs(clamped - want) < bestDistance {
+                bestDistance = abs(clamped - want)
+                best = clamped
+            }
+        }
+        return best
+    }
+
+    /// Whether the device's current min/max frame durations (seconds) differ from what `target` requires.
+    /// Always false for nil (auto): there is nothing to enforce.
+    public static func needsReapply(targetFPS: Double?, minDuration: Double, maxDuration: Double) -> Bool {
+        guard let targetFPS, targetFPS > 0 else { return false }
+        let wanted = 1 / targetFPS
+        let tolerance = 0.0005
+        return abs(minDuration - wanted) > tolerance || abs(maxDuration - wanted) > tolerance
+    }
+
+    /// Exponential rolling average of an instantaneous rate; the first sample (previous 0) seeds it.
+    public static func rolling(previous: Double, instant: Double) -> Double {
+        previous == 0 ? instant : previous * 0.9 + instant * 0.1
+    }
+}
+
 /// Latency split for one delivered frame, in seconds.
 public struct CaptureTiming: Sendable, Equatable {
     /// Presentation timestamp → delivery to the app (`captureOutput` entry): sensor, ISP and driver latency.
     public var cameraDelay: TimeInterval
     /// Delivery → `onFrame` callback: scaling, readback and hand-pose cost on the capture queue.
     public var processing: TimeInterval
+    /// Rolling frame rate delivered by the camera (from presentation timestamps); 0 until two frames have arrived.
+    public var cameraFPS: Double
 
-    public init(cameraDelay: TimeInterval, processing: TimeInterval) {
+    public init(cameraDelay: TimeInterval, processing: TimeInterval, cameraFPS: Double = 0) {
         self.cameraDelay = cameraDelay
         self.processing = processing
+        self.cameraFPS = cameraFPS
     }
 
     /// `cameraDelay + processing`.
@@ -32,6 +76,8 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         /// Ask the capture output to scale to `analysisWidth` in hardware (preview frames are then that size too).
         /// Off by default: Vision on the full-res buffer is cheaper end to end and its landmark accuracy is unproven at 960.
         public var hardwareScaling: Bool = false
+        /// Initial frame-rate policy; change it while running with `setFrameRate(_:)`.
+        public var frameRate: FrameRatePolicy = .locked30
         public init() {}
     }
 
@@ -48,6 +94,16 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
     private var activeCameraID: String?
     private var input: AVCaptureDeviceInput?
     private var output: AVCaptureVideoDataOutput?
+    private var frameRatePolicy: FrameRatePolicy
+    private var activeDevice: AVCaptureDevice?
+    /// Capture queue only.
+    /// Set (under `lock`) on stop / camera change; the capture queue then restarts its fps statistics.
+    private var rateStatsStale = false
+    private var lastPTS: Double?
+    private var cameraFPS = 0.0
+    private var framesSinceRateCheck = 0
+    /// Frames between checks that the device still holds the locked frame duration.
+    static let rateCheckInterval = 60
 
     /// Called on the capture queue for every analyzed frame. Must be cheap or hop queues.
     public var onFrame: (@Sendable (FrameInput) -> Void)? {
@@ -69,6 +125,7 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
 
     public init(configuration: Configuration = .init()) {
         self.configuration = configuration
+        frameRatePolicy = configuration.frameRate
         detector = HandPoseDetector(maxHands: configuration.maxHands)
         super.init()
     }
@@ -108,7 +165,13 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
             let action = Self.startAction(
                 running: lock.withLock { wantsRunning }, activeCameraID: activeCameraID, requestedID: device.uniqueID)
             if action == .none { return }
-            if action == .reconfigure { session.stopRunning() }
+            if action == .reconfigure {
+                session.stopRunning()
+                lock.withLock {
+                    activeDevice = nil
+                    rateStatsStale = true
+                }
+            }
             session.beginConfiguration()
             do {
                 try configureSession(with: device)
@@ -123,7 +186,62 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
             session.commitConfiguration()
             activeCameraID = device.uniqueID
             lock.withLock { wantsRunning = true }
-            sessionQueue.async { [session] in session.startRunning() }
+            sessionQueue.async { [self] in
+                session.startRunning()
+                applyFrameRate()
+            }
+        }
+    }
+
+    /// Current frame-rate policy.
+    public var frameRate: FrameRatePolicy { lock.withLock { frameRatePolicy } }
+
+    /// Changes the frame-rate policy; applies immediately when capture is running (no restart).
+    public func setFrameRate(_ policy: FrameRatePolicy) {
+        let changed = lock.withLock { () -> Bool in
+            defer { frameRatePolicy = policy }
+            return frameRatePolicy != policy
+        }
+        guard changed else { return }
+        sessionQueue.async { [self] in
+            if lock.withLock({ wantsRunning }) { applyFrameRate() }
+        }
+    }
+
+    /// Pins (or releases) the device frame duration per the policy. Runs on `sessionQueue`, after the session is
+    /// running: a session reconfigure can reset the duration, so this is re-applied after every (re)start.
+    private func applyFrameRate() {
+        guard let device = input?.device else { return }
+        let policy = lock.withLock { frameRatePolicy }
+        let ranges = device.activeFormat.videoSupportedFrameRateRanges.map { $0.minFrameRate...$0.maxFrameRate }
+        let target = FrameRatePolicy.targetFPS(for: policy, supported: ranges)
+        lock.withLock { activeDevice = device }
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        defer { device.unlockForConfiguration() }
+        if #available(macOS 15, *), device.isAutoVideoFrameRateEnabled { device.isAutoVideoFrameRateEnabled = false }
+        if let target {
+            let duration = CMTime(value: Int64((600 / target).rounded()), timescale: 600)
+            device.activeVideoMaxFrameDuration = duration
+            device.activeVideoMinFrameDuration = duration
+        } else {
+            device.activeVideoMaxFrameDuration = .invalid
+            device.activeVideoMinFrameDuration = .invalid
+        }
+    }
+
+    /// Capture queue: re-applies the locked duration if the device reset it.
+    private func verifyFrameRate() {
+        framesSinceRateCheck += 1
+        guard framesSinceRateCheck >= Self.rateCheckInterval else { return }
+        framesSinceRateCheck = 0
+        let (policy, device) = lock.withLock { (frameRatePolicy, activeDevice) }
+        guard let device else { return }
+        let ranges = device.activeFormat.videoSupportedFrameRateRanges.map { $0.minFrameRate...$0.maxFrameRate }
+        let target = FrameRatePolicy.targetFPS(for: policy, supported: ranges)
+        let minD = CMTimeGetSeconds(device.activeVideoMinFrameDuration)
+        let maxD = CMTimeGetSeconds(device.activeVideoMaxFrameDuration)
+        if FrameRatePolicy.needsReapply(targetFPS: target, minDuration: minD, maxDuration: maxD) {
+            sessionQueue.async { [self] in applyFrameRate() }
         }
     }
 
@@ -169,6 +287,10 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         sessionQueue.async { [self] in
             lock.withLock { wantsRunning = false }
             activeCameraID = nil
+            lock.withLock {
+                activeDevice = nil
+                rateStatsStale = true
+            }
             session.stopRunning()
         }
     }
@@ -180,6 +302,17 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let time = CMTimeGetSeconds(pts)
+        if lock.withLock({ () -> Bool in
+            defer { rateStatsStale = false }; return rateStatsStale
+        }) {
+            lastPTS = nil
+            cameraFPS = 0
+        }
+        if let last = lastPTS, time > last {
+            cameraFPS = FrameRatePolicy.rolling(previous: cameraFPS, instant: 1 / (time - last))
+        }
+        lastPTS = time
+        verifyFrameRate()
         let hostPTS = CMSyncConvertTime(
             pts, from: session.synchronizationClock ?? CMClockGetHostTimeClock(), to: CMClockGetHostTimeClock())
         let hostTime = CMTimeGetSeconds(hostPTS)
@@ -197,6 +330,9 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         let frame = FrameInput(timestamp: time, image: image, hands: hands)
         let done = CACurrentMediaTime()
         handler?(frame)
-        timedHandler?(frame, CaptureTiming(cameraDelay: delivered - hostTime, processing: done - delivered))
+        timedHandler?(
+            frame,
+            CaptureTiming(
+                cameraDelay: delivered - hostTime, processing: done - delivered, cameraFPS: cameraFPS))
     }
 }
