@@ -19,6 +19,7 @@ final class SyntheticCameraSource: @unchecked Sendable {
     private static let fps = 30.0
 
     private let queue = DispatchQueue(label: "desknotes.synthetic", qos: .userInteractive)
+    /// Timer, script position and rate statistics; touched only on `queue`.
     private var timer: DispatchSourceTimer?
     private var frames: [ScenarioFrame] = []
     private var index = 0
@@ -33,35 +34,39 @@ final class SyntheticCameraSource: @unchecked Sendable {
 
     /// Starts (or restarts) the looping scenario.
     func start() {
-        stop()
         let script = Self.makeScript(fps: Self.fps)
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: 1 / Self.fps, leeway: .milliseconds(1))
-        timer.setEventHandler { [weak self] in self?.tick() }
-        queue.async { [self] in
+        queue.sync {
+            timer?.cancel()
             frames = script
             index = 0
             lastTime = nil
             cameraFPS = 0
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now(), repeating: 1 / Self.fps, leeway: .milliseconds(1))
+            timer.setEventHandler { [weak self] in self?.tick() }
+            self.timer = timer
+            timer.resume()
         }
-        self.timer = timer
-        timer.resume()
     }
 
     /// Stops frame delivery.
     func stop() {
-        timer?.cancel()
-        timer = nil
+        queue.sync {
+            timer?.cancel()
+            timer = nil
+        }
     }
 
+    /// Runs on `queue`.
     private func tick() {
-        guard !frames.isEmpty else { return }
+        guard timer != nil, !frames.isEmpty else { return }
         let scenario = frames[index]
         index = (index + 1) % frames.count
         let scene = SceneRenderer.render(scenario.spec)
         let now = CACurrentMediaTime()
         if let last = lastTime, now > last {
-            cameraFPS = cameraFPS == 0 ? 1 / (now - last) : cameraFPS * 0.9 + 0.1 / (now - last)
+            let instant = 1 / (now - last)
+            cameraFPS = cameraFPS == 0 ? instant : cameraFPS * 0.9 + 0.1 * instant
         }
         lastTime = now
         handler(FrameInput(timestamp: now, image: scene.image, hands: scene.hands), cameraFPS)

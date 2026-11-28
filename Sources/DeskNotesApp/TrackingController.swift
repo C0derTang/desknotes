@@ -40,6 +40,8 @@ final class TrackingController: @unchecked Sendable {
 
     private let session = DeskCameraSession()
     private var synthetic: SyntheticCameraSource?
+    /// Serial queue every engine mutation and `process` call runs on, whichever source delivered the frame.
+    private let processQueue = DispatchQueue(label: "desknotes.tracking", qos: .userInteractive)
     private let lock = NSLock()
 
     // Guarded by `lock`.
@@ -53,6 +55,13 @@ final class TrackingController: @unchecked Sendable {
     private var generation = 0
     /// False between `stop()` and the end of the next `start()`: frames still in flight are dropped.
     private var accepting = false
+    /// Source of the running capture; frames from any other source (late frames after a switch) are dropped.
+    private var activeSource = FrameSource.camera
+    /// Frames queued on `processQueue` and not yet processed.
+    private var queuedFrames = 0
+    private static let maxQueuedFrames = 2
+
+    private enum FrameSource { case camera, synthetic }
 
     // Capture queue only.
     private var engine: TrackingEngine
@@ -65,8 +74,12 @@ final class TrackingController: @unchecked Sendable {
         self.settings = settings
         session.setFrameRate(frameRate)
         engine = StageFactory.makeEngine(settings: settings, mapping: mapping)
-        session.onFrameTimed = { [weak self] frame, timing in self?.process(frame, cameraFPS: timing.cameraFPS) }
-        synthetic = SyntheticCameraSource { [weak self] frame, fps in self?.process(frame, cameraFPS: fps) }
+        session.onFrameTimed = { [weak self] frame, timing in
+            self?.enqueue(frame, cameraFPS: timing.cameraFPS, source: .camera)
+        }
+        synthetic = SyntheticCameraSource { [weak self] frame, fps in
+            self?.enqueue(frame, cameraFPS: fps, source: .synthetic)
+        }
     }
 
     /// Changes the camera frame-rate policy; applied live by the capture session.
@@ -86,6 +99,7 @@ final class TrackingController: @unchecked Sendable {
         let startGeneration = lock.withLock { () -> Int in
             generation += 1
             pendingReset = true
+            activeSource = cameraID == SyntheticCameraSource.deviceID ? .synthetic : .camera
             return generation
         }
         if cameraID == SyntheticCameraSource.deviceID {
@@ -156,9 +170,24 @@ final class TrackingController: @unchecked Sendable {
 
     // MARK: Capture queue
 
-    private func process(_ frame: FrameInput, cameraFPS: Double) {
+    /// Tags the frame with the generation at delivery and hops onto `processQueue`; drops it when the source is not
+    /// the active one or the processing queue is already behind.
+    private func enqueue(_ frame: FrameInput, cameraFPS: Double, source: FrameSource) {
+        let deliveredGeneration = lock.withLock { () -> Int? in
+            guard accepting, source == activeSource, queuedFrames < Self.maxQueuedFrames else { return nil }
+            queuedFrames += 1
+            return generation
+        }
+        guard let deliveredGeneration else { return }
+        processQueue.async { [self] in
+            lock.withLock { queuedFrames -= 1 }
+            process(frame, cameraFPS: cameraFPS, deliveredGeneration: deliveredGeneration)
+        }
+    }
+
+    private func process(_ frame: FrameInput, cameraFPS: Double, deliveredGeneration: Int) {
         let state = lock.withLock { () -> (FrameState)? in
-            guard accepting else { return nil }
+            guard accepting, generation == deliveredGeneration else { return nil }
             defer {
                 pendingSettings = nil
                 pendingMapping = nil
