@@ -40,10 +40,6 @@ struct SettingsView: View {
                     Text("While gripping").tag(PenDownMode.whileGripping)
                     Text("Hold Space").tag(PenDownMode.external)
                 }
-                if model.trackingSettings.penDownMode == .auto && StageFactory.contactIsStub {
-                    Text("Automatic contact detection is not available yet — Auto will not draw.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
                 if model.trackingSettings.penDownMode == .external {
                     Label(
                         model.spaceHeld ? "Space held — inking" : "Hold Space to ink",

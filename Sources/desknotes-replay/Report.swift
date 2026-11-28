@@ -10,7 +10,6 @@ struct RunResult: Codable {
 
 struct Report: Codable {
     var mode: String
-    var stubs: [String]
     var results: [RunResult]
 }
 
@@ -40,11 +39,6 @@ func printTable(_ rows: [RunResult], columns: [(key: String, title: String, digi
         print(line.joined(separator: "  "))
         if n == 0 { print(String(repeating: "-", count: line.joined(separator: "  ").count)) }
     }
-}
-
-func printStubs(_ stubs: [String]) {
-    guard !stubs.isEmpty else { return }
-    print("STUB stages in use (metrics for these are placeholders): " + stubs.joined(separator: ", "))
 }
 
 func timingRows(_ samples: [String: [Double]]) -> [RunResult] {

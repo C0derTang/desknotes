@@ -78,9 +78,8 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
         notes["labels"] = labelPath
     }
     let result = RunResult(name: dir.lastPathComponent, frames: frames, metrics: m, notes: notes)
-    let stubs = makeStages(options).stubs
     if options.json {
-        printJSON(Report(mode: "recording", stubs: stubs, results: [result] + timingRows(timings)))
+        printJSON(Report(mode: "recording", results: [result] + timingRows(timings)))
         return
     }
     print("recording \(dir.path): \(frames) frames")
@@ -89,5 +88,4 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
     printTable(
         timingRows(timings), columns: [("mean_ms", "mean ms", 3), ("p95_ms", "p95 ms", 3), ("max_ms", "max ms", 3)])
     print("")
-    printStubs(stubs)
 }
