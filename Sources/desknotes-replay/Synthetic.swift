@@ -68,12 +68,11 @@ func runSynthetic(_ name: String, seed: UInt64, options: ReplayOptions, timings:
     var inkActive: [Bool] = []
     var truthDown: [Bool] = []
     var navigation: [NavigationEvent] = []
-    var firstNavigationFrame: Int?
     var panPositions: [Vec2] = []
     var fingerDistances: [Double] = []
     var beganCount = 0
     var active = false
-    for (frameIndex, f) in run.frames.enumerated() {
+    for f in run.frames {
         let scene = SceneRenderer.render(f.spec)
         let out = engine.process(FrameInput(timestamp: f.timestamp, image: scene.image, hands: scene.hands))
         if let truth = scene.trueTip {
@@ -92,9 +91,6 @@ func runSynthetic(_ name: String, seed: UInt64, options: ReplayOptions, timings:
         }
         inkActive.append(active)
         navigation += out.navigation
-        if firstNavigationFrame == nil, out.navigation.contains(where: { $0 != .ended }) {
-            firstNavigationFrame = frameIndex
-        }
         if let hand = scene.hands.first {
             if let p = hand.point(.indexTip, minConfidence: 0) { panPositions.append(p) }
             if let a = hand.point(.indexTip, minConfidence: 0), let b = hand.point(.middleTip, minConfidence: 0) {
@@ -123,9 +119,9 @@ func runSynthetic(_ name: String, seed: UInt64, options: ReplayOptions, timings:
         m["ended_lat"] = ReplayMetrics.mean(lat.ended.map(Double.init))
     }
     let totals = ReplayMetrics.navigationTotals(navigation)
-    // Truth comes from the rendered landmarks. The recognizer anchors on the frame before its first event, so
-    // "post-engage" truth starts there; "total" counts all motion including the part the recognizer cannot see.
-    let engage = max((firstNavigationFrame ?? run.frames.count) - 1, 0)
+    // Truth comes from the rendered landmarks. The recognizer anchors on frame engageFrames - 1 (it emits nothing
+    // until motion exceeds the deadzone), so "post-engage" truth starts there; "total" counts all motion including the part the recognizer cannot see.
+    let engage = max(GestureRecognizer.Parameters().engageFrames - 1, 0)
     if run.kind == .pan, let first = panPositions.first, let last = panPositions.last, engage < panPositions.count {
         let total = last - first
         let post = last - panPositions[engage]
