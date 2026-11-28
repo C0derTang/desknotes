@@ -151,3 +151,74 @@ import Testing
         #expect(svg.contains("</svg>"))
     }
 }
+
+@Suite struct CanvasHardeningTests {
+    @Test func zoomIgnoresNonFiniteOrNonPositiveFactor() {
+        var v = Viewport(origin: Vec2(5, 5), scale: 2)
+        let before = v
+        for f in [Double.nan, Double.infinity, -Double.infinity, 0, -1] {
+            v.zoom(by: f, anchorView: Vec2(40, 40))
+            #expect(v == before)
+        }
+        #expect(v.scale.isFinite && v.scale == 2)
+    }
+
+    @Test func panIgnoresNonFiniteDelta() {
+        var v = Viewport(origin: Vec2(5, 5), scale: 2)
+        let before = v
+        v.pan(byView: Vec2(Double.nan, 10))
+        v.pan(byView: Vec2(10, Double.infinity))
+        #expect(v == before)
+        v.pan(byView: Vec2(10, 10))
+        #expect(v != before)
+    }
+
+    @Test func beginStrokeIgnoresNonFinitePoint() {
+        var doc = CanvasDocument()
+        doc.beginStroke(at: Vec2(Double.nan, 1), time: 0, color: .black, width: 2)
+        #expect(doc.activeStroke == nil)
+        doc.beginStroke(at: Vec2(1, -Double.infinity), time: 0, color: .black, width: 2)
+        #expect(doc.activeStroke == nil)
+        doc.beginStroke(at: Vec2(1, 1), time: 0, color: .black, width: 2)
+        doc.endStroke()
+        #expect(doc.strokes.count == 1)
+    }
+
+    @Test func extendStrokeIgnoresNonFinitePoint() {
+        var doc = CanvasDocument()
+        doc.beginStroke(at: Vec2(0, 0), time: 0, color: .black, width: 2)
+        doc.extendStroke(to: Vec2(Double.infinity, 3), time: 1)
+        doc.extendStroke(to: Vec2(3, Double.nan), time: 2)
+        #expect(doc.activeStroke?.points.count == 1)
+        doc.extendStroke(to: Vec2(4, 4), time: 3)
+        #expect(doc.activeStroke?.points.count == 2)
+    }
+
+    @Test func clearDropsRedoStack() {
+        var doc = CanvasDocument()
+        doc.beginStroke(at: Vec2(1, 0), time: 0, color: .black, width: 2)
+        doc.endStroke()
+        doc.beginStroke(at: Vec2(2, 0), time: 0, color: .black, width: 2)
+        doc.endStroke()
+        doc.undo()
+        #expect(doc.canRedo)
+        doc.clear()
+        #expect(!doc.canRedo)
+        #expect(doc.strokes.isEmpty)
+    }
+
+    @Test func svgNumbersNeverTrap() {
+        var doc = CanvasDocument()
+        // Finite but far beyond the safe integer range: must not trap and must not print a huge integer.
+        doc.beginStroke(at: Vec2(1e20, 1), time: 0, color: .black, width: 2)
+        doc.endStroke()
+        // NaN width on a dot: radius must be emitted as 0, not trap.
+        doc.beginStroke(at: Vec2(3, 4), time: 0, color: .black, width: Double.nan)
+        doc.endStroke()
+        let svg = SVGExport.svg(for: doc, size: Vec2(Double.infinity, 600))
+        #expect(svg.contains("width=\"0\""))
+        #expect(svg.contains("viewBox=\"0 0 0 600\""))
+        #expect(svg.contains("<circle cx=\"0\" cy=\"1\" r=\"1\""))
+        #expect(svg.contains("<circle cx=\"3\" cy=\"4\" r=\"0\""))
+    }
+}
