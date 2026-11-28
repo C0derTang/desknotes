@@ -8,8 +8,9 @@ import Foundation
 public struct GestureRecognizer: GestureRecognizing {
     /// Engagement, dead-zone and smoothing parameters.
     public struct Parameters: Sendable {
-        /// Consecutive frames of the same finger configuration before a gesture engages.
-        public var engageFrames: Int = 4
+        /// Consecutive frames of the same finger configuration before a gesture engages (roles arrive already
+        /// debounced by the hand-role classifier, so 1 engages on the first pointing frame).
+        public var engageFrames: Int = 1
         /// Leash radius in pixels for positions (and for the two-finger distance).
         public var deadzonePixels: Double = 2.5
         /// One Euro minimum cutoff (Hz) for fingertip smoothing.
@@ -18,21 +19,34 @@ public struct GestureRecognizer: GestureRecognizing {
         public var smoothingBeta: Double = 0.01
         /// One Euro derivative cutoff (Hz).
         public var smoothingDerivativeCutoff: Double = 1.0
-        /// Frames the fingers may be lost (or show another configuration) before the gesture ends.
-        public var releaseFrames: Int = 2
+        /// Frames the fingers may be lost (dropout, scrambled frame or another configuration) before the gesture
+        /// ends.
+        public var releaseFrames: Int = 6
+        /// Frames a hand may be seen but not pointing (its role turned idle: a settled decision, not a dropout)
+        /// before the gesture ends.
+        public var idleReleaseFrames: Int = 1
         /// Consecutive frames of the other configuration (one ⇄ two fingers) before switching gesture.
-        public var switchFrames: Int = 2
+        public var switchFrames: Int = 1
         /// Per-event zoom scale clamp.
         public var minScale: Double = 0.8
         /// Per-event zoom scale clamp.
         public var maxScale: Double = 1.25
         /// Two fingers closer than this (pixels) produce no zoom (scale would be ill-conditioned).
         public var minPinchDistancePixels: Double = 4
-        /// A fingertip moving more than this many palm sizes in one frame is treated as a different finger
-        /// (e.g. one hand stopped pointing as another started): the gesture re-engages without emitting a jump.
-        public var maxTipJumpPalms: Double = 1.0
-        /// Palm size assumed when the pointing hand's palm cannot be measured (pixels).
-        public var fallbackPalmPixels: Double = 80
+        /// Outlier gate: a fingertip farther than this many hand scales (knuckle widths) per frame from its
+        /// constant-velocity prediction is rejected for that frame (Vision moved the tip label to another joint).
+        public var maxTipJumpKnuckles: Double = 0.2
+        /// Consecutive mutually consistent outlier frames after which the far position is accepted as a new source
+        /// (another finger or hand took over): the gesture re-engages there without emitting the jump.
+        public var outlierFramesToAccept: Int = 3
+        /// Frame interval the outlier gate is expressed for (seconds).
+        public var nominalFrameInterval: Double = 1.0 / 30
+        /// The outlier gate widens by half its size per frame since the last accepted one, up to this many frames.
+        public var maxGateFrames: Double = 3
+        /// Pointer selection (which tip a one-finger hand pans with); keep in sync with the role classifier's.
+        public var pointing = PointingClassifier.Parameters()
+        /// Hand scale (knuckle width) assumed until one can be measured (pixels).
+        public var fallbackScalePixels: Double = 60
 
         /// Default parameters.
         public init() {}
@@ -46,26 +60,36 @@ public struct GestureRecognizer: GestureRecognizing {
     private var engaged: Mode?
     private var pending: Mode?
     private var pendingCount = 0
+    private var pendingMisses = 0
     private var missCount = 0
+    private var idleCount = 0
 
     private var pointFilter: OneEuroFilter2D
     private var distanceFilter: OneEuroFilter
     /// Leash anchors (pixel space) of the emitted position and two-finger distance.
     private var anchorPoint: Vec2 = .zero
     private var anchorDistance: Double = 0
-    /// Raw fingertips (pixel space) and number of contributing hands seen on the last frame with pointers.
+    /// Accepted raw fingertips (pixel space), their velocities (pixels/second), time and contributing hand count.
     private var lastTips: [Vec2] = []
+    private var lastVelocities: [Vec2] = []
+    private var lastTipTime: TimeInterval?
     private var lastHandCount = 0
+    /// Rejected far-away tips of the current run of outlier frames.
+    private var outlierTips: [Vec2] = []
+    private var outlierCount = 0
+    /// Most recent measured hand scale (knuckle width, pixels).
+    private var lastScale: Double
 
     private struct Pointers {
         var tips: [Vec2] = []
         var handCount = 0
-        var palm: Double?
+        var scale: Double?
     }
 
     /// Creates an idle recognizer.
     public init(parameters: Parameters = .init()) {
         self.parameters = parameters
+        lastScale = parameters.fallbackScalePixels
         pointFilter = OneEuroFilter2D(
             minCutoff: parameters.smoothingMinCutoff, beta: parameters.smoothingBeta,
             derivativeCutoff: parameters.smoothingDerivativeCutoff)
@@ -83,27 +107,35 @@ public struct GestureRecognizer: GestureRecognizing {
             return wasEngaged ? [.ended] : []
         }
 
+        let t = frame.timestamp
         let pointers = pointerTips(frame, roles: roles)
-        let tips = pointers.tips
-        let discontinuous = isDiscontinuous(pointers)
-        if !tips.isEmpty {
-            lastTips = tips
-            lastHandCount = pointers.handCount
+        if let scale = pointers.scale { lastScale = scale }
+        let continuity = self.continuity(of: pointers, at: t)
+        if continuity == .outlier {
+            // A scrambled frame (Vision swapped or misplaced joints): skip it like a dropout, never emit its jump.
+            return handleMiss(mode: nil, handIdle: false)
         }
+        let tips = pointers.tips
+        let discontinuous = continuity == .jump
+        if !tips.isEmpty { accept(tips, handCount: pointers.handCount, at: t, restart: discontinuous) }
         let mode: Mode? =
             switch tips.count {
             case 1: .pan
             case 2: .pinch
             default: nil
             }
-        let t = frame.timestamp
 
         guard let current = engaged else {
             guard let mode else {
-                pending = nil
-                pendingCount = 0
+                // A frame without pointers while engaging: tolerate a short dropout, then start over.
+                pendingMisses += 1
+                if pendingMisses > parameters.releaseFrames {
+                    pending = nil
+                    pendingCount = 0
+                }
                 return []
             }
+            pendingMisses = 0
             if mode != pending || discontinuous {
                 pending = mode
                 pendingCount = 0
@@ -119,6 +151,7 @@ public struct GestureRecognizer: GestureRecognizing {
 
         if mode == current {
             missCount = 0
+            idleCount = 0
             pending = nil
             pendingCount = 0
             if discontinuous {
@@ -132,7 +165,6 @@ public struct GestureRecognizer: GestureRecognizing {
             return emit(point: point, distance: distance, mode: current, mapping: mapping, imageSize: frame.image.size)
         }
 
-        missCount += 1
         if let mode {
             if mode == pending {
                 pendingCount += 1
@@ -147,11 +179,23 @@ public struct GestureRecognizer: GestureRecognizing {
                 engage(mode, point: point, distance: distance)
                 return []
             }
-        } else {
+        }
+        let handIdle =
+            tips.isEmpty && !frame.hands.isEmpty && !roles.contains { if case .pointing = $0 { true } else { false } }
+        return handleMiss(mode: mode, handIdle: handIdle)
+    }
+
+    /// A frame without usable pointers for the engaged gesture: ends it after `releaseFrames` such frames, or after
+    /// `idleReleaseFrames` frames in which a hand is visible but no longer pointing.
+    private mutating func handleMiss(mode: Mode?, handIdle: Bool) -> [NavigationEvent] {
+        guard engaged != nil else { return [] }
+        missCount += 1
+        idleCount = handIdle ? idleCount + 1 : 0
+        if mode == nil {
             pending = nil
             pendingCount = 0
         }
-        if missCount > parameters.releaseFrames {
+        if missCount > parameters.releaseFrames || idleCount > parameters.idleReleaseFrames {
             reset()
             return [.ended]
         }
@@ -163,27 +207,80 @@ public struct GestureRecognizer: GestureRecognizing {
         engaged = nil
         pending = nil
         pendingCount = 0
+        pendingMisses = 0
         missCount = 0
+        idleCount = 0
         anchorPoint = .zero
         anchorDistance = 0
         lastTips = []
+        lastVelocities = []
+        lastTipTime = nil
         lastHandCount = 0
+        outlierTips = []
+        outlierCount = 0
         resetFilters()
     }
 
     // MARK: - Internals
 
-    /// True when the pointers cannot be the same fingers as last frame: the tip or contributing hand count changed, or
-    /// some tip is farther than `maxTipJumpPalms` palm sizes from every previous tip.
-    private func isDiscontinuous(_ pointers: Pointers) -> Bool {
-        guard !pointers.tips.isEmpty, !lastTips.isEmpty else { return false }
-        if pointers.tips.count != lastTips.count || pointers.handCount != lastHandCount { return true }
-        let limit = parameters.maxTipJumpPalms * (pointers.palm ?? parameters.fallbackPalmPixels)
-        for tip in pointers.tips {
-            let nearest = lastTips.map { $0.distance(to: tip) }.min() ?? 0
-            if nearest > limit { return true }
+    private enum Continuity { case continuous, jump, outlier }
+
+    /// Whether this frame's pointers continue the tracked fingers.
+    ///
+    /// - `.jump`: the tip or contributing-hand count changed, or a far-away tip position persisted for
+    ///   `outlierFramesToAccept` frames (another finger or hand took over): restart without emitting the jump.
+    /// - `.outlier`: some tip is farther than `maxTipJumpKnuckles` hand scales from where its finger was predicted to
+    ///   be (constant velocity), e.g. Vision put the tip label on another joint for a frame: skip the frame.
+    private mutating func continuity(of pointers: Pointers, at t: TimeInterval) -> Continuity {
+        let tips = pointers.tips
+        guard !tips.isEmpty, !lastTips.isEmpty else { return .continuous }
+        if tips.count != lastTips.count || pointers.handCount != lastHandCount {
+            outlierTips = []
+            outlierCount = 0
+            return .jump
         }
-        return false
+        let dt = max(0, t - (lastTipTime ?? t))
+        let frames = min(max(dt / parameters.nominalFrameInterval, 1), parameters.maxGateFrames)
+        let gate = parameters.maxTipJumpKnuckles * lastScale * (1 + (frames - 1) / 2)
+        let predictionTime = min(dt, parameters.nominalFrameInterval * parameters.maxGateFrames)
+        var outlier = false
+        for (i, tip) in tips.enumerated() {
+            let velocity = i < lastVelocities.count ? lastVelocities[i] : .zero
+            if tip.distance(to: lastTips[i] + velocity * predictionTime) > gate { outlier = true }
+        }
+        guard outlier else {
+            outlierTips = []
+            outlierCount = 0
+            return .continuous
+        }
+        // Several consecutive far-away frames that agree with each other are a real change of source, not noise.
+        let consistent =
+            outlierTips.count == tips.count
+            && zip(tips, outlierTips).allSatisfy { $0.distance(to: $1) <= parameters.maxTipJumpKnuckles * lastScale }
+        outlierCount = consistent ? outlierCount + 1 : 1
+        outlierTips = tips
+        if outlierCount >= max(1, parameters.outlierFramesToAccept) {
+            outlierTips = []
+            outlierCount = 0
+            return .jump
+        }
+        return .outlier
+    }
+
+    /// Records accepted tips (pixel space) and their velocities for the next frame's outlier gate.
+    private mutating func accept(_ tips: [Vec2], handCount: Int, at t: TimeInterval, restart: Bool) {
+        var velocities = [Vec2](repeating: .zero, count: tips.count)
+        if !restart, tips.count == lastTips.count, let last = lastTipTime, t - last > 1e-6 {
+            for i in tips.indices {
+                let measured = (tips[i] - lastTips[i]) / (t - last)
+                let previous = i < lastVelocities.count ? lastVelocities[i] : .zero
+                velocities[i] = previous * 0.5 + measured * 0.5
+            }
+        }
+        lastTips = tips
+        lastVelocities = velocities
+        lastTipTime = t
+        lastHandCount = handCount
     }
 
     private mutating func resetFilters() {
@@ -196,6 +293,7 @@ public struct GestureRecognizer: GestureRecognizing {
         pending = nil
         pendingCount = 0
         missCount = 0
+        idleCount = 0
         anchorPoint = point
         anchorDistance = distance
     }
@@ -247,26 +345,26 @@ public struct GestureRecognizer: GestureRecognizing {
         return events
     }
 
-    /// Fingertips (pixel space) of all pointing hands, ordered by hand then finger, with the hands' mean palm size.
+    /// Fingertips (pixel space) of all pointing hands, ordered by hand then finger, with the hands' mean scale
+    /// (knuckle width) when measurable. One-finger hands contribute their leading tip (see `PointingClassifier`).
     private func pointerTips(_ frame: FrameInput, roles: [HandRole]) -> Pointers {
         var out = Pointers()
-        var palmSum = 0.0
-        var palmCount = 0
+        var scaleSum = 0.0
+        var scaleCount = 0
         let size = frame.image.size
+        let pointing = PointingClassifier(parameters: parameters.pointing)
         for (i, role) in roles.enumerated() where i < frame.hands.count {
             guard case .pointing(let fingers) = role else { continue }
-            let before = out.tips.count
-            for finger in fingers {
-                if let p = HandMetrics.pixel(finger.tip, frame.hands[i], size) { out.tips.append(p) }
-            }
-            guard out.tips.count > before else { continue }
+            let tips = pointing.trackedTips(for: fingers, in: frame.hands[i], imageSize: size)
+            guard !tips.isEmpty else { continue }
+            out.tips += tips
             out.handCount += 1
-            if let palm = HandMetrics.palmSize(frame.hands[i], imageSize: size) {
-                palmSum += palm
-                palmCount += 1
+            if let scale = PointingClassifier.knuckleWidth(frame.hands[i], imageSize: size) {
+                scaleSum += scale
+                scaleCount += 1
             }
         }
-        if palmCount > 0 { out.palm = palmSum / Double(palmCount) }
+        if scaleCount > 0 { out.scale = scaleSum / Double(scaleCount) }
         return out
     }
 }

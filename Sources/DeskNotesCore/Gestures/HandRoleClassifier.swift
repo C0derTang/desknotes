@@ -4,10 +4,8 @@ import Foundation
 public struct HandRoleClassifier: HandRoleClassifying {
     /// Thresholds (hand-relative, see `HandMetrics`) and hysteresis length.
     public struct Parameters: Sendable {
-        /// Finger extension at or above which a finger counts as extended.
-        public var extendedThreshold: Double = 0.7
-        /// Finger extension at or below which a finger counts as curled. Between the two = ambiguous (→ idle).
-        public var curledThreshold: Double = 0.45
+        /// One-finger / two-finger pointing thresholds (see `PointingClassifier`).
+        public var pointing = PointingClassifier.Parameters()
         /// Pen grip: thumbTip–indexTip distance / palm size must be below this.
         public var maxPenPinchRatio: Double = 0.45
         /// Pen grip: index extension must be below this ("not fully extended").
@@ -16,6 +14,9 @@ public struct HandRoleClassifier: HandRoleClassifying {
         public var minPenIndexExtension: Double = 0.1
         /// Consecutive frames a new role must be observed before a hand switches to it.
         public var framesToSwitch: Int = 3
+        /// Consecutive frames needed to switch between one- and two-finger pointing (cheap: the gesture recognizer
+        /// re-anchors without a jump, and a slow switch makes the start of a pinch pan instead).
+        public var framesToSwitchFingers: Int = 2
         /// Consecutive frames needed to switch *into* `penGrip` (fast, so writing hands stop navigation at once).
         public var framesToEnterPenGrip: Int = 1
         /// Frames an unmatched track is kept alive, so a hand lost by Vision for a moment keeps its role.
@@ -72,11 +73,17 @@ public struct HandRoleClassifier: HandRoleClassifying {
             trackForHand[p.hand] = p.track
             usedTracks.insert(p.track)
         }
+        // One hand and one track: during fast moves and Vision dropouts the anchor can leap past the gate (blurred
+        // frames report a handful of scattered joints), but it is still the same hand, so it keeps its role.
+        if hands.count == 1, tracks.count == 1, trackForHand[0] == nil, anchors[0] != nil {
+            trackForHand[0] = 0
+            usedTracks.insert(0)
+        }
 
         var newTracks: [Track] = []
         var roles: [HandRole] = []
         for (h, hand) in hands.enumerated() {
-            let raw = instantaneousRole(hand, imageSize: imageSize)
+            var raw = instantaneousRole(hand, imageSize: imageSize)
             var track: Track
             if let t = trackForHand[h] {
                 track = tracks[t]
@@ -88,17 +95,29 @@ public struct HandRoleClassifier: HandRoleClassifying {
             track.missedFrames = 0
             if let anchor = anchors[h] { track.anchor = anchor }
             track.palmSize = palms[h] ?? (track.palmSize > 0 ? track.palmSize : parameters.fallbackPalmSize)
-            if raw == track.role {
+            var evidence = true
+            if raw == .idle, case .pointing = track.role {
+                if let m = PointingClassifier.measure(hand, imageSize: imageSize) {
+                    // Hysteresis: a pointing hand keeps its pose on weaker evidence than it took to enter it.
+                    if PointingClassifier(parameters: parameters.pointing).holds(track.role, m) { raw = track.role }
+                } else {
+                    // Too few joints to judge the pose (motion blur, Vision dropout): no evidence either way, so
+                    // a pointing hand keeps pointing instead of decaying to idle.
+                    evidence = false
+                }
+            }
+            if evidence, raw == track.role {
                 track.candidate = raw
                 track.candidateCount = 0
-            } else {
+            } else if evidence {
                 if raw == track.candidate {
                     track.candidateCount += 1
                 } else {
                     track.candidate = raw
                     track.candidateCount = 1
                 }
-                let needed = raw == .penGrip ? parameters.framesToEnterPenGrip : parameters.framesToSwitch
+                var needed = raw == .penGrip ? parameters.framesToEnterPenGrip : parameters.framesToSwitch
+                if case .pointing = raw, case .pointing = track.role { needed = parameters.framesToSwitchFingers }
                 if track.candidateCount >= max(1, needed) {
                     track.role = raw
                     track.candidateCount = 0
@@ -123,7 +142,10 @@ public struct HandRoleClassifier: HandRoleClassifying {
 
     /// Single-frame role of `hand` (no hysteresis).
     public func instantaneousRole(_ hand: HandObservation, imageSize: Vec2) -> HandRole {
-        guard let index = HandMetrics.extension(of: .index, in: hand, imageSize: imageSize) else { return .idle }
+        let pointing = PointingClassifier(parameters: parameters.pointing)
+        guard let index = HandMetrics.extension(of: .index, in: hand, imageSize: imageSize) else {
+            return pointing.role(hand, imageSize: imageSize)
+        }
         let p = parameters
 
         if let pinch = HandMetrics.pinchRatio(hand, imageSize: imageSize), pinch < p.maxPenPinchRatio,
@@ -132,19 +154,6 @@ public struct HandRoleClassifier: HandRoleClassifying {
             return .penGrip
         }
 
-        guard index >= p.extendedThreshold else { return .idle }
-        // Curled fingers are often occluded by the back of the hand; a missing finger counts as curled.
-        func isCurled(_ f: Finger) -> Bool {
-            guard let e = HandMetrics.extension(of: f, in: hand, imageSize: imageSize) else { return true }
-            return e <= p.curledThreshold
-        }
-        guard isCurled(.ring), isCurled(.little) else { return .idle }
-        if isCurled(.middle) { return .pointing(fingers: [.index]) }
-        if let middle = HandMetrics.extension(of: .middle, in: hand, imageSize: imageSize),
-            middle >= p.extendedThreshold
-        {
-            return .pointing(fingers: [.index, .middle])
-        }
-        return .idle
+        return pointing.role(hand, imageSize: imageSize)
     }
 }

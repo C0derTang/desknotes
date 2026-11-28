@@ -1,0 +1,244 @@
+import DeskNotesTestSupport
+import Foundation
+import Testing
+
+@testable import DeskNotesCore
+
+/// Real-like Desk View gesture scenes (`DeskViewGestureHand`): resting fingers, flat and spread hands, wrist off-frame,
+/// Vision dropouts, thumb/index label swaps and scrambled tips.
+private enum RealLike {
+    static let size = Vec2(960, 720)
+    static let image = BGRAImage(width: 960, height: 720, pixels: [UInt8](repeating: 0, count: 960 * 720 * 4))
+    static let luma = LumaImage(width: 960, height: 720)
+    static let one = HandRole.pointing(fingers: [.index])
+    static let two = HandRole.pointing(fingers: [.index, .middle])
+
+    static func frame(_ hands: [HandObservation], t: TimeInterval) -> FrameInput {
+        FrameInput(timestamp: t, image: image, luma: luma, hands: hands)
+    }
+
+    /// Classifier + recognizer over a sequence of (possibly missing) observations at 30 fps.
+    struct Pipeline {
+        var classifier = HandRoleClassifier()
+        var recognizer = GestureRecognizer()
+        var frameIndex = 0
+        /// Events per frame.
+        var events: [[NavigationEvent]] = []
+
+        mutating func step(_ hand: HandObservation?) {
+            let frame = RealLike.frame(hand.map { [$0] } ?? [], t: Double(frameIndex) / 30)
+            let roles = classifier.classify(frame)
+            events.append(recognizer.update(frame, roles: roles, mapping: IdentityDeskMapping()))
+            frameIndex += 1
+        }
+
+        /// Pan deltas (pixel space, identity mapping) in order.
+        var pans: [Vec2] {
+            events.flatMap { $0 }.compactMap { e -> Vec2? in
+                if case .pan(let d) = e { return d * RealLike.size }
+                return nil
+            }
+        }
+
+        var zoomProduct: Double {
+            events.flatMap { $0 }.reduce(1) { acc, e in
+                if case .zoom(let s, _) = e { return acc * s }
+                return acc
+            }
+        }
+
+        /// Per frame: whether a gesture is active (from its first pan/zoom up to its `.ended`).
+        var active: [Bool] {
+            var on = false
+            return events.map { frameEvents in
+                for e in frameEvents { on = e != .ended }
+                return on
+            }
+        }
+    }
+}
+
+@Suite struct PointingClassifierTests {
+    /// Single-frame accuracy per pose: rotation −0.6…0.6 rad, knuckle width 120–380 px, both hands, jitter 3 % of the
+    /// knuckle width, wrist off-frame (unreported).
+    @Test func realLikePosesClassifyPerFrame() {
+        var rng = SeededRandom(seed: 54)
+        let classifier = HandRoleClassifier()
+        let poses: [(DeskViewGesturePose, HandRole, String)] = [
+            (.pointResting, RealLike.one, "pointResting"), (.flat, .idle, "flat"),
+            (.spread(0.45), RealLike.two, "spread0.45"), (.spread(0.6), RealLike.two, "spread0.6"),
+        ]
+        for (pose, expected, name) in poses {
+            var correct = 0
+            var total = 0
+            for rotation in stride(from: -0.6, through: 0.6, by: 0.15) {
+                for width in [120.0, 200.0, 300.0, 380.0] {
+                    for chirality in [Chirality.right, .left] {
+                        let hand = DeskViewGestureHand(
+                            pose: pose, knuckles: Vec2(480, 640), knuckleWidth: width, rotation: rotation,
+                            chirality: chirality)
+                        for _ in 0..<5 {
+                            let obs = hand.observation(
+                                imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.03), rng: &rng)
+                            total += 1
+                            if classifier.instantaneousRole(obs, imageSize: RealLike.size) == expected { correct += 1 }
+                        }
+                    }
+                }
+            }
+            let accuracy = Double(correct) / Double(total)
+            print("Real-like pose \(name): \(String(format: "%.4f", accuracy)) of \(total)")
+            #expect(accuracy >= 0.95, "\(name) accuracy \(accuracy)")
+        }
+    }
+
+    @Test func thumbLabelOnIndexTipStillPointsAtTheIndexTip() throws {
+        var rng = SeededRandom(seed: 1)
+        let hand = DeskViewGestureHand(pose: .pointResting, knuckles: Vec2(520, 650), rotation: -0.4)
+        let obs = hand.observation(
+            imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0, thumbLabelOnIndexTip: true), rng: &rng)
+        #expect(obs.point(.indexTip) == nil)
+        #expect(HandRoleClassifier().instantaneousRole(obs, imageSize: RealLike.size) == RealLike.one)
+        let tips = PointingClassifier().trackedTips(for: [.index], in: obs, imageSize: RealLike.size)
+        let tip = try #require(tips.first)
+        let error = tip.distance(to: hand.tip(.index))
+        #expect(error < 1)
+    }
+
+    @Test func tooFewJointsIsUndetermined() {
+        var rng = SeededRandom(seed: 2)
+        let hand = DeskViewGestureHand(pose: .pointResting, knuckles: Vec2(480, 640))
+        let mcps: Set<HandJoint> = [.indexMCP, .middleMCP, .ringMCP, .littleMCP]
+        let distal = Set(HandJoint.allCases).subtracting(mcps).subtracting([.wrist])
+        let obs = hand.observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(dropped: distal), rng: &rng)
+        #expect(PointingClassifier.measure(obs, imageSize: RealLike.size) == nil)
+    }
+
+    /// A resting-finger pan of 240 px with Vision dropouts (10 % of frames without a hand), thumb/index label swaps
+    /// (8 %), scrambled index tips (6 %: the tip label lands on the index PIP) and missing resting fingertips (15 %).
+    @Test func panSurvivesDropoutsAndScrambledFrames() {
+        var rng = SeededRandom(seed: 7)
+        var noise = SeededRandom(seed: 8)
+        var p = RealLike.Pipeline()
+        let start = Vec2(560, 640)
+        let direction = Vec2(-0.6, -0.8)
+        let travel = 240.0
+        let moving = 60
+        var movingFrames: [Int] = []
+        for i in 0..<100 {
+            let progress = Double(min(max(i - 10, 0), moving)) / Double(moving)
+            if i >= 10 && i < 10 + moving { movingFrames.append(i) }
+            let hand = DeskViewGestureHand(
+                pose: .pointResting, knuckles: start + direction * (travel * progress), rotation: -0.4)
+            let r = rng.nextUnit()
+            var artifacts = DeskViewArtifacts(jitter: 0.01)
+            if rng.nextUnit() < 0.15 { artifacts.dropped = [.middleTip, .ringTip, .littleTip] }
+            if r < 0.10 {
+                p.step(nil)
+                continue
+            } else if r < 0.18 {
+                artifacts.thumbLabelOnIndexTip = true
+            }
+            var obs = hand.observation(imageSize: RealLike.size, artifacts: artifacts, rng: &noise)
+            if r >= 0.18 && r < 0.24 { obs.joints[.indexTip] = obs.joints[.indexPIP] }
+            p.step(obs)
+        }
+        let total = p.pans.reduce(Vec2.zero, +)
+        let largest = p.pans.map(\.length).max() ?? 0
+        let active = p.active
+        let covered = movingFrames.filter { active[$0] }.count
+        let coverage = Double(covered) / Double(movingFrames.count)
+        let along = total.dot(direction)
+        let alongError = abs(along - travel) / travel
+        let across = abs(total.cross(direction))
+        let endedEarly = p.events[0..<(10 + moving)].contains { $0.contains(.ended) }
+        print(
+            "Real-like pan: along \(along) px of \(travel), across \(across) px, largest event \(largest) px, "
+                + "coverage \(coverage)")
+        #expect(alongError < 0.1)
+        #expect(across < 12)
+        #expect(largest < 30)
+        #expect(coverage >= 0.9)
+        #expect(!endedEarly)
+    }
+
+    @Test func singleScrambledFrameDoesNotJump() {
+        var rng = SeededRandom(seed: 9)
+        var p = RealLike.Pipeline()
+        for i in 0..<40 {
+            let hand = DeskViewGestureHand(pose: .pointResting, knuckles: Vec2(500 - Double(i) * 3, 640))
+            var obs = hand.observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &rng)
+            // Frame 20: Vision moves the index-tip label 150 px away (onto a resting finger).
+            if i == 20 { obs.joints[.indexTip] = obs.joints[.ringTip] }
+            p.step(obs)
+        }
+        let largest = p.pans.map(\.length).max() ?? 0
+        print("Scrambled frame: largest pan event \(largest) px")
+        #expect(largest < 12)
+        #expect(!p.events.joined().contains(.ended))
+    }
+
+    /// Spreading the whole hand (index–middle sideways spread 0.4 → 0.6 knuckle widths) zooms in by the ratio of the
+    /// index–middle tip distances, with 10 % dropouts.
+    @Test func spreadHandZooms() {
+        var rng = SeededRandom(seed: 11)
+        var noise = SeededRandom(seed: 12)
+        var p = RealLike.Pipeline()
+        let knuckles = Vec2(470, 640)
+        func hand(_ spread: Double) -> DeskViewGestureHand {
+            DeskViewGestureHand(pose: .spread(spread), knuckles: knuckles, rotation: -0.2)
+        }
+        let spreading = 30
+        var spreadFrames: [Int] = []
+        for i in 0..<55 {
+            let t = Double(min(max(i - 10, 0), spreading)) / Double(spreading)
+            if i >= 10 && i < 10 + spreading { spreadFrames.append(i) }
+            if rng.nextUnit() < 0.1 {
+                p.step(nil)
+                continue
+            }
+            let obs = hand(0.4 + 0.2 * t).observation(
+                imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise)
+            p.step(obs)
+        }
+        let before = hand(0.4).tip(.index).distance(to: hand(0.4).tip(.middle))
+        let after = hand(0.6).tip(.index).distance(to: hand(0.6).tip(.middle))
+        let truth = after / before
+        let zoom = p.zoomProduct
+        let zoomError = abs(zoom - truth) / truth
+        let active = p.active
+        let coverage = Double(spreadFrames.filter { active[$0] }.count) / Double(spreadFrames.count)
+        print("Real-like zoom: product \(zoom) vs tip-distance ratio \(truth), coverage \(coverage)")
+        #expect(zoomError < 0.1)
+        #expect(coverage >= 0.8)
+    }
+
+    /// A flat hand (fingers together) sliding 150 px and resting never navigates.
+    @Test func flatHandDoesNothing() {
+        var noise = SeededRandom(seed: 13)
+        var p = RealLike.Pipeline()
+        for i in 0..<60 {
+            let x = 560 - Double(min(i, 30)) * 5
+            let hand = DeskViewGestureHand(pose: .flat, knuckles: Vec2(x, 640), rotation: -0.35)
+            p.step(hand.observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.03), rng: &noise))
+        }
+        let navigation = p.events.joined().filter { $0 != .ended }
+        #expect(navigation.isEmpty)
+    }
+
+    /// Pointing, then flattening the hand: the pan ends within a few frames (a settled idle role, not a dropout).
+    @Test func flatteningTheHandEndsThePanQuickly() throws {
+        var noise = SeededRandom(seed: 14)
+        var p = RealLike.Pipeline()
+        for i in 0..<50 {
+            let pose: DeskViewGesturePose = i < 25 ? .pointResting : .flat
+            let hand = DeskViewGestureHand(pose: pose, knuckles: Vec2(560 - Double(i) * 3, 640))
+            p.step(hand.observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise))
+        }
+        let endFrame = try #require(p.events.firstIndex { $0.contains(.ended) })
+        let latency = endFrame - 25
+        print("Flattening: pan ended \(latency) frames after the hand flattened")
+        #expect(endFrame >= 25)
+        #expect(latency <= 5)
+    }
+}
