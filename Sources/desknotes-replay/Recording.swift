@@ -2,16 +2,13 @@ import DeskNotesCapture
 import DeskNotesCore
 import Foundation
 
-private struct LabelInterval: Codable {
-    var start: Double
-    var end: Double
-}
-
 func runRecordingCommand(_ options: ReplayOptions) throws {
     let dir = URL(fileURLWithPath: options.recordingDir!)
     let reader = try RecordingReader(directory: dir)
     var engine = makeEngine(makeStages(options))
     var acc = RunAccumulator()
+    var tips: [Vec2?] = []
+    var imageSize = Vec2(960, 720)
     if let out = options.overlayDir {
         try FileManager.default.createDirectory(atPath: out, withIntermediateDirectories: true)
     }
@@ -28,6 +25,8 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
         joints.add(frame.hands)
         let out = engine.process(frame)
         acc.add(timestamp: frame.timestamp, output: out)
+        tips.append(out.tip.map { frame.toPixels($0.position) })
+        imageSize = frame.image.size
         if let outDir = options.overlayDir, index % options.every == 0 {
             let url = URL(fileURLWithPath: outDir).appendingPathComponent(String(format: "%06d.png", index + 1))
             try writeOverlay(frame: frame, output: out, to: url)
@@ -43,15 +42,10 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
     }
     var notes: [String: String] = options.redetect ? ["hands": "redetected"] : [:]
     if let labelPath = options.labels {
-        let data = try Data(contentsOf: URL(fileURLWithPath: labelPath))
-        let intervals = try JSONDecoder().decode([LabelInterval].self, from: data).map {
-            (start: $0.start, end: $0.end)
-        }
-        let truth = ReplayMetrics.intervalFlags(timestamps: timestamps, intervals: intervals)
-        let c = ReplayMetrics.confusion(predicted: contactDown, truth: truth)
-        m["contact_p"] = c.precision
-        m["contact_r"] = c.recall
-        m["contact_f1"] = c.f1
+        let scores = labelMetrics(
+            try loadLabels(labelPath), timestamps: timestamps, contactDown: contactDown, tips: tips,
+            imageSize: imageSize, tolerance: options.labelTolerance)
+        m.merge(scores) { _, new in new }
         notes["labels"] = labelPath
     }
     let result = RunResult(name: dir.lastPathComponent, frames: frames, metrics: m, notes: notes)
