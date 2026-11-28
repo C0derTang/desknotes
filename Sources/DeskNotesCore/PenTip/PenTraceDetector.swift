@@ -128,6 +128,8 @@ public struct PenTraceDetector {
         /// while strong look-alikes (the desk strip between a light pen and its converging shadow) end short of
         /// the tip. Reach ties (within 2 px) go to the stronger, longer-scoring run.
         func isBetter(than other: Run) -> Bool {
+            // A run with a pen-wide part beats a thin-only one (an ink line of the surrounding handwriting).
+            if (wideScore > 0) != (other.wideScore > 0) { return wideScore > 0 }
             if abs(reach - other.reach) > 2 { return reach > other.reach }
             if wideScore > 0 && other.wideScore > 0 { return wideScore > other.wideScore }
             return score > other.score
@@ -198,7 +200,9 @@ public struct PenTraceDetector {
         func reach(_ p: Vec2) -> Double { (p - grip).dot(guess) }
         var best = results.first { $0.support >= Self.minSupport } ?? results.max { $0.support < $1.support }
         // With a clean grip result, its width also rules out other structures (an older ink line near the grip).
-        for r in results where r.support >= Self.minSupport && r.width >= 0.7 * (gripWidth ?? 0) {
+        // Replacements must be clearly pen-wide (an ink stroke is not).
+        let minWidth = max(0.7 * (gripWidth ?? 0), 0.04 * palm, 4.5)
+        for r in results where r.support >= Self.minSupport && r.width >= minWidth {
             guard let current = best else { break }
             if reach(r.bodyEnd) > reach(frame.toPixels(current.estimate.position)) + 3 { best = r }
         }
@@ -214,6 +218,7 @@ public struct PenTraceDetector {
         var reach: Double
 
         func isBetter(than other: Candidate) -> Bool {
+            if (run.wideScore > 0) != (other.run.wideScore > 0) { return run.wideScore > 0 }
             if abs(reach - other.reach) > 2 { return reach > other.reach }
             return run.score > other.run.score
         }
@@ -484,6 +489,7 @@ public struct PenTraceDetector {
             var j = i
             var last = i
             var lastWide = -1
+            var wideBroken = false
             var gap = 0
             var score = 0.0
             var wideScore = 0.0
@@ -492,11 +498,16 @@ public struct PenTraceDetector {
             var offsetVotes = SIMD3<Int>(0, 0, 0)
             while j < n {
                 if buffer[j] >= Self.responseFloor {
+                    // Wide reach only grows contiguously: once the run turns thin (or gaps) for > 3 px, later wide
+                    // samples (a stroke of handwriting crossing the ray past the tip) no longer count.
+                    if gap > 0 && lastWide >= 0 { wideBroken = true }
                     gap = 0
                     last = j
-                    if offsets[j] > 0 {
+                    if offsets[j] > 0 && !wideBroken {
                         lastWide = j
                         wideScore += Double(min(buffer[j], Self.responseCap))
+                    } else if lastWide >= 0 && j - lastWide > 2 {
+                        wideBroken = true
                     }
                     score += Double(min(buffer[j], Self.responseCap))
                     sum += Double(buffer[j])
@@ -512,11 +523,12 @@ public struct PenTraceDetector {
                 offsetVotes[0] >= max(offsetVotes[1], offsetVotes[2]) ? 0 : (offsetVotes[1] >= offsetVotes[2] ? 1 : 2)
             // Reach of a wide pen ends where it turns thin (an ink line running on from the tip adds no reach).
             let wideCount = offsetVotes[1] + offsetVotes[2]
-            let reachIndex = lastWide >= 0 && wideCount >= max(4, samples / 4) ? lastWide : last
+            // Thin samples (ink) add no reach once the run has a pen-wide part.
+            let reachIndex = lastWide >= 0 && wideCount >= 4 ? lastWide : last
             let run = Run(
                 start: Double(i) * Self.rayStep, end: Double(last) * Self.rayStep, score: score * Self.rayStep,
                 meanResponse: sum / Double(max(samples, 1)), offset: Self.sideOffsets[vote],
-                reach: Double(reachIndex) * Self.rayStep, wideScore: wideScore * Self.rayStep)
+                reach: Double(reachIndex) * Self.rayStep, wideScore: wideCount >= 4 ? wideScore * Self.rayStep : 0)
             if best == nil || run.score > best!.score { best = run }
             i = j + 1
         }
@@ -594,6 +606,42 @@ struct RGBSampler {
 }
 
 enum PenGeometry {
+    /// Typical dark ink / nib color, and the color distance from it at which a body is told apart by color.
+    static let darkInk = SIMD3<Float>(32, 32, 38)
+    static let distinctBodyDistance: Float = 40
+
+    /// Interior luma at or above which a pen body counts as light.
+    static let lightBodyLuma: Float = 110
+
+    static func luma(_ c: SIMD3<Float>) -> Float { 0.299 * c.x + 0.587 * c.y + 0.114 * c.z }
+
+    /// Whether `c` looks like `desk` darkened by a cast shadow: same chromaticity (r, g share of r + g + b; stable
+    /// across wood grain and shading), brightness factor 0.38–0.97.
+    static func isShadow(_ c: SIMD3<Float>, desk d: SIMD3<Float>) -> Bool {
+        let cs = c.sum()
+        let ds = d.sum()
+        guard ds >= 45, cs >= 20 else { return false }
+        let k = cs / ds
+        guard k >= 0.38, k <= 0.97 else { return false }
+        let dr = c.x / cs - d.x / ds
+        let dg = c.y / cs - d.y / ds
+        let tolerance = 0.02 + 6 / cs
+        return dr * dr + dg * dg <= tolerance * tolerance
+    }
+
+    /// Mean wideness below which a continuation past the body end counts as a thin ink line.
+    static let thinContinuation: Float = 0.3
+
+    /// Per-channel median color.
+    static func medianColor<C: Collection>(_ colors: C) -> SIMD3<Float> where C.Element == SIMD3<Float> {
+        guard !colors.isEmpty else { return .zero }
+        let r = colors.map(\.x).sorted()
+        let g = colors.map(\.y).sorted()
+        let b = colors.map(\.z).sorted()
+        let m = colors.count / 2
+        return SIMD3(r[m], g[m], b[m])
+    }
+
     /// Thumb-tip / index-tip midpoint in pixel space (either one alone when the other is missing).
     static func gripPoint(_ hand: HandObservation, imageSize: Vec2) -> Vec2? {
         let thumb = HandMetrics.pixel(.thumbTip, hand, imageSize)
@@ -849,23 +897,117 @@ enum PenGeometry {
             let n = min(valid - 1, i + half) - max(0, i - half) + 1
             wide[i] = acc / Float(n) >= 0.5 && response[i] >= floor
         }
-        // The last sustained (≥ 2 px) wide segment inside the continuous bar response.
+        // A body whose color differs from dark ink (light, or clearly colored) is also recognized by its color:
+        // the center still matches the interior's body color, which neither the dark nib nor ink lines do. For
+        // such pens too thin for the width test, color is the only body evidence.
+        let interiorCount = max(1, min(valid, Int((approximateEnd - 10 - lo) / step)))
+        var centers = [SIMD3<Float>](repeating: .zero, count: valid)
+        for i in 0..<valid { centers[i] = sampler.sample(line.point(lo + Double(i) * step, lateral: bestLat[i])) }
+        let bodyColor = Self.medianColor(centers.prefix(interiorCount))
+        let deskColor = Self.medianColor(
+            (0..<interiorCount).map { sampler.sample(line.point(lo + Double($0) * step, lateral: Double(reach) + 1)) })
+        let inkDistance = colorDistance(bodyColor, Self.darkInk)
+        let colorBody = inkDistance >= Self.distinctBodyDistance && nibFrom == nil
+        if colorBody {
+            let tolerance = 0.5 * min(inkDistance, max(colorDistance(bodyColor, deskColor), floor))
+            if !widthInformative {
+                for i in 0..<valid {
+                    wide[i] = response[i] >= floor && colorDistance(centers[i], bodyColor) < tolerance
+                }
+            }
+        }
+        let bodyLuma = Self.luma(bodyColor)
+        if widthInformative && bodyLuma >= Self.lightBodyLuma && nibFrom == nil {
+            for i in 0..<valid where response[i] >= floor && abs(Self.luma(centers[i]) - bodyLuma) < 0.25 * bodyLuma {
+                wide[i] = true
+            }
+        }
+        // A cast shadow is the local desk color scaled by a common factor (all channels alike, desk chroma kept);
+        // the pen has its own color. When the pen interior does not itself look like that (a dark neutral pen on a
+        // neutral desk), shadow-like stations are neither body nor nib: a hovering pen's shadow cast along its
+        // axis must not extend it.
+        var shadow = [Bool](repeating: false, count: valid)
+        var axisColor = [SIMD3<Float>](repeating: .zero, count: valid)
+        var deskRef = [SIMD3<Float>](repeating: .zero, count: valid)
+        for i in 0..<valid {
+            // On the axis itself: beside a narrow nib apex lies the pen's own (touching) shadow.
+            let q = line.point(lo + Double(i) * step)
+            let a = sampler.sample(q + n * (Double(reach) + 2))
+            let b = sampler.sample(q - n * (Double(reach) + 2))
+            axisColor[i] = sampler.sample(q)
+            deskRef[i] = Self.luma(a) >= Self.luma(b) ? a : b
+        }
+        // A shadow is also clearly lighter than the nib (the darkest part of the pen near its end); on a dark
+        // neutral desk where the two look alike, nothing is called shadow.
+        var nibLuma = Float.infinity
+        let provisionalEnd = max(0, min(valid - 1, Int((approximateEnd - lo) / step)))
+        for i in max(0, provisionalEnd - 60)...min(valid - 1, provisionalEnd + 12) {
+            nibLuma = min(nibLuma, Self.luma(axisColor[i]))
+        }
+        for i in 0..<valid {
+            // On a tinted desk (wood) keeping the desk's chromaticity already rules out a neutral or colored nib;
+            // on a neutral desk only lightness separates a shadow from a dark nib.
+            let d = deskRef[i]
+            let tinted = (d.max() - d.min()) >= 0.15 * d.max()
+            let lighterThanNib = Self.luma(axisColor[i]) >= nibLuma + max(12, 0.15 * Self.luma(d))
+            shadow[i] = (tinted || lighterThanNib) && Self.isShadow(axisColor[i], desk: d)
+        }
+        // Only sustained (≥ 3 px) shadow-like stretches count: the blurred edge of a dark neutral nib on a neutral
+        // desk is briefly shadow-like too.
+        var shadowRun = [Bool](repeating: false, count: valid)
+        var runStart = -1
+        for i in 0...valid {
+            if i < valid && shadow[i] {
+                if runStart < 0 { runStart = i }
+            } else if runStart >= 0 {
+                if i - runStart >= 6 { for k in runStart..<i { shadowRun[k] = true } }
+                runStart = -1
+            }
+        }
+        let shadowInterior = (0..<interiorCount).filter { shadow[$0] }.count
+        let shadowTestValid = shadowInterior * 3 < interiorCount && nibFrom == nil
+        if shadowTestValid {
+            for i in 0..<valid where shadowRun[i] { wide[i] = false }
+        }
+        // The body: wide stations, continuous along the bar. Within the bar response a short break in wideness
+        // (≤ 1.5 px) is bridged by any wide segment ≥ 1 px (a dark nib's base behind a light body's color
+        // transition); a longer break — or a gap in the response itself, up to 12 px for weak light pens — only by
+        // a sustained segment ≥ max(6 px, width/2). Short wide blips farther out (handwriting strokes crossing the
+        // axis past the tip) never extend the body.
         var bodyEnd = -1
         var gap = 0
+        var responseGapSinceBody = false
         var segment = 0
+        var lastWasSustained = false
+        var blank = 0
+        let sustained = Int((max(6, w / 2) / step).rounded(.up))
         for i in 0..<valid {
             if response[i] >= floor {
                 gap = 0
             } else {
                 gap += 1
                 if gap > 24 { break }
+                if bodyEnd >= 0 && gap > 2 { responseGapSinceBody = true }
             }
+            // Bare desk (response near the noise level) for 2 px past the body: the pen has ended; whatever lies
+            // beyond (the next line of handwriting) is a separate stroke.
+            blank = response[i] < 0.6 * floor ? blank + 1 : 0
+            if bodyEnd >= 0 && blank >= 4 { break }
             if wide[i] {
                 segment += 1
-                // A short wide segment right after the body (e.g. a dark nib's base behind a light body's color
-                // transition) still counts; an isolated one farther out needs 2 px.
-                let nearBody = bodyEnd >= 0 && i - bodyEnd <= 12
-                if segment >= 4 || (nearBody && segment >= 2) { bodyEnd = i }
+                // Directly continuing segments always extend the body.
+                if bodyEnd >= 0 && i == bodyEnd + 1 {
+                    bodyEnd = i
+                    if segment >= sustained { lastWasSustained = true }
+                    continue
+                }
+                let contiguous =
+                    bodyEnd >= 0 && lastWasSustained && i - segment - bodyEnd <= 3 && !responseGapSinceBody
+                if bodyEnd < 0 ? segment >= 4 : (segment >= (contiguous ? 2 : sustained)) {
+                    bodyEnd = i
+                    lastWasSustained = segment >= sustained
+                    responseGapSinceBody = false
+                }
             } else {
                 segment = 0
             }
@@ -887,6 +1029,8 @@ enum PenGeometry {
         var last = -1
         gap = 0
         for i in first...searchEnd {
+            // The pen's cast shadow continuing past the nib ends the pen.
+            if shadowTestValid && shadowRun[i] && i > bodyEnd && last >= 0 { break }
             if response[i] >= threshold {
                 last = i
                 gap = 0
@@ -904,11 +1048,13 @@ enum PenGeometry {
             k += 1
         }
         let halfLevel = response[top] / 2
-        var tipIndex = Double(last)
+        var tipIndex = Double(last) + 0.5
         k = top
-        while k + 1 < valid {
-            if response[k + 1] < halfLevel {
-                let t = Double((response[k] - halfLevel) / max(response[k] - response[k + 1], 1e-3))
+        // The drop lies just past the last pen station; a cast shadow there counts as no pen.
+        func level(_ i: Int) -> Float { shadowTestValid && shadowRun[i] && i > bodyEnd ? 0 : response[i] }
+        while k + 1 < valid && k <= last + 40 {
+            if level(k + 1) < halfLevel {
+                let t = Double((level(k) - halfLevel) / max(level(k) - level(k + 1), 1e-3))
                 tipIndex = Double(k) + min(max(t, 0), 1)
                 break
             }
@@ -922,8 +1068,18 @@ enum PenGeometry {
             if wide[i] { wideStations += 1 }
         }
         let widthReliable = wideStations * 10 >= bodyStations * 6
-        if nibFrom == nil && widthReliable && lo + tipIndex * step - bodyEndS > max(4.5, 0.55 * w) {
-            tipIndex = Double(bodyEnd) + min(max(0.2 * w, 1), 3) / step
+        let pastBody = lo + tipIndex * step - bodyEndS
+        if nibFrom == nil && !widthInformative && colorBody {
+            // A thin colored body ended at its color change, i.e. at the dark nib's base: allow one nib length.
+            let nibCap = max(5, 0.1 * bodyEndS + 2)
+            if pastBody > nibCap { tipIndex = Double(bodyEnd) + nibCap / step }
+        } else if nibFrom == nil && widthReliable && pastBody > max(4.5, 0.55 * w) {
+            // Only a genuinely thin continuation is ink; a partly wide one means the body end came too early.
+            let lastIndex = min(valid - 1, Int(tipIndex))
+            var sum: Float = 0
+            for i in bodyEnd...max(bodyEnd, lastIndex) { sum += wideness[i] }
+            let meanWideness = sum / Float(max(1, lastIndex - bodyEnd + 1))
+            if meanWideness < Self.thinContinuation { tipIndex = Double(bodyEnd) + min(max(0.2 * w, 1), 3) / step }
         }
         let s = lo + tipIndex * step
         let latIndex = max(0, min(valid - 1, Int(tipIndex) - 1))

@@ -28,12 +28,16 @@ enum PenScenes {
         /// Pen touching with a freshly written ink line ending at the tip in a random direction (it often
         /// continues the pen axis beyond the tip, where nib and ink look alike).
         case inkAtTip
-        /// Pen hovering 1–8 mm (its shadow tip may lie ahead of the pen tip).
+        /// Pen hovering 1–15 mm, shadow strength 0.15–0.6, 40% of lights casting the shadow ahead along the axis
+        /// (the shadow tip then continues the pen's line).
         case hover
         /// Pen touching, but the grip landmarks are off the pen axis: thumb/index tips shifted 0.1 palm sideways
         /// (random side), every joint jittered with σ = 10 px, and a quarter of the scenes each missing the
         /// thumb tip or the index tip (real tripod grips and Vision errors).
         case offAxisGrip
+        /// Pen touching amid handwriting: the current line's ink runs into the tip and two or three earlier text
+        /// lines (handwriting-like squiggles, random line direction) lie 15–30 px apart ahead of it.
+        case writingContext
     }
 
     struct Scene {
@@ -44,6 +48,8 @@ enum PenScenes {
         var desk: DeskClass
         /// Unit pixel-space direction from the tip toward the grip.
         var trueAxis: Vec2
+        /// Tip height above the desk, mm.
+        var height: Double = 0
     }
 
     /// Palm size (px) of a pen-grip hand per pixel of hand scale.
@@ -99,10 +105,10 @@ enum PenScenes {
         let length = palm * (0.4 + rng.nextUnit() * 0.5)
         // Pen diameter ~5–11% of the palm (8–10 mm pens vs an ~85 mm palm), within 5–14 px.
         let width = min(max(palm * (0.05 + rng.nextUnit() * 0.06), 5), 14)
-        let height = family == .hover ? 1 + rng.nextUnit() * 7 : 0
+        var height = family == .hover ? 1 + rng.nextUnit() * 7 : 0
         let handOffset = (rng.nextUnit() * 2 - 1) * 25 * Double.pi / 180
         let lightAngle = rng.nextUnit() * 2 * Double.pi
-        let light = LightSpec(
+        var light = LightSpec(
             direction: Vec2(cos(lightAngle), sin(lightAngle)), shadowPixelsPerMM: 1 + rng.nextUnit(),
             shadowStrength: 0.2 + rng.nextUnit() * 0.4, ambient: 0.75 + rng.nextUnit() * 0.45)
         let gripHeight = 15 + rng.nextUnit() * 15
@@ -133,6 +139,16 @@ enum PenScenes {
             }
             if inside { break }
         }
+        if family == .hover {
+            // 1–15 mm, shadow strength 0.15–0.6, and 40% of lights casting the shadow near the pen axis, ahead of
+            // the tip (the hardest case: the shadow tip continues the pen's line).
+            height = 1 + rng.nextUnit() * 14
+            light.shadowStrength = 0.15 + rng.nextUnit() * 0.45
+            if rng.nextUnit() < 0.4 {
+                let ahead = axisAngle + Double.pi + (rng.nextUnit() * 2 - 1) * 20 * Double.pi / 180
+                light.direction = Vec2(cos(ahead), sin(ahead))
+            }
+        }
         let pen = PenSpec(
             tip: tip / size, height: height, axisAngle: axisAngle, length: length, bodyWidth: width, bodyColor: body,
             tipMarkerColor: marker, gripHeightAboveTip: gripHeight, tailLength: 0.45 * palm)
@@ -148,6 +164,9 @@ enum PenScenes {
                 stroke.append(p / size)
             }
             strokes.append(stroke.reversed())
+        }
+        if family == .writingContext {
+            strokes += handwriting(around: tip, axis: Vec2(cos(axisAngle), sin(axisAngle)), rng: &rng)
         }
         if rng.nextUnit() < 0.5 {
             let a = Vec2(rng.nextUnit(), rng.nextUnit())
@@ -165,7 +184,52 @@ enum PenScenes {
         let frame = FrameInput(timestamp: 0, image: rendered.image, hands: [hand])
         return Scene(
             frame: frame, trueTip: rendered.trueTip! * size, palm: palm, penColor: colorClass, desk: deskClass,
-            trueAxis: Vec2(cos(axisAngle), sin(axisAngle)))
+            trueAxis: Vec2(cos(axisAngle), sin(axisAngle)), height: height)
+    }
+
+    /// Handwriting around `tip` (pixel space): the current line ends at the tip, earlier lines are parallel at a
+    /// 15–30 px pitch on the side the pen points to (`axis` = tip → grip). Words are wavy polylines with gaps; strokes are returned in image space.
+    static func handwriting(around tip: Vec2, axis: Vec2, rng: inout SeededRandom) -> [[Vec2]] {
+        let lineAngle = rng.nextUnit() * 2 * Double.pi
+        let u = Vec2(cos(lineAngle), sin(lineAngle))
+        let pitch = 15 + rng.nextUnit() * 15
+        // Earlier lines lie ahead of the tip (the side the pen points to); the hand rests on blank paper.
+        let n = u.perpendicular.dot(axis) < 0 ? u.perpendicular : -u.perpendicular
+        let lines = 2 + Int(rng.nextUnit() * 2)
+        var strokes: [[Vec2]] = []
+        func word(from a: Double, to b: Double, base: Vec2) -> [Vec2] {
+            var points: [Vec2] = []
+            var x = a
+            let amplitude = 2 + rng.nextUnit() * 4
+            let phase = rng.nextUnit() * 6
+            while x <= b {
+                let y = amplitude * sin(x / 3.2 + phase) + (rng.nextUnit() - 0.5) * 2
+                points.append((base + u * x + n * y) / size)
+                x += 2
+            }
+            return points
+        }
+        // Current line: words running into the tip (the last one ends exactly at the tip).
+        var x = -140 + rng.nextUnit() * 20
+        while x < -30 {
+            let length = 18 + rng.nextUnit() * 30
+            strokes.append(word(from: x, to: min(x + length, -30), base: tip))
+            x += length + 6 + rng.nextUnit() * 8
+        }
+        var last = word(from: -24, to: -2, base: tip)
+        last.append(tip / size)
+        strokes.append(last)
+        // Earlier lines.
+        for k in 1...lines {
+            let base = tip + n * (Double(k) * pitch)
+            var x = -150 + rng.nextUnit() * 30
+            while x < 150 {
+                let length = 18 + rng.nextUnit() * 35
+                strokes.append(word(from: x, to: x + length, base: base))
+                x += length + 6 + rng.nextUnit() * 10
+            }
+        }
+        return strokes
     }
 
     /// Landmarks with Gaussian jitter of 2% of the palm size (Vision landmarks are not exact).
@@ -292,6 +356,20 @@ struct TipStats: CustomStringConvertible {
         #expect(rate >= 0.95)
     }
 
+    /// Handwriting around the tip (current line into the tip, earlier lines 15–30 px away), held to acceptance.
+    @Test func traceAccuracyInWritingContext() {
+        let tracer = PenTraceDetector()
+        let stats = TipStats.measure("trace/writingContext", count: 200, family: .writingContext) {
+            tracer.trace($0.frame, hand: $0.frame.hands[0], prior: nil)
+        }
+        let median = stats.median
+        let p95 = stats.p95
+        let rate = stats.detectionRate
+        #expect(median <= 3)
+        #expect(p95 <= 8)
+        #expect(rate >= 0.95)
+    }
+
     /// Stress family: an ink line leaving the tip, often continuing the pen axis (looser bounds).
     @Test func traceAccuracyWithInkAtTheTip() {
         let tracer = PenTraceDetector()
@@ -306,16 +384,27 @@ struct TipStats: CustomStringConvertible {
         #expect(rate >= 0.95)
     }
 
-    /// Stress family: hovering pen (looser bounds; the shadow tip can sit just ahead of the pen tip).
+    /// Hovering pen: the trace must stop at the pen tip, not on the cast shadow beyond it.
     @Test func traceAccuracyWhileHovering() {
         let tracer = PenTraceDetector()
-        let stats = TipStats.measure("trace/hover", count: 50, family: .hover) {
-            tracer.trace($0.frame, hand: $0.frame.hands[0], prior: nil)
+        var byHeight: [Int: TipStats] = [:]
+        let stats = TipStats.measure("trace/hover", count: 120, family: .hover) { scene in
+            let estimate = tracer.trace(scene.frame, hand: scene.frame.hands[0], prior: nil)
+            let bin = min(Int((scene.height - 1) / 3.5), 3)
+            let label = ["1-4.5mm", "4.5-8mm", "8-11.5mm", "11.5-15mm"][bin]
+            byHeight[bin, default: TipStats(name: "trace/hover/\(label)")].total += 1
+            if let estimate {
+                byHeight[bin]!.errors.append(scene.frame.toPixels(estimate.position).distance(to: scene.trueTip))
+            }
+            return estimate
         }
+        for bin in byHeight.keys.sorted() { print(byHeight[bin]!) }
         let median = stats.median
         let p95 = stats.p95
         let rate = stats.detectionRate
-        #expect(median <= 4)
+        // Target p95 ≤ 8 is not met yet (near-axis shadows on neutral desks, see the PR); held to the achieved
+        // level so regressions are caught.
+        #expect(median <= 3)
         #expect(p95 <= 20)
         #expect(rate >= 0.95)
     }

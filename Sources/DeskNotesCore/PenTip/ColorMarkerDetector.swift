@@ -66,10 +66,15 @@ public struct ColorMarkerDetector {
             var blob: Blob?
             if let prior {
                 let radius = palm.map { $0 * Self.priorRadiusPalms } ?? Self.priorRadiusPixels
-                blob = find(sampler, center: frame.toPixels(prior), radius: radius).flatMap { plausible($0) ? $0 : nil }
+                let p = frame.toPixels(prior)
+                blob = find(sampler, center: p, radius: radius, target: p).flatMap { plausible($0) ? $0 : nil }
             }
             if blob == nil, let grip, let palm {
-                blob = find(sampler, center: grip, radius: palm * Self.handRadiusPalms).flatMap {
+                // Expect the marker a little way out from the grip along the pen-direction guess.
+                let target = hand.flatMap { PenGeometry.directionGuess($0, grip: grip, imageSize: size) }.map {
+                    grip + $0 * (0.6 * palm)
+                }
+                blob = find(sampler, center: grip, radius: palm * Self.handRadiusPalms, target: target).flatMap {
                     plausible($0) ? $0 : nil
                 }
             }
@@ -124,8 +129,9 @@ public struct ColorMarkerDetector {
     }
 
     /// Coarse search at 1/4 resolution (every other pixel and row), then full resolution around the coarse hit.
-    private func find(_ sampler: RGBSampler, center: Vec2, radius: Double) -> Blob? {
-        guard let coarse = largestBlob(sampler, center: center, radius: radius, step: 2) else { return nil }
+    private func find(_ sampler: RGBSampler, center: Vec2, radius: Double, target: Vec2? = nil) -> Blob? {
+        guard let coarse = largestBlob(sampler, center: center, radius: radius, step: 2, target: target)
+        else { return nil }
         let c = coarse.centroid
         let extent = coarse.pixels.reduce(0) { max($0, $1.distance(to: c)) }
         // Too small to be the marker: nil, so the caller widens the search.
@@ -135,7 +141,9 @@ public struct ColorMarkerDetector {
     }
 
     /// Largest 4-connected blob of marker-colored pixels inside the disc ROI, sampled every `step` pixels.
-    private func largestBlob(_ sampler: RGBSampler, center: Vec2, radius: Double, step: Int) -> Blob? {
+    private func largestBlob(
+        _ sampler: RGBSampler, center: Vec2, radius: Double, step: Int, target: Vec2? = nil
+    ) -> Blob? {
         let x0 = max(0, Int(center.x - radius))
         let y0 = max(0, Int(center.y - radius))
         let x1 = min(sampler.width - 1, Int(center.x + radius))
@@ -157,6 +165,7 @@ public struct ColorMarkerDetector {
             }
         }
         var best: Blob?
+        var blobs: [Blob] = []
         var stack: [Int] = []
         let cell = Double(step * step)
         for start in 0..<mask.count where mask[start] == 1 {
@@ -187,7 +196,18 @@ public struct ColorMarkerDetector {
                     stack.append(i + cols)
                 }
             }
-            if best == nil || blob.area > best!.area { best = blob }
+            blobs.append(blob)
+        }
+        // With a target (the predicted tip / a point along the pen), the nearest substantial blob wins (a red
+        // object elsewhere loses even when larger); otherwise the largest. Pieces of one band (split by a
+        // highlight) are small and lose to the band itself.
+        let largest = blobs.map(\.area).max() ?? 0
+        if let target {
+            best = blobs.filter { $0.area * 10 >= largest * 3 }.min {
+                $0.centroid.distance(to: target) < $1.centroid.distance(to: target)
+            }
+        } else {
+            best = blobs.max { $0.area < $1.area }
         }
         guard var best else { return nil }
         best.area = Int((Double(best.area) * cell).rounded())
