@@ -28,6 +28,15 @@ import Testing
         #expect(throws: UsageError.self) { try ReplayOptions.parse(["recording", "d", "--label-tolerance", "-1"]) }
     }
 
+    @Test func parsesRedetectWithLabels() throws {
+        let o = try ReplayOptions.parse([
+            "recording", "/tmp/rec", "--redetect", "--labels", "l.json", "--label-tolerance", "1",
+        ])
+        #expect(o.redetect)
+        #expect(o.labels == "l.json")
+        #expect(o.labelTolerance == 1)
+    }
+
     @Test func loadsBothLabelFormats() throws {
         let legacy = try loadLabels(try write(#"[{"start": 1.0, "end": 2.0}]"#))
         #expect(legacy.intervals == [.init(start: 1, end: 2)])

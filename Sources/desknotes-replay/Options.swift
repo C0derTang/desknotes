@@ -21,12 +21,14 @@ struct ReplayOptions {
     var labelsOut: String?
     var labelDumpDir: String?
     var labelTolerance = 2
+    var redetect = false
 
     static let usage = """
         usage:
           desknotes-replay synthetic [--scenario writing|pan|pinch|all] [--seeds N] [--no-shadow] [--json]
           desknotes-replay recording <dir> [--labels labels.json [--label-tolerance K]]
                                            [--dump-overlay <outdir> --every K] [--json]
+                                           [--redetect]  (re-run hand pose on the frame JPEGs, ignore hands.jsonl)
           desknotes-replay label <dir> [--out labels.json] [--dump <outdir>] [--json]  (ground truth from ink onset)
           desknotes-replay label synthetic [--seeds N] [--json]  (labeler accuracy on synthetic writing)
           desknotes-replay bench
@@ -79,6 +81,7 @@ struct ReplayOptions {
                 }
                 o.labelTolerance = k
             case "--dump-overlay": o.overlayDir = try value(arg)
+            case "--redetect": o.redetect = true
             case "--seconds":
                 guard let n = Double(try value(arg)), n > 0, n.isFinite else {
                     throw UsageError(message: "--seconds needs N > 0")
