@@ -9,7 +9,7 @@ struct ScenarioRun {
     var frames: [ScenarioFrame]
 }
 
-/// Stationary frames before / after the motion so the recognizer can engage and finish (engageFrames = 4).
+/// Stationary frames before / after the motion so the recognizer can engage and finish (see `engageFrames`).
 private let navigationLeadInFrames = 10
 private let navigationTailFrames = 16
 
