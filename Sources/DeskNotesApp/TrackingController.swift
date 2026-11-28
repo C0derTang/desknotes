@@ -39,6 +39,7 @@ final class TrackingController: @unchecked Sendable {
     static let displayRate = 15.0
 
     private let session = DeskCameraSession()
+    private var synthetic: SyntheticCameraSource?
     private let lock = NSLock()
 
     // Guarded by `lock`.
@@ -65,6 +66,7 @@ final class TrackingController: @unchecked Sendable {
         session.setFrameRate(frameRate)
         engine = StageFactory.makeEngine(settings: settings, mapping: mapping)
         session.onFrameTimed = { [weak self] frame, timing in self?.process(frame, cameraFPS: timing.cameraFPS) }
+        synthetic = SyntheticCameraSource { [weak self] frame, fps in self?.process(frame, cameraFPS: fps) }
     }
 
     /// Changes the camera frame-rate policy; applied live by the capture session.
@@ -86,6 +88,13 @@ final class TrackingController: @unchecked Sendable {
             pendingReset = true
             return generation
         }
+        if cameraID == SyntheticCameraSource.deviceID {
+            session.stop()
+            synthetic?.start()
+            lock.withLock { if generation == startGeneration { accepting = true } }
+            return
+        }
+        synthetic?.stop()
         let session = self.session
         try await Task.detached(priority: .userInitiated) { try session.start(cameraID: cameraID) }.value
         // Only accept frames if no stop / start happened meanwhile.
@@ -99,6 +108,7 @@ final class TrackingController: @unchecked Sendable {
             accepting = false
             pendingReset = true
         }
+        synthetic?.stop()
         session.stop()
     }
 

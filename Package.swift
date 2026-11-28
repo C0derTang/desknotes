@@ -23,7 +23,7 @@ let package = Package(
         // SwiftUI macOS app.
         .executableTarget(
             name: "DeskNotesApp",
-            dependencies: ["DeskNotesCore", "DeskNotesCapture"],
+            dependencies: ["DeskNotesCore", "DeskNotesCapture", "DeskNotesTestSupport"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         // Offline replay / evaluation CLI.
