@@ -33,6 +33,7 @@ public enum SVGExport {
 
     private static func num(_ v: Double) -> String {
         let r = (v * 1000).rounded() / 1000
+        guard r.isFinite && abs(r) < 1e15 else { return "0" }
         if r == r.rounded() { return String(Int(r)) }
         return String(r)
     }
