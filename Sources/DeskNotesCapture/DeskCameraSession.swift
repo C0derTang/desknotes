@@ -7,12 +7,30 @@ public enum DeskCameraError: Error {
     case cannotAddOutput
 }
 
+/// Latency split for one delivered frame, in seconds.
+public struct CaptureTiming: Sendable, Equatable {
+    /// Presentation timestamp → delivery to the app (`captureOutput` entry): sensor, ISP and driver latency.
+    public var cameraDelay: TimeInterval
+    /// Delivery → `onFrame` callback: scaling, readback and hand-pose cost on the capture queue.
+    public var processing: TimeInterval
+
+    public init(cameraDelay: TimeInterval, processing: TimeInterval) {
+        self.cameraDelay = cameraDelay
+        self.processing = processing
+    }
+
+    /// `cameraDelay + processing`.
+    public var total: TimeInterval { cameraDelay + processing }
+}
+
 /// Captures Desk View frames, runs hand-pose detection, and delivers `FrameInput`s on a private serial queue.
 public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVideoDataOutputSampleBufferDelegate {
     public struct Configuration: Sendable {
         public var analysisWidth: Int = 960
         public var detectHands: Bool = true
         public var maxHands: Int = 2
+        /// Ask the capture output to scale to `analysisWidth` in hardware (preview frames are then that size too).
+        public var hardwareScaling: Bool = true
         public init() {}
     }
 
@@ -24,6 +42,7 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
     private let lock = NSLock()
     private var wantsRunning = false
     private var frameHandler: (@Sendable (FrameInput) -> Void)?
+    private var timedHandler: (@Sendable (FrameInput, CaptureTiming) -> Void)?
     private var previewHandler: (@Sendable (CVPixelBuffer, TimeInterval) -> Void)?
     private var input: AVCaptureDeviceInput?
     private var output: AVCaptureVideoDataOutput?
@@ -34,7 +53,13 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         set { lock.withLock { frameHandler = newValue } }
     }
 
-    /// Called on the capture queue with the full-resolution pixel buffer for preview (may be nil to skip).
+    /// Like `onFrame`, but also receives the camera-delay / processing latency split. Both may be set.
+    public var onFrameTimed: (@Sendable (FrameInput, CaptureTiming) -> Void)? {
+        get { lock.withLock { timedHandler } }
+        set { lock.withLock { timedHandler = newValue } }
+    }
+
+    /// Called on the capture queue with the preview pixel buffer (analysis-sized when `hardwareScaling`; nil skips).
     public var onPreviewFrame: (@Sendable (CVPixelBuffer, TimeInterval) -> Void)? {
         get { lock.withLock { previewHandler } }
         set { lock.withLock { previewHandler = newValue } }
@@ -94,7 +119,17 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         }
 
         let out = AVCaptureVideoDataOutput()
-        out.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        var settings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        if configuration.hardwareScaling {
+            let d = CMVideoFormatDescriptionGetDimensions(device.activeFormat.formatDescription)
+            if d.width > 0, d.height > 0 {
+                let w = configuration.analysisWidth
+                settings[kCVPixelBufferWidthKey as String] = w
+                settings[kCVPixelBufferHeightKey as String] = Int(
+                    (Double(d.height) * Double(w) / Double(d.width)).rounded())
+            }
+        }
+        out.videoSettings = settings
         out.alwaysDiscardsLateVideoFrames = true
         out.setSampleBufferDelegate(self, queue: queue)
         guard session.canAddOutput(out) else { throw DeskCameraError.cannotAddOutput }
@@ -113,18 +148,23 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
     public func captureOutput(
         _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection
     ) {
+        let delivered = CACurrentMediaTime()
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let time = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
         onPreviewFrame?(buffer, time)
-        guard let handler = onFrame else { return }
+        let handler = onFrame
+        let timedHandler = onFrameTimed
+        guard handler != nil || timedHandler != nil else { return }
         guard let image = PixelBufferConversion.bgraImage(from: buffer, width: configuration.analysisWidth) else {
             return
         }
         var hands: [HandObservation] = []
         if configuration.detectHands {
-            // Vision runs on the camera buffer directly (no pixel copy); measured the same cost as 960 px.
             hands = (try? detector.detect(in: buffer)) ?? []
         }
-        handler(FrameInput(timestamp: time, image: image, hands: hands))
+        let frame = FrameInput(timestamp: time, image: image, hands: hands)
+        let done = CACurrentMediaTime()
+        handler?(frame)
+        timedHandler?(frame, CaptureTiming(cameraDelay: delivered - time, processing: done - delivered))
     }
 }

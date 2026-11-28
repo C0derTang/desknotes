@@ -14,6 +14,9 @@ public enum PixelBufferConversion {
         let srcW = CVPixelBufferGetWidth(pixelBuffer)
         let srcH = CVPixelBufferGetHeight(pixelBuffer)
         guard srcW > 0, srcH > 0, width > 0 else { return nil }
+        if srcW == width, CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA {
+            return copyBGRA(pixelBuffer)
+        }
         let height = max(1, Int((Double(srcH) * Double(width) / Double(srcW)).rounded()))
         let scale = Double(width) / Double(srcW)
         let yScale = Double(height) / Double(srcH)
@@ -27,6 +30,28 @@ public enum PixelBufferConversion {
                 format: .BGRA8, colorSpace: CGColorSpaceCreateDeviceRGB())
         }
         return BGRAImage(width: width, height: height, pixels: pixels)
+    }
+
+    /// Row-by-row copy of a 32BGRA buffer (no scaling), honoring the buffer's row stride.
+    static func copyBGRA(_ pixelBuffer: CVPixelBuffer) -> BGRAImage? {
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess,
+            let base = CVPixelBufferGetBaseAddress(pixelBuffer)
+        else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        let stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let rowBytes = w * 4
+        let pixels = [UInt8](unsafeUninitializedCapacity: rowBytes * h) { buf, count in
+            let dst = buf.baseAddress!
+            if stride == rowBytes {
+                memcpy(dst, base, rowBytes * h)
+            } else {
+                for y in 0..<h { memcpy(dst + y * rowBytes, base + y * stride, rowBytes) }
+            }
+            count = rowBytes * h
+        }
+        return BGRAImage(width: w, height: h, pixels: pixels)
     }
 
     /// Wrap a `BGRAImage` as an opaque `CGImage` (pixels are copied).
