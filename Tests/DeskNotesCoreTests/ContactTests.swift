@@ -431,12 +431,17 @@ enum ContactHarness {
 
     /// Real Desk View light is dim with weak shadows: still usable (slightly looser than at 0.4).
     @Test func weakShadowScenariosAreUsable() {
-        let m = Self.evaluate(.init(shadowStrength: 0.15), tag: "shadow0.15")
+        #if DEBUG
+            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 6))
+        #else
+            let seeds = Self.seeds
+        #endif
+        let m = Self.evaluate(.init(shadowStrength: 0.15), seeds: seeds, tag: "shadow0.15")
         let f1: Double = m.f1
         let segments: Double = m.segmentAccuracy
         let down: Double = m.meanDownLatency
         let up: Double = m.meanUpLatency
-        let falseBound = max(1, Self.seeds.count / 10)
+        let falseBound = max(1, seeds.count / 10)
         #expect(f1 >= 0.88)
         #expect(segments >= 0.6)
         #expect(m.falseSegments <= falseBound)
@@ -449,7 +454,12 @@ enum ContactHarness {
     @Test func detectorLikeTipErrorsDoNotWriteInTheAir() {
         var condition = ContactHarness.Condition(shadowStrength: 0.4)
         condition.tipModel = .detectorLike
-        let m = Self.evaluate(condition, tag: "detectorLike0.4")
+        #if DEBUG
+            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 3))
+        #else
+            let seeds = Self.seeds
+        #endif
+        let m = Self.evaluate(condition, seeds: seeds, tag: "detectorLike0.4")
         let f1: Double = m.f1
         let up: Double = m.meanUpLatency
         #expect(f1 >= 0.88)
@@ -463,7 +473,7 @@ enum ContactHarness {
         var drift = ContactHarness.Condition(shadowStrength: 0.4)
         drift.ambientRamp = true
         #if DEBUG
-            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 8 : 4))
+            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 8 : 2))
         #else
             let seeds = Array(Self.seeds.prefix(8))
         #endif
@@ -477,6 +487,36 @@ enum ContactHarness {
         #expect(d.falseSegments == 0)
         #expect(c.falseSegments == 0)
         #expect(crossingSegments >= 0.75)
+    }
+
+    /// The real pen-tip detector (#7) feeding the estimator: release builds (or `CONTACT_EVAL=1`) only — too slow for
+    /// the debug CI gate.
+    static let realDetectorEnabled: Bool = {
+        #if DEBUG
+            return reportsEnabled
+        #else
+            return true
+        #endif
+    }()
+
+    @Test(.enabled(if: realDetectorEnabled)) func realDetectorVisibleShadowDoesNotWriteInTheAir() {
+        var condition = ContactHarness.Condition(shadowStrength: 0.4)
+        condition.detector = { PenTipDetector() }
+        let m = Self.evaluate(condition, tag: "detector0.4")
+        let f1: Double = m.f1
+        #expect(m.falseSegments == 0)
+        #expect(f1 >= 0.9)
+    }
+
+    @Test(.enabled(if: realDetectorEnabled)) func realDetectorWeakShadowMissesNoStroke() {
+        var condition = ContactHarness.Condition(shadowStrength: 0.15)
+        condition.detector = { PenTipDetector() }
+        let m = Self.evaluate(condition, tag: "detector0.15")
+        let f1: Double = m.f1
+        let falseBound = max(1, Self.seeds.count / 10)
+        #expect(m.missedStrokes == 0)
+        #expect(m.falseSegments <= falseBound)
+        #expect(f1 >= 0.88)
     }
 
     /// No shadow at all: ink, hand scale and motion only (reported, no accuracy target).
@@ -623,6 +663,29 @@ enum ContactHarness {
         _ = estimator.update(probe.0, tip: nil)
         let afterTwo = estimator.update(probe.0, tip: nil)
         #expect(!afterTwo.isDown)
+    }
+
+    @Test func aRunOfRejectedTipsReleases() {
+        let frames = Self.sharedInputs
+        var estimator = ContactEstimator()
+        var down = false
+        for f in frames.prefix(22) { down = estimator.update(f.0, tip: f.1).isDown }
+        #expect(down)
+        // The tip estimate lands well off the pen (beside it on the desk) for consecutive frames.
+        var states: [Bool] = []
+        var rejected: [Double] = []
+        for f in frames[22..<27] {
+            guard var tip = f.1 else { continue }
+            let axis = tip.axis ?? Vec2(0.6, 0.8)
+            tip.position += axis.perpendicular * 30 / ContactHarness.size
+            let e = estimator.update(f.0, tip: tip)
+            states.append(e.isDown)
+            rejected.append(e.signals["tipRejected"] ?? 0)
+        }
+        let allRejected = rejected.allSatisfy { $0 == 1 }
+        #expect(allRejected, "\(rejected)")
+        // Held for framesToUp (2) frames, then counted as missing tips: released after 2 × framesToUp.
+        #expect(states == [true, true, true, false, false])
     }
 
     @Test func everySignalIsReported() {

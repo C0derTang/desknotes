@@ -216,6 +216,17 @@ struct ShadowGapSignal: Sendable {
         slope += 0.25 * w * (best.c - slope)
     }
 
+    /// Lowers trust in the learned light (called when independent evidence contradicts the shadow reading); once
+    /// trust is gone the light is forgotten and relearned by the global search.
+    mutating func distrustLight() {
+        lightConfidence *= 0.5
+        if lightConfidence < 0.15 {
+            lightAngle = nil
+            lightConfidence = 0
+            framesSinceGlobal = Int.max / 2
+        }
+    }
+
     /// Minimum apex displacement (pixels) for a fit to say anything about the light direction.
     static func hoverGap(palm: Double) -> Double { max(5, 0.035 * palm) }
 

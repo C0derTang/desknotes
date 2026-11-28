@@ -13,7 +13,9 @@ import Foundation
 /// 3. `p = σ(bias + Σ wᵢ·fᵢ)` → hysteresis with a refractory period after each release.
 ///
 /// Ink keeps a stroke alive and confirms a touch, but cannot start a stroke from nothing: while up, its positive
-/// term is gated by the probability of the other signals; a trail left clean while the tip moved on weighs extra.
+/// term is gated by the probability of the other signals unless new ink is sustained (≥ 3 of the last 5 judged
+/// frames, no clean trail); a trail left clean while the tip moved on weighs extra. Sustained ink that keeps
+/// contradicting a clearly-lifted shadow reading makes the estimator distrust (and eventually relearn) the light.
 /// Frames whose new ink confirms contact also calibrate the shadow (contact gap bias and divergence). A missing tip is
 /// neutral for an ongoing debounce streak, and `framesToUp` consecutive missing tips release.
 ///
@@ -76,9 +78,10 @@ public struct ContactEstimator: ContactEstimating {
     /// `handScaleRatio` (≈ 1), `handScaleJitter`
     /// (relative palm-size deviation while writing), `tipJitter` (palm/frame, running second-difference noise), `tipSpeed` (palm/s), `tipAxialJump` (palm/frame), `penRadius` (px), `penEdge` (edge
     /// strength, 8-bit units), `tipAxialShift` (px the tip was moved along the axis to the pen body's start),
-    /// `tipRejected` (0/1: the tip estimate was not on the pen — off the line through the grip where a stronger pen
-    /// body lies, or not at the end of the pen body — and the frame was skipped),
-    /// `tipShadowContinuation` (0/1: shadow-like strip past a corrected tip; shadow features damped), `palm` (px), `logit`.
+    /// `tipRejected` (0 = tip used; 1 = off the line through the grip where a distinct, stronger pen body lies; 2 = not at
+    /// the end of the pen body — the frame was skipped),
+    /// `tipShadowContinuation` (0/1: shadow-like strip past a corrected tip; shadow features damped),
+    /// `inkSustained` (0/1: new ink on ≥ 3 of the last 5 judged frames and no clean trail; opens the ink gate), `palm` (px), `logit`.
     public static let signalKeys = [
         "shadowGap", "shadowMargin", "inkTrail", "handScale", "tipMotion", "tipConfidence", "statePrior",
         "refractory", "handScaleJitter", "tipJitter", "shadowGapPixels", "shadowGapNorm",
@@ -87,7 +90,7 @@ public struct ContactEstimator: ContactEstimating {
         "shadowObservability", "shadowContactScore",
         "shadowHoverScore", "inkFound", "inkClean", "inkRatio", "handScaleRatio", "tipSpeed", "tipAxialJump",
         "penRadius", "penEdge", "tipAxialShift", "tipRejected",
-        "tipShadowContinuation",
+        "tipShadowContinuation", "inkSustained",
         "palm", "logit",
     ]
 
@@ -106,6 +109,12 @@ public struct ContactEstimator: ContactEstimating {
 
     /// Down threshold during the refractory period.
     static let refractoryThreshold = 0.7
+
+    /// Judged-ink frames remembered for the sustained-ink test, and how many must show new ink.
+    static let inkHistoryLength = 5
+    static let sustainedInkFrames = 3
+    /// Consecutive contradicting frames (sustained ink, shadow clearly lifted) before the learned light loses trust.
+    static let contradictionFrames = 8
 
     /// Largest learned contact-gap bias (gap / palm).
     static let maxContactGapBias = 0.07
@@ -126,6 +135,12 @@ public struct ContactEstimator: ContactEstimating {
     private var lastTipPixel: Vec2?
     private var penRadius: Double?
     private var releaseTip: Vec2?
+    /// Consecutive frames without a usable tip (missing or rejected).
+    private var rejectedRun = 0
+    /// Consecutive frames where sustained ink contradicts a clearly-lifted shadow reading.
+    private var contradictionRun = 0
+    /// Ink verdicts of the last judged frames: +1 new ink, -1 clean trail (cleared on release).
+    private var inkHistory: [(frame: Int, verdict: Int8)] = []
     /// Typical shadow-gap reading (gap / palm) on frames where new ink confirms contact: removes the bias of a
     /// slightly wrong learned light or pen geometry from the gap feature.
     private var contactGapBias = 0.0
@@ -148,6 +163,9 @@ public struct ContactEstimator: ContactEstimating {
         lastTipPixel = nil
         penRadius = nil
         releaseTip = nil
+        rejectedRun = 0
+        contradictionRun = 0
+        inkHistory.removeAll()
         contactGapBias = 0
     }
 
@@ -195,7 +213,10 @@ public struct ContactEstimator: ContactEstimating {
                 let onLine = PenLineRefiner.refine(
                     observation(tipPx - axis.perpendicular * off), image: frame.image, palm: palm,
                     radiusPrior: penRadius)
-                if onLine.quality > edge { return missingTip(frame, rejected: true) }
+                // Both searches can find the same pen (the line search reaches a few px); only a different, clearly
+                // stronger line means the estimate was on something else.
+                let apart = abs((onLine.pen.tip - pen.tip).dot(axis.perpendicular))
+                if onLine.quality > 1.2 * edge, apart > 4 { return missingTip(frame, rejected: true, reason: 1) }
             }
         }
         if edge > 8 {
@@ -207,7 +228,7 @@ public struct ContactEstimator: ContactEstimating {
         }
         pen.coneLength = 0.08 * pen.length
         let along = PenLineRefiner.refineAlongAxis(pen, image: frame.image)
-        if along.implausible { return missingTip(frame, rejected: true) }
+        if along.implausible { return missingTip(frame, rejected: true, reason: 2) }
         pen = along.pen
         // A tip estimate that is not at the end of the pen body (it slid onto the shadow's tip or into the desk ahead)
         // says nothing about contact: the frame is skipped. A dark strip continuing past a tip that had to be corrected
@@ -276,8 +297,19 @@ public struct ContactEstimator: ContactEstimating {
         logit += w["tipConfidence", default: 0] * fTip
         // A trail left clean while the tip moved on is near-certain evidence of hovering; it weighs more than ink.
         var inkTerm = w["inkTrail", default: 0] * fInk * (fInk < 0 ? Self.cleanTrailFactor : 1)
-        if !hysteresis.isDown, inkTerm > 0 {
-            // Ink confirms a touch the other signals already suggest; it never starts one from nothing.
+        // Ink judged on the recent frames: sustained new ink (≥ 3 of the last 5 judged frames, no clean trail among
+        // them) is independent proof of writing, whatever the shadow says.
+        // Verdicts older than `inkHistoryLength + 2` frames are dropped (a pen that stopped tells nothing new).
+        if inkReading.found + inkReading.clean > 0 {
+            inkHistory.append((frameIndex, inkReading.clean > 0 ? -1 : 1))
+            if inkHistory.count > Self.inkHistoryLength { inkHistory.removeFirst() }
+        }
+        inkHistory.removeAll { frameIndex - $0.frame > Self.inkHistoryLength + 2 }
+        let sustainedInk =
+            inkHistory.filter { $0.verdict > 0 }.count >= Self.sustainedInkFrames
+            && !inkHistory.contains { $0.verdict < 0 }
+        if !hysteresis.isDown, inkTerm > 0, !sustainedInk {
+            // Otherwise ink confirms a touch the other signals already suggest; it never starts one from nothing.
             let gate = min(max((Self.sigmoid(logit) - 0.3) / 0.25, 0), 1)
             inkTerm *= gate
         }
@@ -293,7 +325,10 @@ public struct ContactEstimator: ContactEstimating {
             probability, down: refractory ? max(p.downThreshold, Self.refractoryThreshold) : p.downThreshold,
             up: p.upThreshold, framesToDown: refractory ? p.framesToDown + 1 : p.framesToDown,
             framesToUp: p.framesToUp)
-        if wasDown, !down { releaseTip = pen.tip }
+        if wasDown, !down {
+            releaseTip = pen.tip
+            inkHistory.removeAll()
+        }
         handScale.learn(isDown: down, probability: probability)
         if inkReading.found > 0, inkReading.clean == 0, shadowReading.confidence > 0.2 {
             // New ink behind the tip: the pen was down a frame or two ago, independently of the shadow.
@@ -301,6 +336,18 @@ public struct ContactEstimator: ContactEstimating {
             contactGapBias += 0.15 * (reading - contactGapBias)
             if down { shadow.calibrateAtContact(roi, mask: mask, pen: pen) }
         }
+        if sustainedInk, shadowReading.gapNormalized > Self.maxContactGapBias {
+            contradictionRun += 1
+        } else {
+            contradictionRun = 0
+        }
+        if contradictionRun >= Self.contradictionFrames {
+            // Writing (sustained ink) while the shadow keeps reading clearly lifted: the learned light is wrong, not the
+            // ink. Lose trust in it (relearning it from scratch once trust is gone) instead of saturating the gap bias.
+            shadow.distrustLight()
+            contradictionRun = 0
+        }
+        rejectedRun = 0
 
         let signals: [String: Double] = [
             "shadowGap": fShadow, "shadowMargin": fMargin, "statePrior": fState, "refractory": refractory ? 1 : 0,
@@ -318,30 +365,35 @@ public struct ContactEstimator: ContactEstimating {
             "inkRatio": inkReading.minRatio, "handScaleRatio": handReading.ratio,
             "handScaleJitter": handReading.jitter, "tipJitter": motionReading.jitter, "tipSpeed": motionReading.speed,
             "tipAxialJump": motionReading.axialJump, "penRadius": pen.radius, "penEdge": edge,
-            "tipAxialShift": along.shift, "tipRejected": 0, "tipShadowContinuation": shadowSuspect ? 1 : 0,
+            "tipAxialShift": along.shift, "tipRejected": 0, "inkSustained": sustainedInk ? 1 : 0,
+            "tipShadowContinuation": shadowSuspect ? 1 : 0,
             "palm": palm,
             "logit": logit,
         ]
         return ContactEstimate(probability: probability, isDown: down, signals: signals)
     }
 
-    /// A frame without a usable tip: a missing tip is neutral for an ongoing debounce streak and `framesToUp` in a
-    /// row release; a rejected (implausible) tip changes nothing.
-    private mutating func missingTip(_ frame: FrameInput, rejected: Bool) -> ContactEstimate {
+    /// A frame without a usable tip: neutral for an ongoing debounce streak, and `framesToUp` consecutive missing tips
+    /// release. Rejected tips (on something else than the pen) hold the state for `framesToUp` frames and then count
+    /// as missing, so a tip stuck on the shadow releases after `2 × framesToUp` frames instead of holding a stroke
+    /// open in the air.
+    /// `reason` is reported as `tipRejected` for rejected tips.
+    private mutating func missingTip(_ frame: FrameInput, rejected: Bool, reason: Double = 1) -> ContactEstimate {
         let p = parameters
         _ = motion.update(tip: nil, time: frame.timestamp, axis: Vec2(0, 1), palm: 1)
         _ = handScale.read(palm: nil)
-        // A rejected jump leaves the debounce untouched; a missing tip counts toward release.
+        rejectedRun += 1
         let wasDown = hysteresis.isDown
-        let down =
-            rejected
-            ? hysteresis.isDown
-            : hysteresis.update(
+        var down = hysteresis.isDown
+        // The first `framesToUp` rejections hold the state; after that they count as missing tips.
+        if !rejected || rejectedRun > max(p.framesToUp, 1) {
+            down = hysteresis.update(
                 nil, down: p.downThreshold, up: p.upThreshold, framesToDown: p.framesToDown, framesToUp: p.framesToUp)
+        }
         if wasDown, !down { releaseTip = lastTipPixel }
         if !rejected { lastTipPixel = nil }
         let signals = [
-            "tipConfidence": -1.0, "statePrior": hysteresis.isDown ? 1.0 : 0.0, "tipRejected": rejected ? 1 : 0,
+            "tipConfidence": -1.0, "statePrior": hysteresis.isDown ? 1.0 : 0.0, "tipRejected": rejected ? reason : 0,
         ]
         return ContactEstimate(probability: 0, isDown: down, signals: signals)
     }
