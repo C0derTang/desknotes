@@ -151,73 +151,67 @@ public enum ReplayMetrics {
         timestamps.map { t in intervals.contains { t >= $0.start && t <= $0.end } }
     }
 
-    /// Frame-level precision / recall / F1 where a frame matches when the other sequence is positive within
-    /// ±`tolerance` frames (ground truth from ink onset lags the touch by a frame or two); 0 tolerance is the plain
-    /// confusion.
-    public struct ToleranceScore: Sendable, Equatable {
-        public var precision: Double
-        public var recall: Double
-        public var f1: Double
-    }
-
-    /// Scores `predicted` against `truth` with a ±`tolerance` frame window (sequences are compared over their
-    /// common length).
-    public static func toleranceScore(predicted: [Bool], truth: [Bool], tolerance: Int) -> ToleranceScore {
+    /// Frame-by-frame confusion where the `tolerance` frames on each side of every truth transition (the start
+    /// and the end of each `true` run) are "don't care" and excluded from all counts: labels derived from ink onset
+    /// place transitions only to within a frame or two. A tolerance of 0 is the plain `confusion`.
+    public static func toleranceConfusion(predicted: [Bool], truth: [Bool], tolerance: Int) -> Confusion {
         let n = min(predicted.count, truth.count)
         let k = max(tolerance, 0)
-        func near(_ flags: [Bool], _ i: Int) -> Bool {
-            (max(0, i - k)...min(n - 1, i + k)).contains { flags[$0] }
-        }
-        var hitP = 0
-        var predictedCount = 0
-        var hitT = 0
-        var truthCount = 0
-        for i in 0..<n {
-            if predicted[i] {
-                predictedCount += 1
-                if near(truth, i) { hitP += 1 }
-            }
-            if truth[i] {
-                truthCount += 1
-                if near(predicted, i) { hitT += 1 }
+        var ignore = [Bool](repeating: false, count: n)
+        if k > 0 {
+            for seg in segments(Array(truth.prefix(n))) {
+                // Transitions sit between frames start-1 | start and end-1 | end.
+                for boundary in [seg.start, seg.end] {
+                    for i in max(0, boundary - k)..<min(n, boundary + k) { ignore[i] = true }
+                }
             }
         }
-        let p = predictedCount == 0 ? 0 : Double(hitP) / Double(predictedCount)
-        let r = truthCount == 0 ? 0 : Double(hitT) / Double(truthCount)
-        return ToleranceScore(precision: p, recall: r, f1: p + r == 0 ? 0 : 2 * p * r / (p + r))
+        var p: [Bool] = []
+        var t: [Bool] = []
+        for i in 0..<n where !ignore[i] {
+            p.append(predicted[i])
+            t.append(truth[i])
+        }
+        return confusion(predicted: p, truth: t)
     }
 
     /// Tip errors against labels: for every frame where `predicted[i]` exists and `down[i]`, the distance to the
-    /// nearest label tip within ±`tolerance` frames (frames without one are skipped). Same units as the inputs.
-    public static func labelTipErrors(predicted: [Vec2?], down: [Bool], labels: [Vec2?], tolerance: Int) -> [Double] {
-        let n = min(predicted.count, down.count, labels.count)
-        let k = max(tolerance, 0)
+    /// label tip at that frame's timestamp — linearly interpolated between the two label tips around it when they
+    /// are at most `maxGap` seconds apart (a label tip within 1 ms counts as exact); frames without one are
+    /// skipped. `labelTips` must be sorted by time; same units as `predicted`.
+    public static func labelTipErrors(
+        predicted: [Vec2?], down: [Bool], timestamps: [Double], labelTips: [(t: Double, position: Vec2)],
+        maxGap: Double
+    ) -> [Double] {
+        let n = min(predicted.count, down.count, timestamps.count)
         var errors: [Double] = []
         for i in 0..<n where down[i] {
-            guard let p = predicted[i] else { continue }
-            let near = (max(0, i - k)...min(n - 1, i + k)).compactMap { labels[$0]?.distance(to: p) }
-            if let best = near.min() { errors.append(best) }
+            guard let p = predicted[i], let label = interpolate(labelTips, at: timestamps[i], maxGap: maxGap) else {
+                continue
+            }
+            errors.append(label.distance(to: p))
         }
         return errors
     }
 
-    /// Index of the frame whose timestamp is nearest to each of `times`, or nil when it is farther than half the
-    /// median frame interval. `timestamps` must be sorted.
-    public static func nearestFrames(_ times: [Double], timestamps: [Double]) -> [Int?] {
-        guard !timestamps.isEmpty else { return times.map { _ in nil } }
-        let steps = zip(timestamps.dropFirst(), timestamps).map { $0 - $1 }
-        let half = 0.5 * (percentile(steps, 0.5) ?? .infinity) + 1e-9
-        return times.map { t in
-            var lo = 0
-            var hi = timestamps.count - 1
-            while lo < hi {
-                let mid = (lo + hi) / 2
-                if timestamps[mid] < t { lo = mid + 1 } else { hi = mid }
-            }
-            let candidates = [lo - 1, lo].filter { $0 >= 0 && $0 < timestamps.count }
-            let best = candidates.min { abs(timestamps[$0] - t) < abs(timestamps[$1] - t) }!
-            return abs(timestamps[best] - t) <= half ? best : nil
+    /// Position of a time-sorted point track at `time` (see `labelTipErrors`).
+    static func interpolate(_ track: [(t: Double, position: Vec2)], at time: Double, maxGap: Double) -> Vec2? {
+        let exact = 1e-3
+        var lo = 0
+        var hi = track.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if track[mid].t < time { lo = mid + 1 } else { hi = mid }
         }
+        // track[lo] is the first sample at or after `time`.
+        if lo < track.count, track[lo].t - time <= exact { return track[lo].position }
+        if lo > 0, time - track[lo - 1].t <= exact { return track[lo - 1].position }
+        guard lo > 0, lo < track.count else { return nil }
+        let a = track[lo - 1]
+        let b = track[lo]
+        let span = b.t - a.t
+        guard span <= maxGap, span > 0 else { return nil }
+        return Vec2.lerp(a.position, b.position, (time - a.t) / span)
     }
 
     /// Sum of pan deltas and product of zoom scales over `events`.

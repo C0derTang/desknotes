@@ -20,7 +20,7 @@ struct ReplayOptions {
     var calibrationPath: String?
     var labelsOut: String?
     var labelDumpDir: String?
-    var labelTolerance = 2
+    var labelTolerance = 1
     var redetect = false
 
     static let usage = """
@@ -36,7 +36,9 @@ struct ReplayOptions {
           desknotes-replay live --seconds N [--camera <name-substring>] [--calibration <json>] [--json]
         labels.json: {"intervals": [{"start": t0, "end": t1}], "tips": [{"t": t, "x": nx, "y": ny}]}
           (recording timestamps, image-space tips) or a bare [{"start", "end"}] array.
-          --label-tolerance K (default 2): predictions match labels up to K frames away (ink shows 0-2 frames late).
+          Label starts are the first new-ink frame minus 1 (estimated touch), ends the last new-ink frame, tips are
+          dated 1.2 frames before their ink appeared. --label-tolerance K (default 1) ignores the K frames on each
+          side of every labeled start/end when scoring contact; tips are compared at the same timestamp.
         """
 
     static func parse(_ args: [String]) throws -> ReplayOptions {

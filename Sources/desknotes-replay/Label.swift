@@ -78,15 +78,18 @@ func runLabelCommand(_ options: ReplayOptions) throws {
 /// Interval count, pen-down seconds and pixel counts of a labeling run.
 func labelSummary(_ result: InkOnsetResult) -> [String: Double] {
     let ts = result.timestamps
-    let dt = ts.count > 1 ? (ts[ts.count - 1] - ts[0]) / Double(ts.count - 1) : 0
-    return [
-        "intervals": Double(result.labels.intervals.count),
-        "down_frames": Double(result.down.filter { $0 }.count),
-        "down_seconds": Double(result.down.filter { $0 }.count) * dt,
-        "tips": Double(result.labels.tips.count),
-        "ink_pixels": Double(result.inkPixelCount),
-        "onset_pixels": Double(result.onsets.count),
-    ].merging(result.rejected.map { ("rejected_\($0.key)", Double($0.value)) }) { a, _ in a }
+    let span: Double = ts.count > 1 ? ts[ts.count - 1] - ts[0] : 0
+    let dt: Double = ts.count > 1 ? span / Double(ts.count - 1) : 0
+    let downFrames = Double(result.down.filter { $0 }.count)
+    var m: [String: Double] = [:]
+    m["intervals"] = Double(result.labels.intervals.count)
+    m["down_frames"] = downFrames
+    m["down_seconds"] = downFrames * dt
+    m["tips"] = Double(result.labels.tips.count)
+    m["ink_pixels"] = Double(result.inkPixelCount)
+    m["onset_pixels"] = Double(result.onsets.count)
+    for (reason, count) in result.rejected { m["rejected_\(reason)"] = Double(count) }
+    return m
 }
 
 private func dumpLabels(_ result: InkOnsetResult, reader: RecordingReader, reference: BGRAImage, to dir: URL) throws {

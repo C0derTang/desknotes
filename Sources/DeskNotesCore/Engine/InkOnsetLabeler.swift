@@ -3,9 +3,14 @@ import Foundation
 /// Ground truth derived from ink onset: pen-down intervals (in the recording's own timestamps, seconds) and tip
 /// positions (image space). JSON: `{"intervals": [{"start": t0, "end": t1}], "tips": [{"t": t, "x": nx, "y": ny}]}`.
 ///
-/// Convention: a label time is the first frame in which the new ink is *visible*. Ink shows up 0–2 frames after the
-/// tip touched the spot (the nib and motion blur cover it until the pen moves on), so scorers should allow a frame
-/// tolerance (`ReplayMetrics.toleranceScore`, `ReplayMetrics.labelTipErrors`).
+/// Time convention (fresh ink is first seen 0–2 frames after the nib passed; nib, pen body and blur hide it):
+/// - interval start = the first frame with new ink, shifted back `round(revealLagFrames)` = 1 frame (estimated
+///   touch time);
+/// - interval end = the last frame with new ink (not shifted);
+/// - tips = centroids of each frame's new ink, dated half a frame plus `revealLagFrames` (1.2 frames in all) before
+///   the frame the ink appeared in, interpolated onto frame times.
+/// Transitions are therefore uncertain by about a frame: score contact with `ReplayMetrics.toleranceConfusion`.
+/// `tips` may be absent in the JSON (decodes as empty).
 public struct InkOnsetLabels: Sendable, Codable, Equatable {
     /// One pen-down interval, inclusive on both ends.
     public struct Interval: Sendable, Codable, Equatable {
@@ -40,6 +45,15 @@ public struct InkOnsetLabels: Sendable, Codable, Equatable {
     public init(intervals: [Interval] = [], tips: [Tip] = []) {
         self.intervals = intervals
         self.tips = tips
+    }
+
+    private enum CodingKeys: String, CodingKey { case intervals, tips }
+
+    /// Decodes labels; `tips` is optional.
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        intervals = try c.decode([Interval].self, forKey: .intervals)
+        tips = try c.decodeIfPresent([Tip].self, forKey: .tips) ?? []
     }
 }
 
@@ -92,7 +106,8 @@ public struct InkOnsetResult: Sendable {
 ///    gaps ≤ `mergeGapFrames` merge, small intervals are dropped. Tips interpolate the track of cluster centroids
 ///    (each dated half a frame plus `revealLagFrames` before its onset frame), minus outliers and kinks.
 ///
-/// Pure and deterministic; memory is one byte per ink pixel per frame.
+/// Pure and deterministic; memory is one byte per ink pixel per frame. Validated on paper only: on the synthetic wood
+/// desk (white pen on dark wood) it gives F1 ≈ 0.85 and tip p95 ≈ 33 px.
 public struct InkOnsetLabeler: Sendable {
     /// Tunables (pixel units at the analysis resolution).
     public struct Parameters: Sendable {
@@ -281,13 +296,19 @@ public struct InkOnsetLabeler: Sendable {
         var tiles: [Int32] = []
         if !xs.isEmpty {
             let pad = max(reach, parameters.alignMargin + search + d + 1)
-            let ink = (x0: Int(xs.min()!), y0: Int(ys.min()!), x1: Int(xs.max()!) + 1, y1: Int(ys.max()!) + 1)
+            let minX = Int(xs.min()!)
+            let minY = Int(ys.min()!)
+            let maxX = Int(xs.max()!)
+            let maxY = Int(ys.max()!)
+            let ink = (x0: minX, y0: minY, x1: maxX + 1, y1: maxY + 1)
             box = (max(0, ink.x0 - pad), max(0, ink.y0 - pad), min(w, ink.x1 + pad), min(h, ink.y1 + pad))
             let t = max(parameters.alignTileSize, 8)
             let cols = (ink.x1 - ink.x0 + t - 1) / t
             let rows = (ink.y1 - ink.y0 + t - 1) / t
-            tiles = xs.indices.map { k in
-                Int32(((Int(ys[k]) - ink.y0) / t) * cols + (Int(xs[k]) - ink.x0) / t)
+            tiles = xs.indices.map { k -> Int32 in
+                let row: Int = (Int(ys[k]) - ink.y0) / t
+                let col: Int = (Int(xs[k]) - ink.x0) / t
+                return Int32(row * cols + col)
             }
             // Alignment points: reference structure (rules, margins, ink) within a tile (plus a quarter-tile overlap,
             // and the alignment margin for border tiles), far enough inside the region that every searched shift
@@ -363,7 +384,7 @@ public struct InkOnsetLabeler: Sendable {
                     var j = (y - box.y0) * rw
                     var i = (y * width + box.x0) * 4
                     for _ in box.x0..<box.x1 {
-                        out[j] = UInt8((Int(px[i + 2]) * 77 + Int(px[i + 1]) * 150 + Int(px[i]) * 29) >> 8)
+                        out[j] = Self.luma(px, i)
                         j += 1
                         i += 4
                     }
@@ -486,7 +507,9 @@ public struct InkOnsetLabeler: Sendable {
         let rh = region.y1 - region.y0
         var grid = [Int32](repeating: -1, count: max(rw * rh, 0))
         for k in 0..<n where onset[k] >= 0 {
-            grid[(Int(inkY[k]) - region.y0) * rw + Int(inkX[k]) - region.x0] = Int32(onset[k])
+            let ly: Int = Int(inkY[k]) - region.y0
+            let lx: Int = Int(inkX[k]) - region.x0
+            grid[ly * rw + lx] = Int32(onset[k])
         }
         var onsets: [InkPixelOnset] = []
         for k in 0..<n where onset[k] >= 0 {
@@ -512,7 +535,9 @@ public struct InkOnsetLabeler: Sendable {
         var sum = [Vec2](repeating: .zero, count: frames)
         for o in onsets {
             count[o.frame] += 1
-            sum[o.frame] += Vec2(Double(o.x) + 0.5, Double(o.y) + 0.5)
+            let x: Double = Double(o.x) + 0.5
+            let y: Double = Double(o.y) + 0.5
+            sum[o.frame] += Vec2(x, y)
         }
         let active = count.map { $0 >= p.minPixelsPerFrame }
         var down = [Bool](repeating: false, count: frames)
@@ -644,7 +669,11 @@ public struct InkOnsetLabeler: Sendable {
         let rw = region.x1 - region.x0
         let rh = region.y1 - region.y0
         var grid = [Int32](repeating: -1, count: rw * rh)
-        for k in 0..<n { grid[(Int(inkY[k]) - region.y0) * rw + Int(inkX[k]) - region.x0] = Int32(k) }
+        for k in 0..<n {
+            let ly: Int = Int(inkY[k]) - region.y0
+            let lx: Int = Int(inkX[k]) - region.x0
+            grid[ly * rw + lx] = Int32(k)
+        }
         let r = max(p.contradictionRadius, 1)
         var neighbors: [[Int32]] = Array(repeating: [], count: n)
         for k in 0..<n {
@@ -688,7 +717,7 @@ public struct InkOnsetLabeler: Sendable {
                     let r = Double(referenceLuma[x, y])
                     if r >= 16 {
                         let i = (y * width + x) * 4
-                        let v = Double((Int(px[i + 2]) * 77 + Int(px[i + 1]) * 150 + Int(px[i]) * 29) >> 8)
+                        let v = Double(Self.luma(px, i))
                         let b = Int(((v / r) - 0.2) / 0.02)
                         if b >= 0, b < bins { histogram[b] += 1 }
                     }
@@ -759,6 +788,15 @@ public struct InkOnsetLabeler: Sendable {
         let lead = (0..<max(0, firstHand - margin)).filter(still)
         let tail = (min(frames, lastHand + margin + 1)..<frames).filter(still)
         return (Array(lead.suffix(count)), Array(tail.suffix(count)))
+    }
+
+    /// Rec. 601 luma of the BGRA pixel starting at byte `i` (same weights as `BGRAImage.luma()`).
+    @inline(__always) static func luma(_ px: UnsafeBufferPointer<UInt8>, _ i: Int) -> UInt8 {
+        let b = Int(px[i])
+        let g = Int(px[i + 1])
+        let r = Int(px[i + 2])
+        let y: Int = (r * 77 + g * 150 + b * 29) >> 8
+        return UInt8(y)
     }
 
     /// Ridge contrast of every pixel (0 within `distance` of the border).

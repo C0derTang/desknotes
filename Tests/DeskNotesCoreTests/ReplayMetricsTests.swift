@@ -87,44 +87,52 @@ import Testing
 }
 
 @Suite struct ReplayMetricsLabelTests {
-    @Test func toleranceScoreAcceptsNearbyFrames() {
-        let truth = [false, false, true, true, true, false, false, false]
-        let predicted = [false, false, false, true, true, true, false, true]
-        let exact = ReplayMetrics.toleranceScore(predicted: predicted, truth: truth, tolerance: 0)
-        let loose = ReplayMetrics.toleranceScore(predicted: predicted, truth: truth, tolerance: 1)
-        let half: Double = 0.5
-        let twoThirds: Double = 2.0 / 3.0
-        #expect(abs(exact.precision - half) < 1e-9)
-        #expect(abs(exact.recall - twoThirds) < 1e-9)
-        let looseP: Double = 0.75
-        #expect(abs(loose.precision - looseP) < 1e-9)
-        #expect(loose.recall == 1)
+    @Test func toleranceIgnoresFramesAroundTransitions() {
+        // Truth down on frames 2...7; the prediction is one frame late on both ends and has a false frame at 11.
+        let truth = (0..<12).map { $0 >= 2 && $0 <= 7 }
+        let predicted = (0..<12).map { ($0 >= 3 && $0 <= 8) || $0 == 11 }
+        let exact = ReplayMetrics.toleranceConfusion(predicted: predicted, truth: truth, tolerance: 0)
+        #expect(exact == ReplayMetrics.confusion(predicted: predicted, truth: truth))
+        let loose = ReplayMetrics.toleranceConfusion(predicted: predicted, truth: truth, tolerance: 1)
+        // Ignored: 1, 2 (start) and 7, 8 (end).
+        #expect(loose.truePositives == 4)
+        #expect(loose.falseNegatives == 0)
+        #expect(loose.falsePositives == 1)
+        #expect(loose.trueNegatives == 3)
     }
 
-    @Test func toleranceScoreMatchesConfusionAtZero() {
-        let truth = [true, false, true, true, false]
-        let predicted = [true, true, false, true, false]
-        let c = ReplayMetrics.confusion(predicted: predicted, truth: truth)
-        let s = ReplayMetrics.toleranceScore(predicted: predicted, truth: truth, tolerance: 0)
-        #expect(abs(s.f1 - c.f1) < 1e-12)
-        let empty = ReplayMetrics.toleranceScore(predicted: [], truth: [], tolerance: 2)
-        #expect(empty.f1 == 0)
+    @Test func toleranceDoesNotForgiveSparseContact() {
+        // Truth down for 10 frames; the engine is down on only 2 of them.
+        let truth = (0..<20).map { $0 >= 5 && $0 < 15 }
+        let predicted = (0..<20).map { $0 == 9 || $0 == 10 }
+        let score = ReplayMetrics.toleranceConfusion(predicted: predicted, truth: truth, tolerance: 2)
+        #expect(score.recall < 0.5)
+        #expect(score.precision == 1)
     }
 
-    @Test func labelTipErrorsUseNearestLabelInWindow() {
-        let predicted: [Vec2?] = [Vec2(0, 0), Vec2(10, 0), nil, Vec2(30, 0)]
-        let down = [true, true, true, false]
-        let labels: [Vec2?] = [nil, Vec2(13, 4), Vec2(20, 0), Vec2(30, 0)]
-        let exact = ReplayMetrics.labelTipErrors(predicted: predicted, down: down, labels: labels, tolerance: 0)
-        #expect(exact == [5])
-        let loose = ReplayMetrics.labelTipErrors(predicted: predicted, down: down, labels: labels, tolerance: 1)
-        let first: Double = Vec2(13, 4).length
-        #expect(loose == [first, 5])
+    @Test func toleranceDoesNotHideLifts() {
+        // Two strokes with a 4-frame lift; the engine stays down through the lift.
+        let truth = (0..<30).map { ($0 >= 5 && $0 < 13) || ($0 >= 17 && $0 < 25) }
+        let predicted = (0..<30).map { $0 >= 5 && $0 < 25 }
+        let score = ReplayMetrics.toleranceConfusion(predicted: predicted, truth: truth, tolerance: 1)
+        #expect(score.falsePositives == 2)
+        #expect(score.precision < 1)
     }
 
-    @Test func nearestFramesSnapsWithinHalfAFrame() {
-        let ts: [Double] = [10, 10.1, 10.2, 10.3]
-        let frames = ReplayMetrics.nearestFrames([10.04, 10.16, 10.31, 10.5, 9.0], timestamps: ts)
-        #expect(frames == [0, 2, 3, nil, nil])
+    @Test func labelTipErrorsCompareAtTheSameTime() {
+        let timestamps: [Double] = [0, 1, 2, 3, 4]
+        let predicted: [Vec2?] = [Vec2(0, 0), Vec2(10, 0), Vec2(25, 0), nil, Vec2(40, 0)]
+        let down = [true, true, true, true, false]
+        let labels: [(t: Double, position: Vec2)] = [(1, Vec2(13, 4)), (3, Vec2(30, 0)), (4, Vec2(40, 0))]
+        let errors = ReplayMetrics.labelTipErrors(
+            predicted: predicted, down: down, timestamps: timestamps, labelTips: labels, maxGap: 2)
+        // Frame 0: no label at or before it. Frame 1: exact. Frame 2: interpolated (21.5, 2). Frame 4: up.
+        let second: Double = Vec2(3.5, 2).length
+        #expect(errors.count == 2)
+        #expect(errors.first == 5)
+        #expect(abs(errors[1] - second) < 1e-9)
+        let tight = ReplayMetrics.labelTipErrors(
+            predicted: predicted, down: down, timestamps: timestamps, labelTips: labels, maxGap: 1.5)
+        #expect(tight == [5])
     }
 }
