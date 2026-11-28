@@ -30,6 +30,10 @@ enum PenScenes {
         case inkAtTip
         /// Pen hovering 1–8 mm (its shadow tip may lie ahead of the pen tip).
         case hover
+        /// Pen touching, but the grip landmarks are off the pen axis: thumb/index tips shifted 0.1 palm sideways
+        /// (random side), every joint jittered with σ = 10 px, and a quarter of the scenes each missing the
+        /// thumb tip or the index tip (real tripod grips and Vision errors).
+        case offAxisGrip
     }
 
     struct Scene {
@@ -154,7 +158,10 @@ enum PenScenes {
             noiseSigma: 2.5 + rng.nextUnit(), seed: seed, handHeightMM: 10 + rng.nextUnit() * 10,
             blurSigma: 0.7 + rng.nextUnit() * 0.8, penMotion: motion)
         let rendered = SceneRenderer.render(spec)
-        let hand = jittered(rendered.hands[0], palm: palm, rng: &rng)
+        var hand = jittered(rendered.hands[0], palm: palm, rng: &rng)
+        if family == .offAxisGrip {
+            hand = offAxis(rendered.hands[0], axis: Vec2(cos(axisAngle), sin(axisAngle)), palm: palm, rng: &rng)
+        }
         let frame = FrameInput(timestamp: 0, image: rendered.image, hands: [hand])
         return Scene(
             frame: frame, trueTip: rendered.trueTip! * size, palm: palm, penColor: colorClass, desk: deskClass,
@@ -168,6 +175,26 @@ enum PenScenes {
             guard let point = hand.joints[joint] else { continue }
             let noise = Vec2(rng.nextGaussian(), rng.nextGaussian()) * (0.02 * palm)
             out.joints[joint] = JointPoint(location: point.location + noise / size, confidence: point.confidence)
+        }
+        return out
+    }
+
+    /// Grip landmarks biased 0.1 palm sideways off the pen axis, σ = 10 px per joint, sometimes a missing tip.
+    static func offAxis(_ hand: HandObservation, axis: Vec2, palm: Double, rng: inout SeededRandom) -> HandObservation {
+        var out = hand
+        let side = rng.nextUnit() < 0.5 ? -1.0 : 1.0
+        let bias = axis.perpendicular * (side * 0.1 * palm)
+        for joint in HandJoint.allCases {
+            guard let point = hand.joints[joint] else { continue }
+            var p = point.location * size + Vec2(rng.nextGaussian(), rng.nextGaussian()) * 10
+            if joint == .thumbTip || joint == .indexTip { p += bias }
+            out.joints[joint] = JointPoint(location: p / size, confidence: point.confidence)
+        }
+        let roll = rng.nextUnit()
+        if roll < 0.25 {
+            out.joints[.thumbTip] = nil
+        } else if roll < 0.5 {
+            out.joints[.indexTip] = nil
         }
         return out
     }
@@ -241,6 +268,20 @@ struct TipStats: CustomStringConvertible {
     @Test func traceAccuracyOnStandardScenes() {
         let tracer = PenTraceDetector()
         let stats = TipStats.measure("trace/standard", count: 240, family: .standard) {
+            tracer.trace($0.frame, hand: $0.frame.hands[0], prior: nil)
+        }
+        let median = stats.median
+        let p95 = stats.p95
+        let rate = stats.detectionRate
+        #expect(median <= 3)
+        #expect(p95 <= 8)
+        #expect(rate >= 0.95)
+    }
+
+    /// Grip landmarks off the pen axis / missing a fingertip, held to the acceptance thresholds.
+    @Test func traceAccuracyWithOffAxisGrip() {
+        let tracer = PenTraceDetector()
+        let stats = TipStats.measure("trace/offAxisGrip", count: 200, family: .offAxisGrip) {
             tracer.trace($0.frame, hand: $0.frame.hands[0], prior: nil)
         }
         let median = stats.median
@@ -369,6 +410,65 @@ struct TipStats: CustomStringConvertible {
         #expect(count == 20)
         #expect(median <= 2)
         #expect(markerCount == 20)
+    }
+
+    /// A red object elsewhere in the frame (larger than the marker) must not capture marker mode while a hand is
+    /// present, neither on the first frame nor once a prior exists.
+    @Test func colorMarkerIgnoresDistractorAwayFromTheHand() {
+        var parameters = PenTipDetector.Parameters()
+        parameters.mode = .colorMarker
+        var worst = 0.0
+        for i in 0..<10 {
+            let scene = PenScenes.make(seed: UInt64(600 + i), marker: Self.marker)
+            var image = scene.frame.image
+            let hand = scene.frame.hands[0]
+            let grip = (scene.frame.toPixels(hand.point(.thumbTip)!) + scene.frame.toPixels(hand.point(.indexTip)!)) / 2
+            // A 30 px red disc on the far side of the frame from the grip.
+            let center = Vec2(grip.x < 480 ? 860 : 100, grip.y < 360 ? 620 : 100)
+            Self.paintDisc(&image, center: center, radius: 15, color: (220, 35, 50))
+            let frame = FrameInput(timestamp: 0, image: image, hands: [hand])
+            var detector = PenTipDetector(parameters: parameters)
+            for k in 0..<3 {
+                var f = frame
+                f.timestamp = Double(k) / 30
+                let estimate = detector.detect(f, handIndex: 0)
+                let error = estimate.map { f.toPixels($0.position).distance(to: scene.trueTip) } ?? .infinity
+                worst = max(worst, error)
+            }
+        }
+        #expect(worst <= 10)
+
+        // No marker on the pen at all: marker mode falls back to the trace instead of locking onto the disc.
+        var fallbackSources: [TipSource] = []
+        for i in 0..<5 {
+            let scene = PenScenes.make(seed: UInt64(650 + i))
+            var image = scene.frame.image
+            Self.paintDisc(&image, center: Vec2(480, 360), radius: 15, color: (220, 35, 50))
+            let hand = scene.frame.hands[0]
+            let grip = (scene.frame.toPixels(hand.point(.thumbTip)!) + scene.frame.toPixels(hand.point(.indexTip)!)) / 2
+            guard grip.distance(to: Vec2(480, 360)) > 2 * scene.palm else { continue }
+            var detector = PenTipDetector(parameters: parameters)
+            let frame = FrameInput(timestamp: 0, image: image, hands: [hand])
+            if let source = detector.detect(frame, handIndex: 0)?.source { fallbackSources.append(source) }
+        }
+        let lockedOn = fallbackSources.filter { $0 == .colorMarker }.count
+        let checked = fallbackSources.count
+        #expect(lockedOn == 0)
+        #expect(checked >= 2)
+    }
+
+    static func paintDisc(_ image: inout BGRAImage, center: Vec2, radius: Double, color: SyntheticColor) {
+        let r = Int(radius.rounded(.up))
+        for y in max(0, Int(center.y) - r)...min(image.height - 1, Int(center.y) + r) {
+            for x in max(0, Int(center.x) - r)...min(image.width - 1, Int(center.x) + r) {
+                let d = Vec2(Double(x) + 0.5, Double(y) + 0.5).distance(to: center)
+                guard d <= radius else { continue }
+                let i = (y * image.width + x) * 4
+                image.pixels[i] = color.b
+                image.pixels[i + 1] = color.g
+                image.pixels[i + 2] = color.r
+            }
+        }
     }
 
     /// Without a hand the marker is still found (centroid of the blob, searched over the whole frame).

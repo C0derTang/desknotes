@@ -3,10 +3,13 @@ import Foundation
 /// Locates a colored marker band on the pen near its tip (user-chosen color), for maximum tip accuracy.
 ///
 /// Pixels are classified by hue distance to the marker color (with minimum saturation and value), which is
-/// insensitive to shading, shadows and blur with neutral surroundings. Only an ROI is scanned: around the prior when given, else around the hand's
-/// grip, else the whole frame; each search runs at 1/4 resolution (every other pixel and row) followed by a
-/// full-resolution pass around the coarse hit. The largest connected blob wins. With a hand, the tip is found by following the pen axis
-/// (grip → blob) past the blob's leading edge to the end of the nib; without a hand, the blob centroid is returned.
+/// insensitive to shading, shadows and blur with neutral surroundings. Only an ROI is scanned: around the prior
+/// when given, else around the hand's grip, else (without a hand only) the whole frame. With a hand, only blobs
+/// within 1.5 palm sizes of the grip count, so a red object elsewhere is ignored. Each search runs at 1/4
+/// resolution (every other pixel and row), then at full resolution around the coarse hit; the largest connected
+/// blob wins, and a blob below `minArea` widens the search. With a hand, the tip is found by following the pen
+/// axis (grip → blob) past the blob's leading edge to the end of the nib; without a hand, the blob centroid is
+/// returned.
 public struct ColorMarkerDetector {
     /// Marker color (8-bit RGB).
     public var color: (r: UInt8, g: UInt8, b: UInt8)
@@ -54,19 +57,27 @@ public struct ColorMarkerDetector {
         return frame.image.pixels.withUnsafeBufferPointer { buffer -> Result? in
             guard let base = buffer.baseAddress else { return nil }
             let sampler = RGBSampler(base: base, width: frame.image.width, height: frame.image.height)
+            // With a hand, only blobs near its grip count (a red object elsewhere is not the pen's marker), and
+            // there is no full-frame search; the caller falls back to the trace.
+            func plausible(_ b: Blob) -> Bool {
+                guard let grip, let palm else { return true }
+                return b.centroid.distance(to: grip) <= Self.handRadiusPalms * palm
+            }
             var blob: Blob?
             if let prior {
                 let radius = palm.map { $0 * Self.priorRadiusPalms } ?? Self.priorRadiusPixels
-                blob = find(sampler, center: frame.toPixels(prior), radius: radius)
+                blob = find(sampler, center: frame.toPixels(prior), radius: radius).flatMap { plausible($0) ? $0 : nil }
             }
             if blob == nil, let grip, let palm {
-                blob = find(sampler, center: grip, radius: palm * Self.handRadiusPalms)
+                blob = find(sampler, center: grip, radius: palm * Self.handRadiusPalms).flatMap {
+                    plausible($0) ? $0 : nil
+                }
             }
-            if blob == nil {
+            if blob == nil && grip == nil {
                 let full = Vec2(Double(frame.image.width), Double(frame.image.height))
                 blob = find(sampler, center: full / 2, radius: full.length)
             }
-            guard let blob, blob.area >= Self.minArea else { return nil }
+            guard let blob else { return nil }
             return makeEstimate(sampler, frame: frame, blob: blob, grip: grip, palm: palm)
         }
     }
@@ -117,7 +128,10 @@ public struct ColorMarkerDetector {
         guard let coarse = largestBlob(sampler, center: center, radius: radius, step: 2) else { return nil }
         let c = coarse.centroid
         let extent = coarse.pixels.reduce(0) { max($0, $1.distance(to: c)) }
-        return largestBlob(sampler, center: c, radius: extent + 8, step: 1)
+        // Too small to be the marker: nil, so the caller widens the search.
+        guard let blob = largestBlob(sampler, center: c, radius: extent + 8, step: 1), blob.area >= Self.minArea
+        else { return nil }
+        return blob
     }
 
     /// Largest 4-connected blob of marker-colored pixels inside the disc ROI, sampled every `step` pixels.

@@ -24,7 +24,7 @@ public struct PenTipDetector: PenTipDetecting {
         public var mode: Mode = .auto
         /// Marker color for `.colorMarker` (8-bit RGB).
         public var markerColor: (r: UInt8, g: UInt8, b: UInt8) = (230, 40, 60)
-        /// Normalized-chroma tolerance for marker pixels.
+        /// Marker hue tolerance as a fraction of the 120° between primaries (0.12 = ±14.4°).
         public var markerTolerance: Double = 0.12
 
         /// Default parameters.

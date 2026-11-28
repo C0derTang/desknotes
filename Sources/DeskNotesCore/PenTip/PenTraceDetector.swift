@@ -14,6 +14,12 @@ import Foundation
 ///    farthest while still pen-wide (rotated rays leave the pen early; look-alikes such as the desk strip
 ///    between a light pen and its converging shadow end short of the tip; an ink line continuing from the tip
 ///    adds no wide reach). Ties go to the stronger run.
+///    Grip snapping: unless the grip's own run is clean (starts at G, long, and its final axis is ≥ 90% supported
+///    by the image), the fan is also run from points snapped onto bar crossings of perpendicular profiles at
+///    0.12 / 0.22 palm along the guess (±0.25 palm sideways; lines must pass within 0.2 palm of G), each re-centered
+///    on the pen halfway along its run and fanned again. Among results whose axis is ≥ 80% supported, one replaces
+///    the grip's result only when its pen-wide body extends past that result's tip (and, with a clean grip
+///    result, is at least 70% as wide). Confidence scales with line support and snap strength.
 /// 3. Fine angular refinement (0.5°), then a robust centerline fit (IRLS) from perpendicular profiles along the
 ///    run, which also measures the body width. Stations stop where the width collapses (an ink line).
 /// 4. Tip along the fitted axis (`PenGeometry.locateTip`): the body end is where the structure stops being wide;
@@ -52,6 +58,23 @@ public struct PenTraceDetector {
     static let responseCap: Float = 40
     /// Allowed gap (samples) inside a run.
     static let maxGapSamples = 3
+    /// Grip snapping: profile stations along the direction guess and lateral half-range, in palm sizes.
+    static let snapStations: [Double] = [0.12, 0.22]
+    static let snapLateral = 0.25
+    /// A line from a snapped origin must pass within this distance of the grip, in palm sizes.
+    static let snapMaxMiss = 0.2
+    /// Snapping is skipped when the grip's own best run starts within this distance (palm sizes) and reaches at
+    /// least `snapTriggerReach` palm sizes.
+    static let snapTriggerStart = 0.06
+    static let snapTriggerReach = 0.3
+    /// Line support at which a clean grip run is accepted without trying snapped origins.
+    static let cleanSupport = 0.95
+    /// Results with at least this line support compete on reach.
+    static let minSupport = 0.8
+    /// Half-width of the fans from snapped origins (radians).
+    static let snapFanHalfWidth = 45.0 * Double.pi / 180
+    /// Tips closer than this (px) to the frame edge get reduced confidence.
+    static let edgeMargin = 10.0
 
     // MARK: - Implementation
 
@@ -62,6 +85,10 @@ public struct PenTraceDetector {
         var length: Double
         /// Estimated pen body width in px.
         var width: Double
+        /// Fraction of the grip → tip span along the final axis where a pen-wide bar is actually present.
+        var support: Double = 1
+        /// Pixel-space end of the pen-wide body (the nib, or an ink line, may continue past it).
+        var bodyEnd: Vec2 = .zero
     }
 
     func traceDetailed(_ frame: FrameInput, hand: HandObservation, prior: PenTipEstimate?) -> Result? {
@@ -94,79 +121,327 @@ public struct PenTraceDetector {
         var offset = 0.0
         /// Distance from the grip to where the run stops being pen-wide.
         var reach = 0.0
+        /// Score over the pen-wide samples only (an ink line adds nothing).
+        var wideScore = 0.0
 
         /// The pen is the structure reaching farthest from the grip: rays rotated off the pen leave it early,
         /// while strong look-alikes (the desk strip between a light pen and its converging shadow) end short of
         /// the tip. Reach ties (within 2 px) go to the stronger, longer-scoring run.
         func isBetter(than other: Run) -> Bool {
             if abs(reach - other.reach) > 2 { return reach > other.reach }
+            if wideScore > 0 && other.wideScore > 0 { return wideScore > other.wideScore }
             return score > other.score
         }
+    }
+
+    /// A ray origin to fan from: the grip itself, or a point snapped onto a bar crossing next to it.
+    private struct Origin {
+        var point: Vec2
+        /// Bar response of the snapped crossing (nil for the grip itself).
+        var strength: Float?
     }
 
     private func trace(
         _ sampler: RGBSampler, frame: FrameInput, grip: Vec2, guess: Vec2, halfWidth: Double, palm: Double
     ) -> Result? {
         let maxS = Self.roiRadius * palm
-        let guessAngle = atan2(guess.y, guess.x)
-        let coarseStep = 2.0 * Double.pi / 180
-        let count = Int((halfWidth / coarseStep).rounded())
-        var best: (angle: Double, run: Run)?
         var buffer = [Float](repeating: 0, count: Int(maxS / Self.rayStep) + 2)
         var offsets = [Int](repeating: 0, count: buffer.count)
+        // Fan from the grip. When the pen does not visibly leave the grip itself (the thumb/index midpoint is off
+        // the pen axis: tripod grip, landmark error, a missing fingertip), also fan from points snapped onto bar
+        // crossings beside it. Candidates are tried best-first until one yields a tip.
+        var candidates: [Candidate] = []
+        if let fromGrip = fan(
+            sampler, origin: Origin(point: grip, strength: nil), grip: grip, guess: guess, halfWidth: halfWidth,
+            palm: palm, buffer: &buffer, offsets: &offsets)
+        {
+            candidates.append(fromGrip)
+        }
+        // A clean run leaving the grip is trusted when its final axis is well supported by the image; otherwise
+        // (an oblique crossing from a grip point beside the pen) the snapped / re-centered candidates compete and
+        // the best-supported result wins.
+        let gripRunIsClean =
+            candidates.first.map {
+                $0.run.start <= Self.snapTriggerStart * palm && $0.reach >= Self.snapTriggerReach * palm
+            } ?? false
+        var results: [Result] = []
+        var gripWidth: Double?
+        if gripRunIsClean, let first = candidates.first,
+            let fromGrip = finish(
+                sampler, frame: frame, candidate: first, grip: grip, palm: palm, maxS: maxS, recenterRun: false,
+                buffer: &buffer, offsets: &offsets)
+        {
+            if fromGrip.support >= Self.cleanSupport { return fromGrip }
+            results.append(fromGrip)
+            gripWidth = fromGrip.width
+        }
+        for origin in snapCandidates(sampler, grip: grip, guess: guess, palm: palm) {
+            if let c = fan(
+                sampler, origin: origin, grip: grip, guess: guess, halfWidth: halfWidth, palm: palm,
+                buffer: &buffer, offsets: &offsets)
+            {
+                candidates.append(c)
+            }
+        }
+        candidates.sort { $0.isBetter(than: $1) }
+        for candidate in candidates.prefix(4) {
+            if let result = finish(
+                sampler, frame: frame, candidate: candidate, grip: grip, palm: palm, maxS: maxS, recenterRun: true,
+                buffer: &buffer, offsets: &offsets)
+            {
+                results.append(result)
+            }
+        }
+        // Start from the grip's own result (else the best-supported one). Another well-supported result replaces
+        // it when its pen-wide body extends past the current tip: the current one stopped short (an oblique axis
+        // from a grip point beside the pen). An ink line continuing from the tip is thin and cannot do that.
+        func reach(_ p: Vec2) -> Double { (p - grip).dot(guess) }
+        var best = results.first { $0.support >= Self.minSupport } ?? results.max { $0.support < $1.support }
+        // With a clean grip result, its width also rules out other structures (an older ink line near the grip).
+        for r in results where r.support >= Self.minSupport && r.width >= 0.7 * (gripWidth ?? 0) {
+            guard let current = best else { break }
+            if reach(r.bodyEnd) > reach(frame.toPixels(current.estimate.position)) + 3 { best = r }
+        }
+        return best
+    }
+
+    /// The best coarse ray from one origin.
+    private struct Candidate {
+        var origin: Origin
+        var angle: Double
+        var run: Run
+        /// Projection of the run's wide reach onto the direction guess, measured from the grip.
+        var reach: Double
+
+        func isBetter(than other: Candidate) -> Bool {
+            if abs(reach - other.reach) > 2 { return reach > other.reach }
+            return run.score > other.run.score
+        }
+    }
+
+    private func fan(
+        _ sampler: RGBSampler, origin: Origin, grip: Vec2, guess: Vec2, halfWidth: Double, palm: Double,
+        buffer: inout [Float], offsets: inout [Int]
+    ) -> Candidate? {
+        let maxS = Self.roiRadius * palm
+        let guessAngle = atan2(guess.y, guess.x)
+        let coarseStep = 2.0 * Double.pi / 180
+        let snapped = origin.strength != nil
+        let maxMiss = Self.snapMaxMiss * palm
+        let width = snapped ? min(halfWidth, Self.snapFanHalfWidth) : halfWidth
+        let count = Int((width / coarseStep).rounded())
+        var best: Candidate?
         for k in -count...count {
             let delta = Double(k) * coarseStep
             let angle = guessAngle + delta
+            let dir = Vec2(cos(angle), sin(angle))
+            // A line from a snapped origin must still pass near the grip.
+            if snapped && abs((grip - origin.point).cross(dir)) > maxMiss { continue }
             guard
                 var run = scanRay(
-                    sampler, grip: grip, angle: angle, maxS: maxS, palm: palm, buffer: &buffer,
+                    sampler, grip: origin.point, angle: angle, maxS: maxS, palm: palm, buffer: &buffer,
                     offsets: &offsets)
             else { continue }
             let t = delta / halfWidth
             run.score *= 1 - 0.15 * t * t
-            if best == nil || run.isBetter(than: best!.run) { best = (angle, run) }
+            let candidate = Candidate(
+                origin: origin, angle: angle, run: run, reach: (origin.point + dir * run.reach - grip).dot(guess))
+            if best.map({ candidate.isBetter(than: $0) }) ?? true { best = candidate }
         }
-        guard var best else { return nil }
-        // Fine angular refinement.
+        return best
+    }
+
+    /// Fine angle, centerline fit and tip location for one coarse candidate.
+    private func finish(
+        _ sampler: RGBSampler, frame: FrameInput, candidate: Candidate, grip: Vec2, palm: Double, maxS: Double,
+        recenterRun: Bool, buffer: inout [Float], offsets: inout [Int]
+    ) -> Result? {
+        var best = candidate
+        let origin = candidate.origin.point
         let fineStep = 0.5 * Double.pi / 180
-        let center = best.angle
         for k in -4...4 where k != 0 {
-            let angle = center + Double(k) * fineStep
+            let angle = candidate.angle + Double(k) * fineStep
             guard
                 let run = scanRay(
-                    sampler, grip: grip, angle: angle, maxS: maxS, palm: palm, buffer: &buffer,
-                    offsets: &offsets)
+                    sampler, grip: origin, angle: angle, maxS: maxS, palm: palm, buffer: &buffer, offsets: &offsets)
             else { continue }
-            if run.isBetter(than: best.run) { best = (angle, run) }
+            if run.isBetter(than: best.run) {
+                best.angle = angle
+                best.run = run
+            }
         }
         guard best.run.end - best.run.start >= Self.minLength * palm else { return nil }
-        let dir = Vec2(cos(best.angle), sin(best.angle))
-        var line = PenLine(origin: grip, direction: dir)
+        var dir = Vec2(cos(best.angle), sin(best.angle))
+        var lineOrigin = origin
+        let fitFrom = max(best.run.start, 0.1 * palm)
+        var fitTo = best.run.end - 4
+        var approximateEnd = best.run.end
+        // Re-center on the pen halfway along the run and fan again from there: a ray from an origin beside the
+        // pen axis crosses the pen obliquely, while rays from a point on the pen only reach the tip when aligned.
+        if recenterRun,
+            let recentered = recenter(
+                sampler, origin: origin, angle: best.angle, run: best.run, palm: palm,
+                maxS: maxS, buffer: &buffer, offsets: &offsets)
+        {
+            dir = Vec2(cos(recentered.angle), sin(recentered.angle))
+            // Keep distances measured from (the projection of) the original origin.
+            let along = (recentered.origin - origin).dot(dir)
+            lineOrigin = recentered.origin - dir * along
+            approximateEnd = along + recentered.run.end
+            fitTo = approximateEnd - 4
+        }
+        var line = PenLine(origin: lineOrigin, direction: dir)
         var width = best.run.offset * 2 - 3
+        let maxHalfWidth = max(best.run.offset + 2, 8)
         if let fit = PenGeometry.fitCenterline(
-            sampler, line: line, from: max(best.run.start, 0.1 * palm), to: best.run.end - 4,
-            maxHalfWidth: max(best.run.offset + 2, 8))
+            sampler, line: line, from: fitFrom, to: fitTo, maxHalfWidth: maxHalfWidth)
         {
             line = fit.line
             width = fit.width
         }
         guard
             let end = PenGeometry.locateTip(
-                sampler, line: line, interiorFrom: max(best.run.start, 0.1 * palm), approximateEnd: best.run.end,
-                width: width)
+                sampler, line: line, interiorFrom: fitFrom, approximateEnd: approximateEnd, width: width)
         else { return nil }
         let tip = end.point
         let length = tip.distance(to: grip)
-        guard length >= Self.minLength * palm, tip.x >= 0, tip.y >= 0, tip.x <= frame.image.size.x,
-            tip.y <= frame.image.size.y
+        let size = frame.image.size
+        guard length >= Self.minLength * palm, tip.x >= 0, tip.y >= 0, tip.x <= size.x, tip.y <= size.y
         else { return nil }
         let lengthFactor = min(1, (best.run.end - best.run.start) / (0.35 * palm))
         let contrastFactor = min(1, best.run.meanResponse / 30)
-        let confidence = min(max(0.35 + 0.65 * lengthFactor * contrastFactor, 0), 1)
+        var confidence = 0.35 + 0.65 * lengthFactor * contrastFactor
+        // A weak snapped crossing is less trustworthy than a pen leaving the grip itself.
+        if let strength = best.origin.strength { confidence *= 0.6 + 0.4 * min(1, Double(strength) / 30) }
+        // An axis the image only partly supports (oblique to the pen) is less trustworthy.
+        let support = Self.lineSupport(sampler, line: line, grip: grip, tip: tip, width: width, palm: palm)
+        confidence *= 0.4 + 0.6 * support
+        // Tips at the frame edge may be cut off.
+        let edgeDistance = min(tip.x, tip.y, size.x - tip.x, size.y - tip.y)
+        if edgeDistance < Self.edgeMargin { confidence *= 0.5 + 0.5 * max(0, edgeDistance) / Self.edgeMargin }
         let estimate = PenTipEstimate(
-            position: frame.toNormalized(tip), confidence: confidence, source: .imageTrace,
-            axis: (grip - tip).normalized)
-        return Result(estimate: estimate, length: length, width: width)
+            position: frame.toNormalized(tip), confidence: min(max(confidence, 0), 1), source: .imageTrace,
+            axis: -line.direction)
+        return Result(estimate: estimate, length: length, width: width, support: support, bodyEnd: end.bodyEnd)
+    }
+
+    /// Fraction of stations from 0.1 palm past the grip to 3 px before the tip where a bar of the pen's width
+    /// sits on `line` (±0.75 px): an axis through an off-pen grip point crosses the pen obliquely and scores low.
+    static func lineSupport(
+        _ sampler: RGBSampler, line: PenLine, grip: Vec2, tip: Vec2, width: Double, palm: Double
+    ) -> Double {
+        let start = (grip - line.origin).dot(line.direction) + 0.1 * palm
+        let end = (tip - line.origin).dot(line.direction) - 3
+        guard end > start + 3 else { return 0 }
+        let offset = min(max(width / 2 + 2.5, 3.5), 11)
+        let normal = line.normal
+        var hits = 0
+        var total = 0
+        var s = start
+        while s <= end {
+            total += 1
+            for lat in [-0.75, 0, 0.75] {
+                let p = line.point(s, lateral: lat)
+                guard sampler.contains(p, margin: offset + 2) else { continue }
+                if barResponse(sampler, center: sampler.sample(p), at: p, normal: normal, offset: offset)
+                    >= responseFloor
+                {
+                    hits += 1
+                    break
+                }
+            }
+            s += 1.5
+        }
+        return Double(hits) / Double(max(total, 1))
+    }
+
+    /// The pen's center across the coarse ray halfway along its run, and the best ray from there (±20°).
+    private func recenter(
+        _ sampler: RGBSampler, origin: Vec2, angle: Double, run: Run, palm: Double, maxS: Double,
+        buffer: inout [Float], offsets: inout [Int]
+    ) -> (origin: Vec2, angle: Double, run: Run)? {
+        let dir = Vec2(cos(angle), sin(angle))
+        let normal = dir.perpendicular
+        let mid = origin + dir * (0.5 * (run.start + run.reach))
+        var bestT = 0
+        var bestV: Float = -1
+        for t in -10...10 {
+            let p = mid + normal * Double(t)
+            guard sampler.contains(p, margin: 12) else { continue }
+            let c = sampler.sample(p)
+            let v = barResponse(sampler, center: c, at: p, normal: normal, offset: run.offset)
+            // Prefer the current line on ties (a wide pen's response plateau).
+            let score = v * (1 - 0.01 * Float(abs(t)))
+            if score > bestV {
+                bestV = score
+                bestT = t
+            }
+        }
+        guard bestV >= Self.responseFloor else { return nil }
+        let center = mid + normal * Double(bestT)
+        var best: (angle: Double, run: Run)?
+        for k in -20...20 {
+            let a = angle + Double(k) * Double.pi / 180
+            guard
+                let r = scanRay(
+                    sampler, grip: center, angle: a, maxS: maxS, palm: palm, buffer: &buffer, offsets: &offsets)
+            else { continue }
+            if best.map({ r.isBetter(than: $0.run) }) ?? true { best = (a, r) }
+        }
+        guard var found = best, found.run.start <= Self.rayStep, found.run.end >= 4 else { return nil }
+        for k in [-0.5, 0.5] {
+            let a = found.angle + k * Double.pi / 180
+            if let r = scanRay(
+                sampler, grip: center, angle: a, maxS: maxS, palm: palm, buffer: &buffer, offsets: &offsets),
+                r.isBetter(than: found.run)
+            {
+                found = (a, r)
+            }
+        }
+        return (center, found.angle, found.run)
+    }
+
+    /// Points where a bar (pen-like structure) crosses perpendicular profiles a short way out from the grip along
+    /// the direction guess, strongest first: the grip snapped onto the pen.
+    private func snapCandidates(_ sampler: RGBSampler, grip: Vec2, guess: Vec2, palm: Double) -> [Origin] {
+        let normal = guess.perpendicular
+        let reach = Self.snapLateral * palm
+        let count = Int(reach.rounded())
+        var candidates: [Origin] = []
+        var profile = [Float](repeating: 0, count: 2 * count + 1)
+        for station in Self.snapStations {
+            let center = grip + guess * (station * palm)
+            for j in 0..<profile.count {
+                let p = center + normal * Double(j - count)
+                guard sampler.contains(p, margin: 12) else {
+                    profile[j] = 0
+                    continue
+                }
+                let c = sampler.sample(p)
+                var v: Float = 0
+                for o in Self.sideOffsets {
+                    v = max(v, barResponse(sampler, center: c, at: p, normal: normal, offset: o))
+                }
+                profile[j] = v
+            }
+            // Local maxima (non-maximum suppression over ±5 px), two strongest per station.
+            var peaks: [(Int, Float)] = []
+            for j in profile.indices where profile[j] >= Self.responseFloor {
+                let lo = max(0, j - 5)
+                let hi = min(profile.count - 1, j + 5)
+                var isPeak = true
+                for k in lo...hi where profile[k] > profile[j] || (profile[k] == profile[j] && k < j) {
+                    isPeak = false
+                    break
+                }
+                if isPeak { peaks.append((j, profile[j])) }
+            }
+            peaks.sort { $0.1 > $1.1 }
+            for (j, v) in peaks.prefix(2) {
+                candidates.append(Origin(point: center + normal * Double(j - count), strength: v))
+            }
+        }
+        return candidates
     }
 
     /// Samples the bar response along one ray and returns its best run, or nil when it has none.
@@ -211,14 +486,18 @@ public struct PenTraceDetector {
             var lastWide = -1
             var gap = 0
             var score = 0.0
+            var wideScore = 0.0
             var sum = 0.0
             var samples = 0
-            var offsetVotes = [0, 0, 0]
+            var offsetVotes = SIMD3<Int>(0, 0, 0)
             while j < n {
                 if buffer[j] >= Self.responseFloor {
                     gap = 0
                     last = j
-                    if offsets[j] > 0 { lastWide = j }
+                    if offsets[j] > 0 {
+                        lastWide = j
+                        wideScore += Double(min(buffer[j], Self.responseCap))
+                    }
                     score += Double(min(buffer[j], Self.responseCap))
                     sum += Double(buffer[j])
                     samples += 1
@@ -229,13 +508,15 @@ public struct PenTraceDetector {
                 }
                 j += 1
             }
-            let vote = offsetVotes.indices.max { offsetVotes[$0] < offsetVotes[$1] } ?? 0
+            let vote =
+                offsetVotes[0] >= max(offsetVotes[1], offsetVotes[2]) ? 0 : (offsetVotes[1] >= offsetVotes[2] ? 1 : 2)
             // Reach of a wide pen ends where it turns thin (an ink line running on from the tip adds no reach).
-            let reachIndex = vote > 0 && lastWide >= 0 ? lastWide : last
+            let wideCount = offsetVotes[1] + offsetVotes[2]
+            let reachIndex = lastWide >= 0 && wideCount >= max(4, samples / 4) ? lastWide : last
             let run = Run(
                 start: Double(i) * Self.rayStep, end: Double(last) * Self.rayStep, score: score * Self.rayStep,
                 meanResponse: sum / Double(max(samples, 1)), offset: Self.sideOffsets[vote],
-                reach: Double(reachIndex) * Self.rayStep)
+                reach: Double(reachIndex) * Self.rayStep, wideScore: wideScore * Self.rayStep)
             if best == nil || run.score > best!.score { best = run }
             i = j + 1
         }
@@ -340,7 +621,7 @@ enum PenGeometry {
     /// background, so a shadow on one side does not shift the center much. Returns the refit line (same
     /// orientation, origin moved onto the centerline) and the median width.
     static func fitCenterline(
-        _ sampler: RGBSampler, line: PenLine, from: Double, to: Double, maxHalfWidth: Double
+        _ sampler: RGBSampler, line: PenLine, from: Double, to: Double, maxHalfWidth: Double, search: Int = 3
     ) -> (line: PenLine, width: Double)? {
         guard to - from > 6 else { return nil }
         let reach = Double(Int(min(maxHalfWidth + 4, 16)))
@@ -354,7 +635,7 @@ enum PenGeometry {
             for j in 0..<lateralCount {
                 profile[j] = sampler.sample(line.point(s, lateral: Double(j) - reach))
             }
-            let m = measureProfile(profile, mid: Int(reach), offset: sideOffset)
+            let m = measureProfile(profile, mid: Int(reach), offset: sideOffset, search: search)
             measured.append(m.map { (s, $0.center - reach, $0.width, $0.contrast) })
             s += stationStep
         }
@@ -410,7 +691,9 @@ enum PenGeometry {
     }
 
     /// Center (index units) and width of the bar around `mid` in a perpendicular color profile.
-    private static func measureProfile(_ profile: [SIMD3<Float>], mid approximateMid: Int, offset o: Int) -> (
+    private static func measureProfile(
+        _ profile: [SIMD3<Float>], mid approximateMid: Int, offset o: Int, search: Int
+    ) -> (
         center: Double, width: Double, contrast: Double
     )? {
         let n = profile.count
@@ -418,8 +701,8 @@ enum PenGeometry {
         guard n > 2 * o + 2 else { return nil }
         var mid = approximateMid
         var bestScore: Float = -1
-        let lower = max(o, approximateMid - 3)
-        let upper = min(n - o - 1, approximateMid + 3)
+        let lower = max(o, approximateMid - search)
+        let upper = min(n - o - 1, approximateMid + search)
         guard lower <= upper else { return nil }
         for j in lower...upper {
             var v = min(colorDistance(profile[j], profile[j - o]), colorDistance(profile[j], profile[j + o]))
@@ -482,7 +765,7 @@ enum PenGeometry {
     static func locateTip(
         _ sampler: RGBSampler, line: PenLine, interiorFrom: Double, approximateEnd: Double, width: Double,
         maxNibFraction: Double = 0.12, nibFrom: Double? = nil
-    ) -> (point: Vec2, distance: Double, contrast: Double)? {
+    ) -> (point: Vec2, distance: Double, contrast: Double, bodyEnd: Vec2)? {
         let step = 0.5
         let lo = max(interiorFrom, 0)
         let hi = approximateEnd + 24
@@ -644,6 +927,6 @@ enum PenGeometry {
         }
         let s = lo + tipIndex * step
         let latIndex = max(0, min(valid - 1, Int(tipIndex) - 1))
-        return (line.point(s, lateral: bestLat[latIndex]), s, Double(response[latIndex]))
+        return (line.point(s, lateral: bestLat[latIndex]), s, Double(response[latIndex]), line.point(bodyEndS))
     }
 }
