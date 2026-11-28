@@ -97,6 +97,8 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
     private var frameRatePolicy: FrameRatePolicy
     private var activeDevice: AVCaptureDevice?
     /// Capture queue only.
+    /// Set (under `lock`) on stop / camera change; the capture queue then restarts its fps statistics.
+    private var rateStatsStale = false
     private var lastPTS: Double?
     private var cameraFPS = 0.0
     private var framesSinceRateCheck = 0
@@ -163,7 +165,13 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
             let action = Self.startAction(
                 running: lock.withLock { wantsRunning }, activeCameraID: activeCameraID, requestedID: device.uniqueID)
             if action == .none { return }
-            if action == .reconfigure { session.stopRunning() }
+            if action == .reconfigure {
+                session.stopRunning()
+                lock.withLock {
+                    activeDevice = nil
+                    rateStatsStale = true
+                }
+            }
             session.beginConfiguration()
             do {
                 try configureSession(with: device)
@@ -207,8 +215,10 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         let policy = lock.withLock { frameRatePolicy }
         let ranges = device.activeFormat.videoSupportedFrameRateRanges.map { $0.minFrameRate...$0.maxFrameRate }
         let target = FrameRatePolicy.targetFPS(for: policy, supported: ranges)
+        lock.withLock { activeDevice = device }
         guard (try? device.lockForConfiguration()) != nil else { return }
         defer { device.unlockForConfiguration() }
+        if #available(macOS 15, *), device.isAutoVideoFrameRateEnabled { device.isAutoVideoFrameRateEnabled = false }
         if let target {
             let duration = CMTime(value: Int64((600 / target).rounded()), timescale: 600)
             device.activeVideoMaxFrameDuration = duration
@@ -217,7 +227,6 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
             device.activeVideoMaxFrameDuration = .invalid
             device.activeVideoMinFrameDuration = .invalid
         }
-        lock.withLock { activeDevice = device }
     }
 
     /// Capture queue: re-applies the locked duration if the device reset it.
@@ -278,7 +287,10 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         sessionQueue.async { [self] in
             lock.withLock { wantsRunning = false }
             activeCameraID = nil
-            lock.withLock { activeDevice = nil }
+            lock.withLock {
+                activeDevice = nil
+                rateStatsStale = true
+            }
             session.stopRunning()
         }
     }
@@ -290,6 +302,12 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let time = CMTimeGetSeconds(pts)
+        if lock.withLock({ () -> Bool in
+            defer { rateStatsStale = false }; return rateStatsStale
+        }) {
+            lastPTS = nil
+            cameraFPS = 0
+        }
         if let last = lastPTS, time > last {
             cameraFPS = FrameRatePolicy.rolling(previous: cameraFPS, instant: 1 / (time - last))
         }
