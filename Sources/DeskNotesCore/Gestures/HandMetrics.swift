@@ -79,12 +79,23 @@ public enum HandMetrics {
         return ratio.isFinite ? ratio : nil
     }
 
-    /// Stable reference point of the hand in pixel space: the wrist, else the centroid of the reported joints.
+    /// Stable reference point of the hand in pixel space: the confidence-weighted centroid of every reported joint.
+    ///
+    /// Weighting (instead of a confidence cut-off or a wrist-first rule) keeps the anchor continuous while joint
+    /// confidences hover around a threshold: a real Desk View wrist sits at ~0.3 confidence, extrapolated off the
+    /// frame edge, and switching between it and another reference would make the anchor jump.
     public static func anchor(_ hand: HandObservation, imageSize: Vec2) -> Vec2? {
-        if let wrist = pixel(.wrist, hand, imageSize) { return wrist }
-        let pts = HandJoint.allCases.compactMap { pixel($0, hand, imageSize) }
-        guard !pts.isEmpty else { return nil }
-        return pts.reduce(Vec2.zero, +) / Double(pts.count)
+        var sum = Vec2.zero
+        var weight = 0.0
+        for name in HandJoint.allCases {
+            guard let joint = hand.joints[name] else { continue }
+            let w = Double(joint.confidence)
+            guard w > 0, joint.location.x.isFinite, joint.location.y.isFinite else { continue }
+            sum += joint.location * imageSize * w
+            weight += w
+        }
+        guard weight > 1e-6 else { return nil }
+        return sum / weight
     }
 
     /// Angle (radians) a phalanx may deviate from the metacarpal direction and still count as straight: covers

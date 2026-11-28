@@ -26,6 +26,11 @@ public struct PenTipDetector: PenTipDetecting {
         public var markerColor: (r: UInt8, g: UInt8, b: UInt8) = (230, 40, 60)
         /// Marker hue tolerance as a fraction of the 120° between primaries (0.12 = ±14.4°).
         public var markerTolerance: Double = 0.12
+        /// Pixel-space direction the tip usually points from the grip. Desk View frames put the writer at the
+        /// bottom, so pens point up (away from the user); nil = any orientation.
+        public var directionPrior: Vec2? = Vec2(0, -1)
+        /// Whether the traced pen must emerge from skin (the fingers).
+        public var requireSkinExit = true
 
         /// Default parameters.
         public init() {}
@@ -45,7 +50,7 @@ public struct PenTipDetector: PenTipDetecting {
         let t = frame.timestamp
         let index = handIndex.flatMap { $0 >= 0 && $0 < frame.hands.count ? $0 : nil }
         let hand = index.map { frame.hands[$0] }
-        let palm = hand.flatMap { HandMetrics.palmSize($0, imageSize: size) }
+        let palm = hand.flatMap { PenGeometry.handScale($0, imageSize: size) }
         let predicted = prediction(at: t)
 
         if parameters.mode == .colorMarker {
@@ -69,6 +74,8 @@ public struct PenTipDetector: PenTipDetecting {
         let priorEstimate = predicted.map {
             PenTipEstimate(position: frame.toNormalized($0), confidence: 1, source: .imageTrace)
         }
+        let tracer = PenTraceDetector(
+            directionPrior: parameters.directionPrior, requireSkinExit: parameters.requireSkinExit)
         var traced = tracer.traceDetailed(frame, hand: hand, prior: priorEstimate)
         if let predicted, traced.map({ !supported($0, predicted: predicted, frame: frame, palm: palm) }) ?? true {
             // No result, or a jump without strong support: retry without the prior and keep the result only if
@@ -109,12 +116,13 @@ public struct PenTipDetector: PenTipDetecting {
     static let maxPredictionAge = 0.25
     /// A tip farther than this from the prediction (palm sizes) needs strong image support.
     static let maxJumpPalms = 0.5
+    /// With skin-exit tracing, the largest accepted jump from the prediction (palm sizes).
+    static let maxSkinJumpPalms = 0.2
     /// Trace confidence counted as strong image support.
     static let strongSupport = 0.75
     /// Default extrapolated length (palm sizes) when no trace has been seen.
     static let defaultLengthPalms = 0.9
 
-    private let tracer = PenTraceDetector()
     private var history: [(position: Vec2, time: TimeInterval)] = []
     private var lengths: [Double] = []
     private var angleOffsets: [Double] = []
@@ -142,6 +150,9 @@ public struct PenTipDetector: PenTipDetecting {
 
     private func supported(_ r: PenTraceDetector.Result, predicted: Vec2, frame: FrameInput, palm: Double) -> Bool {
         let jump = frame.toPixels(r.estimate.position).distance(to: predicted)
+        // Real Desk View frames (skin-exit tracing) are full of strong pen-like structures (shadow streaks,
+        // finger creases, a fit that caught only part of the pen): image support never excuses a big jump there.
+        if parameters.requireSkinExit { return jump <= Self.maxSkinJumpPalms * palm }
         return jump <= Self.maxJumpPalms * palm || r.estimate.confidence >= Self.strongSupport
     }
 

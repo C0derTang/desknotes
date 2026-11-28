@@ -4,7 +4,7 @@ import Foundation
 /// Deterministic software renderer for synthetic Desk View frames.
 ///
 /// Layer order: desk → ink → shadows (pen + hands, multiplied onto the desk) → hands → pen (optionally
-/// motion-blurred) → optical Gaussian blur → ambient + sensor noise. All geometry is in pixel space with pixel centers at integer + 0.5. Identical specs give
+/// motion-blurred) → index finger again when `penUnderIndexFinger` → optical Gaussian blur → ambient + sensor noise. All geometry is in pixel space with pixel centers at integer + 0.5. Identical specs give
 /// bit-identical output.
 public enum SceneRenderer {
     /// Renders `spec` and returns the image with its ground truth.
@@ -48,7 +48,8 @@ public enum SceneRenderer {
             for i in 1..<stations.count where stations[i] > stations[i - 1] {
                 mask.addCapsule(
                     shadow(at: stations[i - 1]), shadow(at: stations[i]), ra: radii[i - 1], rb: radii[i],
-                    softA: penumbra(height(at: stations[i - 1]) * k), softB: penumbra(height(at: stations[i]) * k))
+                    softA: penumbra(height(at: stations[i - 1]) * k, light),
+                    softB: penumbra(height(at: stations[i]) * k, light))
             }
             trueTipShadow = (geo.tip + shadowDir * (tipHeight * k)) / imageSize
         }
@@ -60,7 +61,7 @@ public enum SceneRenderer {
             var handHeight = spec.handHeightMM
             if case .penGrip = placement.pose { handHeight += max(spec.pen?.height ?? 0, 0) }
             let offset = shadowDir * (max(handHeight, 0) * k)
-            let soft = penumbra(max(handHeight, 0) * k) + 0.5
+            let soft = penumbra(max(handHeight, 0) * k, light) + 0.5
             let shapes = HandShapes(landmarks: landmarks, scale: placement.scale)
             for c in shapes.capsules {
                 mask.addCapsule(c.a + offset, c.b + offset, ra: c.ra, rb: c.rb, softA: soft, softB: soft)
@@ -83,6 +84,18 @@ public enum SceneRenderer {
         // Pen on top of everything, smeared over `penMotion` when the pen moved during the exposure.
         if let pen = spec.pen {
             PenPainter.paint(pen, motion: spec.penMotion, imageSize: imageSize, into: canvas)
+            // Real writing grips: the index fingertip lies over the pen.
+            if spec.penUnderIndexFinger {
+                let over = CoverageLayer(width: width, height: height, withShade: true)
+                for (placement, landmarks) in zip(spec.hands, handLandmarks) {
+                    guard case .penGrip = placement.pose else { continue }
+                    let shapes = HandShapes(landmarks: landmarks, scale: placement.scale)
+                    for c in shapes.capsules where c.finger == .index {
+                        over.addCapsule(c.a, c.b, ra: c.ra, rb: c.rb, softA: 0.5, softB: 0.5, shade: c.shade)
+                    }
+                }
+                over.blend(into: canvas, color: skinColor, alpha: 1)
+            }
         }
 
         // Optics: soft focus before sensor noise.
@@ -102,7 +115,9 @@ public enum SceneRenderer {
     static let skinColor: (Float, Float, Float) = (168, 120, 96)
 
     /// Edge half-width of a shadow whose caster is `offsetPixels` above the desk (penumbra grows with height).
-    static func penumbra(_ offsetPixels: Double) -> Double { 0.5 + 0.08 * offsetPixels }
+    static func penumbra(_ offsetPixels: Double, _ light: LightSpec) -> Double {
+        0.5 + light.penumbraPerPixel * offsetPixels
+    }
 }
 
 // MARK: - Buffers
@@ -507,6 +522,8 @@ struct HandShapes {
         var ra: Double
         var rb: Double
         var shade: Double
+        /// The finger this capsule belongs to (nil = palm, wrist, forearm).
+        var finger: Finger? = nil
     }
 
     static let palmShade = 0.96
@@ -517,8 +534,8 @@ struct HandShapes {
 
     init(landmarks lm: [HandJoint: Vec2], scale: Double) {
         func p(_ j: HandJoint) -> Vec2 { lm[j]! }
-        func bone(_ a: HandJoint, _ b: HandJoint, _ ra: Double, _ rb: Double, shade: Double = 1) {
-            capsules.append(Capsule(a: p(a), b: p(b), ra: ra * scale, rb: rb * scale, shade: shade))
+        func bone(_ a: HandJoint, _ b: HandJoint, _ ra: Double, _ rb: Double, shade: Double = 1, finger: Finger? = nil) {
+            capsules.append(Capsule(a: p(a), b: p(b), ra: ra * scale, rb: rb * scale, shade: shade, finger: finger))
         }
         let wrist = p(.wrist)
         let forward = (p(.middleMCP) - wrist).normalized
@@ -536,9 +553,9 @@ struct HandShapes {
         let radii: [(Finger, Double)] = [(.index, 0.047), (.middle, 0.049), (.ring, 0.045), (.little, 0.038)]
         for (finger, r) in radii {
             let j = finger.joints
-            bone(j[0], j[1], r, r * 0.93)
-            bone(j[1], j[2], r * 0.93, r * 0.85)
-            bone(j[2], j[3], r * 0.85, r * 0.72)
+            bone(j[0], j[1], r, r * 0.93, finger: finger)
+            bone(j[1], j[2], r * 0.93, r * 0.85, finger: finger)
+            bone(j[2], j[3], r * 0.85, r * 0.72, finger: finger)
         }
         palm = [
             wrist - side * (0.14 * scale), wrist + side * (0.15 * scale), p(.thumbCMC), p(.indexMCP),
@@ -572,7 +589,7 @@ struct PenGeometry {
         end = grip + axis * tail
         radius = max(pen.bodyWidth / 2, 0.5)
         apexRadius = min(1.2, radius)
-        coneLength = min(max(0.08 * length, 2 * apexRadius + 1), length)
+        coneLength = min(max(pen.nibLength ?? 0.08 * length, 2 * apexRadius + 1), length)
     }
 }
 
@@ -731,6 +748,8 @@ enum DeskPainter {
             paintPaper(canvas)
         case .wood(let seed):
             paintWood(canvas, seed: seed)
+        case .linedPaper(let seed):
+            paintLinedPaper(canvas, seed: seed)
         }
     }
 
@@ -753,6 +772,55 @@ enum DeskPainter {
                 rgb[j] = 236 * f
                 rgb[j + 1] = 234 * f
                 rgb[j + 2] = 227 * f
+            }
+        }
+    }
+
+    /// Lined notebook paper: pinkish-gray base with a soft vignette, faint gray-blue ruled lines (~3.6 px, 7 % darker)
+    /// every 24–27 px tilted by up to ±2°, and a red margin line 140–200 px from the left edge.
+    private static func paintLinedPaper(_ canvas: FloatCanvas, seed: UInt64) {
+        var rng = SeededRandom(seed: SeededRandom.mix(seed &+ 0x51A3))
+        let pitch = 24 + rng.nextUnit() * 3
+        let tilt = (rng.nextUnit() * 2 - 1) * 2 * Double.pi / 180
+        let phase = rng.nextUnit() * pitch
+        let margin = 140 + rng.nextUnit() * 60
+        let w = canvas.width
+        let h = canvas.height
+        let cx = Double(w) / 2
+        let cy = Double(h) / 2
+        let slope = tan(tilt)
+        let rgb = canvas.rgb
+        for y in 0..<h {
+            let ny = (Double(y) + 0.5 - cy) / cy
+            for x in 0..<w {
+                let px = Double(x) + 0.5
+                let nx = (px - cx) / cx
+                let f = Float(1 - 0.08 * (nx * nx + ny * ny))
+                var r: Float = 212 * f
+                var g: Float = 202 * f
+                var b: Float = 205 * f
+                // Distance to the nearest ruled line (lines run along x, tilted).
+                let v = Double(y) + 0.5 - slope * (px - cx) - phase
+                var d = v.truncatingRemainder(dividingBy: pitch)
+                if d < 0 { d += pitch }
+                d = min(d, pitch - d)
+                let line = Float(max(0, min(1, 1.8 - d)))
+                if line > 0 {
+                    let k = 1 - 0.07 * line
+                    r *= k * 0.97
+                    g *= k
+                    b *= k * 1.02
+                }
+                let m = Float(max(0, min(1, 1.3 - abs(px - margin))))
+                if m > 0 {
+                    r += (200 * f - r) * m
+                    g += (120 * f - g) * m
+                    b += (125 * f - b) * m
+                }
+                let j = (y * w + x) * 3
+                rgb[j] = r
+                rgb[j + 1] = g
+                rgb[j + 2] = b
             }
         }
     }

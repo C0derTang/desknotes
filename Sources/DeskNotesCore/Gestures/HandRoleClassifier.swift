@@ -1,6 +1,7 @@
 import Foundation
 
-/// Classifies each hand as pen grip / pointing / idle from landmark geometry, with per-hand temporal hysteresis.
+/// Classifies each hand as pen grip / pointing / idle from landmark geometry (pen grips also from image evidence,
+/// see `PenGripClassifier`), with per-hand temporal hysteresis.
 public struct HandRoleClassifier: HandRoleClassifying {
     /// Thresholds (hand-relative, see `HandMetrics`) and hysteresis length.
     public struct Parameters: Sendable {
@@ -8,19 +9,17 @@ public struct HandRoleClassifier: HandRoleClassifying {
         public var extendedThreshold: Double = 0.7
         /// Finger extension at or below which a finger counts as curled. Between the two = ambiguous (→ idle).
         public var curledThreshold: Double = 0.45
-        /// Pen grip: thumbTip–indexTip distance / palm size must be below this.
-        public var maxPenPinchRatio: Double = 0.45
-        /// Pen grip: index extension must be below this ("not fully extended").
-        public var maxPenIndexExtension: Double = 0.95
-        /// Pen grip: index extension must be at least this (rules out a fist, whose thumb also covers the index).
-        public var minPenIndexExtension: Double = 0.1
+        /// Pen-grip decision (landmark pinch, or image evidence of a pen leaving the fingers).
+        public var penGrip = PenGripClassifier.Parameters()
         /// Consecutive frames a new role must be observed before a hand switches to it.
         public var framesToSwitch: Int = 3
         /// Consecutive frames needed to switch *into* `penGrip` (fast, so writing hands stop navigation at once).
         public var framesToEnterPenGrip: Int = 1
+        /// Consecutive frames of image evidence (`PenGripClassifier.imageGrip`) needed before it counts.
+        public var framesToConfirmImageGrip: Int = 2
         /// Frames an unmatched track is kept alive, so a hand lost by Vision for a moment keeps its role.
         public var maxMissedFrames: Int = 5
-        /// Max wrist travel between frames (in palm sizes) for two observations to be the same hand.
+        /// Max anchor travel between frames (in palm sizes) for two observations to be the same hand.
         public var maxTrackJump: Double = 1.5
         /// Palm size assumed when it cannot be measured (pixels).
         public var fallbackPalmSize: Double = 80
@@ -39,6 +38,9 @@ public struct HandRoleClassifier: HandRoleClassifying {
         var candidate: HandRole
         var candidateCount: Int
         var missedFrames = 0
+        var imageGripFrames = 0
+        /// Last frame's image-evidence tip (image space), the search prior for the next frame.
+        var evidenceTip: Vec2?
     }
 
     private var tracks: [Track] = []
@@ -55,7 +57,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
         let anchors = hands.map { HandMetrics.anchor($0, imageSize: imageSize) }
         let palms = hands.map { HandMetrics.palmSize($0, imageSize: imageSize) }
 
-        // Greedy nearest-wrist assignment of current hands to existing tracks.
+        // Greedy nearest-anchor assignment of current hands to existing tracks.
         var pairs: [(hand: Int, track: Int, distance: Double)] = []
         for (h, anchor) in anchors.enumerated() {
             guard let anchor else { continue }
@@ -75,8 +77,10 @@ public struct HandRoleClassifier: HandRoleClassifying {
 
         var newTracks: [Track] = []
         var roles: [HandRole] = []
+        let penGrip = PenGripClassifier(parameters: parameters.penGrip)
         for (h, hand) in hands.enumerated() {
-            let raw = instantaneousRole(hand, imageSize: imageSize)
+            var raw = instantaneousRole(hand, imageSize: imageSize)
+            // Real writing hands often hide the pinch: an idle hand holding a visible pen is a pen grip.
             var track: Track
             if let t = trackForHand[h] {
                 track = tracks[t]
@@ -86,6 +90,15 @@ public struct HandRoleClassifier: HandRoleClassifying {
                 track = Track(anchor: .zero, palmSize: 0, role: seed, candidate: seed, candidateCount: 0)
             }
             track.missedFrames = 0
+            let found = raw == .idle ? penGrip.imageGrip(hand, in: frame, prior: track.evidenceTip) : nil
+            let evidence = found != nil
+            track.evidenceTip = found?.position
+            // Image evidence must hold for `framesToConfirmImageGrip` frames before it makes a hand a pen grip (a
+            // blurred hand edge or shadow can look like a pen for a frame), but keeps an existing pen grip at once.
+            track.imageGripFrames = evidence ? track.imageGripFrames + 1 : 0
+            if evidence && (track.role == .penGrip || track.imageGripFrames >= parameters.framesToConfirmImageGrip) {
+                raw = .penGrip
+            }
             if let anchor = anchors[h] { track.anchor = anchor }
             track.palmSize = palms[h] ?? (track.palmSize > 0 ? track.palmSize : parameters.fallbackPalmSize)
             if raw == track.role {
@@ -126,11 +139,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
         guard let index = HandMetrics.extension(of: .index, in: hand, imageSize: imageSize) else { return .idle }
         let p = parameters
 
-        if let pinch = HandMetrics.pinchRatio(hand, imageSize: imageSize), pinch < p.maxPenPinchRatio,
-            index < p.maxPenIndexExtension, index >= p.minPenIndexExtension
-        {
-            return .penGrip
-        }
+        if PenGripClassifier(parameters: p.penGrip).landmarkGrip(hand, imageSize: imageSize) { return .penGrip }
 
         guard index >= p.extendedThreshold else { return .idle }
         // Curled fingers are often occluded by the back of the hand; a missing finger counts as curled.

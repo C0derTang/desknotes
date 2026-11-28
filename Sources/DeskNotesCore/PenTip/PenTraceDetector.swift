@@ -27,8 +27,16 @@ import Foundation
 ///    floor adapted to the desk texture beyond. A thin structure running on past any plausible nib is an ink line
 ///    leaving the tip, and the tip is placed just past the body end instead.
 public struct PenTraceDetector {
+    /// Pixel-space direction the tip usually points from the grip (nil = any orientation).
+    public var directionPrior: Vec2?
+    /// Whether a pen run must start where the ray leaves skin (the pen emerges from the fingers).
+    public var requireSkinExit: Bool
+
     /// Creates a detector with the default tuning.
-    public init() {}
+    public init(directionPrior: Vec2? = nil, requireSkinExit: Bool = false) {
+        self.directionPrior = directionPrior.map { $0.normalized }
+        self.requireSkinExit = requireSkinExit
+    }
 
     /// Traces the pen held by `hand`. `prior` (e.g. a predicted tip for this frame) narrows the search.
     /// Returns nil when no pen body is found; `handIndex` is left nil (the caller knows it).
@@ -42,6 +50,8 @@ public struct PenTraceDetector {
     static let roiRadius = 1.5
     /// A run must start within this distance of the grip, in palm sizes.
     static let runStartLimit = 0.4
+    /// Run start limit (palm sizes) with a skin-exit requirement.
+    static let skinRunStartLimit = 0.9
     /// Minimum traced length, in palm sizes.
     static let minLength = 0.15
     /// Half-width of the coarse fan (radians) without a prior.
@@ -63,6 +73,11 @@ public struct PenTraceDetector {
     static let snapLateral = 0.25
     /// A line from a snapped origin must pass within this distance of the grip, in palm sizes.
     static let snapMaxMiss = 0.2
+    /// Snapping with a skin-exit requirement: the visible pen starts past the fingers, often farther from the
+    /// (lagging) grip landmarks and off their line, so profiles reach farther out and wider (skin is skipped).
+    static let skinSnapStations: [Double] = [0.12, 0.25, 0.4, 0.55]
+    static let skinSnapLateral = 0.35
+    static let skinSnapMaxMiss = 0.3
     /// Snapping is skipped when the grip's own best run starts within this distance (palm sizes) and reaches at
     /// least `snapTriggerReach` palm sizes.
     static let snapTriggerStart = 0.06
@@ -73,6 +88,16 @@ public struct PenTraceDetector {
     static let minSupport = 0.8
     /// Half-width of the fans from snapped origins (radians).
     static let snapFanHalfWidth = 45.0 * Double.pi / 180
+    /// With a skin-exit requirement, a run must start within this distance (palm sizes) past skin.
+    static let skinExitDistance = 0.08
+    /// With a skin-exit requirement, minimum length (palm sizes) of a run lying on the desk clear of skin.
+    static let minFreeLength = 0.1
+    /// Nib search length past the body end (fraction of the grip distance) for long tapered nibs.
+    static let longNibFraction = 0.3
+    /// Farthest a dark nib may extend the located tip, in palm sizes.
+    static let maxNibExtension = 0.18
+    /// Minimum side offset (palm sizes) of the nib's outside samples.
+    static let nibSideOffset = 0.0
     /// Tips closer than this (px) to the frame edge get reduced confidence.
     static let edgeMargin = 10.0
 
@@ -93,10 +118,15 @@ public struct PenTraceDetector {
 
     func traceDetailed(_ frame: FrameInput, hand: HandObservation, prior: PenTipEstimate?) -> Result? {
         let size = frame.image.size
-        guard let palm = HandMetrics.palmSize(hand, imageSize: size),
+        guard let palm = PenGeometry.handScale(hand, imageSize: size),
             let grip = PenGeometry.gripPoint(hand, imageSize: size)
         else { return nil }
         var guess = PenGeometry.directionGuess(hand, grip: grip, imageSize: size)
+        if let p = directionPrior {
+            // Landmark directions are unreliable on real hands (wrist extrapolated past the frame edge): the
+            // prior weighs twice as much as the hand.
+            guess = guess.map { ($0 + p * 2).length > 1e-6 ? ($0 + p * 2).normalized : p } ?? p
+        }
         var halfWidth = Self.fanHalfWidth
         if let prior {
             let toPrior = frame.toPixels(prior.position) - grip
@@ -109,8 +139,30 @@ public struct PenTraceDetector {
         return frame.image.pixels.withUnsafeBufferPointer { buffer -> Result? in
             guard let base = buffer.baseAddress else { return nil }
             let sampler = RGBSampler(base: base, width: frame.image.width, height: frame.image.height)
-            return trace(sampler, frame: frame, grip: grip, guess: guess, halfWidth: halfWidth, palm: palm)
+            // Skin cannot tell the pen's exit from the fingers on a skin-colored desk (wood): trace as usual there.
+            var tracer = self
+            if requireSkinExit && !Self.deskIsNeutral(sampler) {
+                tracer.requireSkinExit = false
+            }
+            return tracer.trace(sampler, frame: frame, grip: grip, guess: guess, halfWidth: halfWidth, palm: palm)
         }
+    }
+
+    /// Whether the desk is near-neutral (paper, a gray desk), where skin tells the fingers apart: at least 15% of a
+    /// 16 × 12 grid over the frame has channel spread ≤ 12% of the brightest channel + 8 (the hand covers up to
+    /// about half of a real Desk View frame). A tinted desk (wood) is skin-colored and fails.
+    static func deskIsNeutral(_ sampler: RGBSampler) -> Bool {
+        var neutral = 0
+        for j in 0..<12 {
+            for i in 0..<16 {
+                let p = Vec2(
+                    (Double(i) + 0.5) * Double(sampler.width) / 16, (Double(j) + 0.5) * Double(sampler.height) / 12)
+                let c = sampler.sample(p)
+                if c.max() - c.min() <= 0.12 * c.max() + 8 { neutral += 1 }
+            }
+        }
+        if DBG.on { print("NEUTRAL \(neutral)") }
+        return neutral * 100 >= 15 * 192
     }
 
     private struct Run {
@@ -186,6 +238,15 @@ public struct PenTraceDetector {
             }
         }
         candidates.sort { $0.isBetter(than: $1) }
+        if DBG.on {
+            print(
+                "  DBG grip \(grip) guess \(atan2(guess.y, guess.x) * 180 / .pi) clean \(gripRunIsClean) palm \(palm)")
+            for c in candidates.prefix(6) {
+                print(
+                    "  DBG cand origin \(c.origin.point) ang \(c.angle * 180 / .pi) start \(c.run.start) end \(c.run.end) reach \(c.reach) wide \(c.run.wideScore)"
+                )
+            }
+        }
         for candidate in candidates.prefix(4) {
             if let result = finish(
                 sampler, frame: frame, candidate: candidate, grip: grip, palm: palm, maxS: maxS, recenterRun: true,
@@ -202,6 +263,23 @@ public struct PenTraceDetector {
         // With a clean grip result, its width also rules out other structures (an older ink line near the grip).
         // Replacements must be clearly pen-wide (an ink stroke is not).
         let minWidth = max(0.7 * (gripWidth ?? 0), 0.04 * palm, 4.5)
+        if DBG.on {
+            for r in results {
+                print(
+                    "  DBG result tip \(frame.toPixels(r.estimate.position)) conf \(r.estimate.confidence) sup \(r.support) w \(r.width) body \(r.bodyEnd)"
+                )
+            }
+        }
+        if requireSkinExit {
+            // Real pens: the visible part ends at the nib, the farthest well-supported end from the hand.
+            let supported = results.filter { $0.support >= Self.minSupport }
+            if let far = supported.max(by: {
+                reach(frame.toPixels($0.estimate.position)) < reach(frame.toPixels($1.estimate.position))
+            }) {
+                return far
+            }
+            return best
+        }
         for r in results where r.support >= Self.minSupport && r.width >= minWidth {
             guard let current = best else { break }
             if reach(r.bodyEnd) > reach(frame.toPixels(current.estimate.position)) + 3 { best = r }
@@ -232,7 +310,7 @@ public struct PenTraceDetector {
         let guessAngle = atan2(guess.y, guess.x)
         let coarseStep = 2.0 * Double.pi / 180
         let snapped = origin.strength != nil
-        let maxMiss = Self.snapMaxMiss * palm
+        let maxMiss = (requireSkinExit ? Self.skinSnapMaxMiss : Self.snapMaxMiss) * palm
         let width = snapped ? min(halfWidth, Self.snapFanHalfWidth) : halfWidth
         let count = Int((width / coarseStep).rounded())
         var best: Candidate?
@@ -245,8 +323,14 @@ public struct PenTraceDetector {
             guard
                 var run = scanRay(
                     sampler, grip: origin.point, angle: angle, maxS: maxS, palm: palm, buffer: &buffer,
-                    offsets: &offsets)
+                    offsets: &offsets, requireSkin: requireSkinExit)
             else { continue }
+            // The visible pen lies on the desk beside the fingers: skin on neither side over a minimum length.
+            if requireSkinExit
+                && freeLength(sampler, origin: origin.point, direction: dir, run: run) < Self.minFreeLength * palm
+            {
+                continue
+            }
             let t = delta / halfWidth
             run.score *= 1 - 0.15 * t * t
             let candidate = Candidate(
@@ -254,6 +338,25 @@ public struct PenTraceDetector {
             if best.map({ candidate.isBetter(than: $0) }) ?? true { best = candidate }
         }
         return best
+    }
+
+    /// Length (px) of `run` whose center and both sides (just outside the bar) are not skin.
+    private func freeLength(_ sampler: RGBSampler, origin: Vec2, direction: Vec2, run: Run) -> Double {
+        let normal = direction.perpendicular
+        let o = run.offset + 3
+        var free = 0
+        var s = run.start
+        while s <= run.end {
+            let p = origin + direction * s
+            s += Self.rayStep
+            guard sampler.contains(p, margin: o + 1), !PenGeometry.isSkin(sampler.sample(p)) else { continue }
+            if !PenGeometry.isSkin(sampler.sample(p + normal * o))
+                && !PenGeometry.isSkin(sampler.sample(p - normal * o))
+            {
+                free += 1
+            }
+        }
+        return Double(free) * Self.rayStep
     }
 
     /// Fine angle, centerline fit and tip location for one coarse candidate.
@@ -306,9 +409,15 @@ public struct PenTraceDetector {
         }
         guard
             let end = PenGeometry.locateTip(
-                sampler, line: line, interiorFrom: fitFrom, approximateEnd: approximateEnd, width: width)
+                sampler, line: line, interiorFrom: fitFrom, approximateEnd: approximateEnd, width: width,
+                maxNibFraction: requireSkinExit ? Self.longNibFraction : 0.12, longNib: requireSkinExit)
         else { return nil }
-        let tip = end.point
+        var tip = end.point
+        if requireSkinExit {
+            tip = PenGeometry.extendNib(
+                sampler, line: line, tip: tip, width: width, maxExtension: Self.maxNibExtension * palm,
+                minSide: Self.nibSideOffset * palm)
+        }
         let length = tip.distance(to: grip)
         let size = frame.image.size
         guard length >= Self.minLength * palm, tip.x >= 0, tip.y >= 0, tip.x <= size.x, tip.y <= size.y
@@ -410,15 +519,16 @@ public struct PenTraceDetector {
     /// the direction guess, strongest first: the grip snapped onto the pen.
     private func snapCandidates(_ sampler: RGBSampler, grip: Vec2, guess: Vec2, palm: Double) -> [Origin] {
         let normal = guess.perpendicular
-        let reach = Self.snapLateral * palm
+        let reach = (requireSkinExit ? Self.skinSnapLateral : Self.snapLateral) * palm
         let count = Int(reach.rounded())
         var candidates: [Origin] = []
         var profile = [Float](repeating: 0, count: 2 * count + 1)
-        for station in Self.snapStations {
+        for station in requireSkinExit ? Self.skinSnapStations : Self.snapStations {
             let center = grip + guess * (station * palm)
             for j in 0..<profile.count {
                 let p = center + normal * Double(j - count)
-                guard sampler.contains(p, margin: 12) else {
+                guard sampler.contains(p, margin: 12), !requireSkinExit || !PenGeometry.isSkin(sampler.sample(p))
+                else {
                     profile[j] = 0
                     continue
                 }
@@ -452,11 +562,13 @@ public struct PenTraceDetector {
     /// Samples the bar response along one ray and returns its best run, or nil when it has none.
     private func scanRay(
         _ sampler: RGBSampler, grip: Vec2, angle: Double, maxS: Double, palm: Double, buffer: inout [Float],
-        offsets: inout [Int]
+        offsets: inout [Int], requireSkin: Bool = false
     ) -> Run? {
         let dir = Vec2(cos(angle), sin(angle))
         let normal = dir.perpendicular
-        let startLimit = Int(Self.runStartLimit * palm / Self.rayStep)
+        // Real fingers may hide the pen between the grip landmarks and its visible end: with a skin-exit
+        // requirement a run may start farther out (it must still leave skin).
+        let startLimit = Int((requireSkin ? Self.skinRunStartLimit : Self.runStartLimit) * palm / Self.rayStep)
         var n = 0
         var s = 0.0
         var lastAbove = -1
@@ -466,6 +578,14 @@ public struct PenTraceDetector {
             let p = grip + dir * s
             guard sampler.contains(p, margin: 2) else { break }
             let c = sampler.sample(p)
+            // With a skin-exit requirement only the pen beyond the fingers counts: skin itself is no pen.
+            if requireSkin && PenGeometry.isSkin(c) {
+                buffer[n] = 0
+                offsets[n] = 4
+                n += 1
+                s += Self.rayStep
+                continue
+            }
             let r0 = barResponse(sampler, center: c, at: p, normal: normal, offset: Self.sideOffsets[0])
             let r1 = barResponse(sampler, center: c, at: p, normal: normal, offset: Self.sideOffsets[1])
             let r2 = barResponse(sampler, center: c, at: p, normal: normal, offset: Self.sideOffsets[2])
@@ -478,6 +598,23 @@ public struct PenTraceDetector {
             n += 1
             s += Self.rayStep
         }
+        // Skin exit: the pen leaves the hand, so (with `requireSkin`) a run must start on or just past skin.
+        let skinReach = Int((Self.skinExitDistance * palm / Self.rayStep).rounded(.up))
+        var behindOrigin: Bool?
+        func skinBehind(_ i: Int) -> Bool {
+            for k in max(0, i - skinReach)...i where offsets[k] & 4 != 0 { return true }
+            guard i - skinReach < 0 else { return false }
+            if let known = behindOrigin { return known }
+            var found = false
+            var t = Self.rayStep
+            while t <= Self.skinExitDistance * palm && !found {
+                let p = grip - dir * t
+                if sampler.contains(p, margin: 1) && PenGeometry.isSkin(sampler.sample(p)) { found = true }
+                t += Self.rayStep
+            }
+            behindOrigin = found
+            return found
+        }
         var best: Run?
         var i = 0
         while i < n {
@@ -486,6 +623,10 @@ public struct PenTraceDetector {
                 continue
             }
             if i > startLimit { break }
+            if requireSkin && !skinBehind(i) {
+                i += 1
+                continue
+            }
             var j = i
             var last = i
             var lastWide = -1
@@ -503,7 +644,7 @@ public struct PenTraceDetector {
                     if gap > 0 && lastWide >= 0 { wideBroken = true }
                     gap = 0
                     last = j
-                    if offsets[j] > 0 && !wideBroken {
+                    if offsets[j] & 3 > 0 && !wideBroken {
                         lastWide = j
                         wideScore += Double(min(buffer[j], Self.responseCap))
                     } else if lastWide >= 0 && j - lastWide > 2 {
@@ -512,7 +653,7 @@ public struct PenTraceDetector {
                     score += Double(min(buffer[j], Self.responseCap))
                     sum += Double(buffer[j])
                     samples += 1
-                    offsetVotes[offsets[j]] += 1
+                    offsetVotes[offsets[j] & 3] += 1
                 } else {
                     gap += 1
                     if gap > Self.maxGapSamples { break }
@@ -629,6 +770,94 @@ enum PenGeometry {
         return dr * dr + dg * dg <= tolerance * tolerance
     }
 
+    /// Follows a dark nib forward from `tip` along `line`: at each 0.5 px station the darkest point near the
+    /// tracked centerline is compared with the *brighter* of the two sides just outside the pen (a shadow or an
+    /// ink stroke touching one side of the apex does not end it). The apex is the half-darkness crossing past the
+    /// last station at least 40% as dark as the nib just behind `tip`, at most `maxExtension` px ahead.
+    static func extendNib(
+        _ sampler: RGBSampler, line: PenLine, tip: Vec2, width: Double, maxExtension: Double, minSide: Double = 0
+    ) -> Vec2 {
+        let n = line.normal
+        let w = min(max(width, 4), 16)
+        // Outside the pen even when the fit only caught its dark core (a clear barrel's ink refill).
+        let side = max(w / 2 + 4, minSide)
+        let s0 = (tip - line.origin).dot(line.direction)
+        var lateral = (tip - line.origin).dot(n)
+        func darkness(_ s: Double, _ l: Double) -> Float? {
+            let q = line.point(s, lateral: l)
+            guard sampler.contains(q, margin: side + 2) else { return nil }
+            let out = max(luma(sampler.sample(q + n * side)), luma(sampler.sample(q - n * side)))
+            return out - luma(sampler.sample(q))
+        }
+        // Lock onto the dark core just behind the tip (the fitted line may sit on a body edge).
+        let back = s0 - 4
+        var best: Float = -.infinity
+        var l = lateral - w / 2 - 2
+        while l <= lateral + w / 2 + 2 {
+            if let d = darkness(back, l), d > best {
+                best = d
+                lateral = l
+            }
+            l += 0.5
+        }
+        guard best > 0 else { return tip }
+        // The nib is straight along the axis: the tracked center may drift only slowly and a few px in total
+        // (a shadow or an ink stroke leaving the apex at an angle must not pull it along).
+        let locked = lateral
+        let step = 0.5
+        var reference: [Float] = []
+        var s = s0 - 6
+        var levels: [(s: Double, lateral: Double, dark: Float)] = []
+        while s <= s0 + maxExtension {
+            var stationBest: Float = -.infinity
+            var stationLat = lateral
+            for k in -1...1 {
+                let candidate = lateral + Double(k) * 0.125
+                guard abs(candidate - locked) <= 1.5 else { continue }
+                if let d = darkness(s, candidate), d > stationBest {
+                    stationBest = d
+                    stationLat = candidate
+                }
+            }
+            guard stationBest > -.infinity else { break }
+            lateral = stationLat
+            if s <= s0 { reference.append(stationBest) }
+            levels.append((s, lateral, stationBest))
+            s += step
+        }
+        guard !reference.isEmpty else { return tip }
+        let level = reference.sorted()[reference.count / 2]
+        let threshold = max(10, 0.4 * level)
+        if DBG.on { print("NIB s0 \(s0) level \(level) best \(best) levels \(levels.map { Int($0.dark) })") }
+        guard level >= threshold else { return tip }
+        var last = -1
+        var gap = 0
+        for (i, v) in levels.enumerated() {
+            if v.dark >= threshold {
+                last = i
+                gap = 0
+            } else if last >= 0 {
+                gap += 1
+                if gap > 3 { break }
+            }
+        }
+        guard last >= 0 else { return tip }
+        var apexS = levels[last].s
+        let half = max(threshold, level / 2)
+        if last + 1 < levels.count, levels[last].dark > half {
+            let a = levels[last].dark
+            let b = levels[last + 1].dark
+            if a > b { apexS += step * Double(min(max((a - half) / (a - b), 0), 1)) }
+        }
+        guard apexS > s0 else { return tip }
+        return line.point(apexS, lateral: levels[last].lateral)
+    }
+
+    /// Whether `c` looks like skin: clearly red-dominant (r above g and b by a margin), not too dark.
+    @inline(__always) static func isSkin(_ c: SIMD3<Float>) -> Bool {
+        c.x >= 45 && c.x - c.y >= 24 && c.x - c.z >= 30
+    }
+
     /// Mean wideness below which a continuation past the body end counts as a thin ink line.
     static let thinContinuation: Float = 0.3
 
@@ -641,6 +870,57 @@ enum PenGeometry {
         let m = colors.count / 2
         return SIMD3(r[m], g[m], b[m])
     }
+
+    /// Palm size (`HandMetrics.palmSize`), else — when the wrist and MCP landmarks are missing (a hand reaching
+    /// in from the frame edge) — `spreadToPalm` × the RMS distance of the confident joints from their centroid
+    /// (at least six joints).
+    static func handScale(_ hand: HandObservation, imageSize: Vec2) -> Double? {
+        if let palm = HandMetrics.palmSize(hand, imageSize: imageSize) { return palm }
+        let points = HandJoint.allCases.compactMap { HandMetrics.pixel($0, hand, imageSize) }
+        guard points.count >= 6 else { return nil }
+        let centroid = points.reduce(Vec2.zero, +) / Double(points.count)
+        let meanSquare = points.reduce(0) { $0 + ($1 - centroid).dot($1 - centroid) } / Double(points.count)
+        let scale = spreadToPalm * meanSquare.squareRoot()
+        return scale.isFinite && scale > 1 ? scale : nil
+    }
+
+    /// RGB color of the pixel containing `p` (pixel space, clamped to the image).
+    static func color(_ image: BGRAImage, at p: Vec2) -> SIMD3<Float> {
+        let x = min(max(Int(p.x), 0), image.width - 1)
+        let y = min(max(Int(p.y), 0), image.height - 1)
+        let i = (y * image.width + x) * 4
+        return SIMD3(Float(image.pixels[i + 2]), Float(image.pixels[i + 1]), Float(image.pixels[i]))
+    }
+
+    /// Median luma contrast of the pen body over `length` px behind `tip` (along `axis`, tip → grip): per station
+    /// the bar contrast min(|center − left|, |center − right|) at `width`/2 + 4 px, best over ±3 px laterally. A
+    /// pen stands out from the desk on both sides; a soft shadow or a blurred hand edge does not.
+    static func bodyContrast(_ image: BGRAImage, tip: Vec2, axis: Vec2, width: Double, length: Double) -> Float {
+        let n = axis.perpendicular
+        let side = min(max(width, 4), 16) / 2 + 4
+        var values: [Float] = []
+        var s = 6.0
+        while s <= max(length, 8) {
+            let c = tip + axis * s
+            var best: Float = 0
+            var l = -3.0
+            while l <= 3 {
+                let q = c + n * l
+                let center = luma(color(image, at: q))
+                let a = abs(luma(color(image, at: q + n * side)) - center)
+                let b = abs(luma(color(image, at: q - n * side)) - center)
+                best = max(best, min(a, b))
+                l += 1
+            }
+            values.append(best)
+            s += 2
+        }
+        values.sort()
+        return values[values.count / 2]
+    }
+
+    /// Palm size per RMS joint spread (median over real Desk View hands, ~1.5).
+    static let spreadToPalm = 1.5
 
     /// Thumb-tip / index-tip midpoint in pixel space (either one alone when the other is missing).
     static func gripPoint(_ hand: HandObservation, imageSize: Vec2) -> Vec2? {
@@ -812,7 +1092,7 @@ enum PenGeometry {
     ///    and the tip is placed just past the body end.
     static func locateTip(
         _ sampler: RGBSampler, line: PenLine, interiorFrom: Double, approximateEnd: Double, width: Double,
-        maxNibFraction: Double = 0.12, nibFrom: Double? = nil
+        maxNibFraction: Double = 0.12, nibFrom: Double? = nil, longNib: Bool = false
     ) -> (point: Vec2, distance: Double, contrast: Double, bodyEnd: Vec2)? {
         let step = 0.5
         let lo = max(interiorFrom, 0)
@@ -1073,7 +1353,7 @@ enum PenGeometry {
             // A thin colored body ended at its color change, i.e. at the dark nib's base: allow one nib length.
             let nibCap = max(5, 0.1 * bodyEndS + 2)
             if pastBody > nibCap { tipIndex = Double(bodyEnd) + nibCap / step }
-        } else if nibFrom == nil && widthReliable && pastBody > max(4.5, 0.55 * w) {
+        } else if nibFrom == nil && widthReliable && pastBody > max(4.5, (longNib ? 3 : 0.55) * w) {
             // Only a genuinely thin continuation is ink; a partly wide one means the body end came too early.
             let lastIndex = min(valid - 1, Int(tipIndex))
             var sum: Float = 0
@@ -1086,3 +1366,5 @@ enum PenGeometry {
         return (line.point(s, lateral: bestLat[latIndex]), s, Double(response[latIndex]), line.point(bodyEndS))
     }
 }
+
+enum DBG { static let on = ProcessInfo.processInfo.environment["DN_DEBUG"] != nil }
