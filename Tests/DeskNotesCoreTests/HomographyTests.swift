@@ -87,7 +87,8 @@ private func randomQuad(_ rng: inout SeededRNG, jitter: Double = 0.2) -> [Vec2] 
         let map = try #require(
             QuadDeskMapping(corners: [Vec2(0.25, 0.25), Vec2(0.75, 0.25), Vec2(0.75, 0.75), Vec2(0.25, 0.75)]))
         // 0.5*960 by 0.5*720 pixels.
-        #expect(abs(map.estimatedAspect(imageSize: Vec2(960, 720)) - 960.0 / 720.0) < 1e-9)
+        let expectedAspect: Double = 960.0 / 720.0
+        #expect(abs(map.estimatedAspect(imageSize: Vec2(960, 720)) - expectedAspect) < 1e-9)
     }
 
     @Test func orderingAndConvexity() throws {
