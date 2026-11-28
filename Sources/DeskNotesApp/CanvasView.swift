@@ -28,7 +28,17 @@ enum CanvasRenderer {
         ctx.fill(path, with: .color(dot))
     }
 
+    static let paper = Color(.sRGB, red: 0.985, green: 0.972, blue: 0.945, opacity: 1)
+    static let gridDot = Color(.sRGB, red: 0.30, green: 0.26, blue: 0.20, opacity: 0.22)
+
+    /// Smooths and draws a stroke in one go (one-off renders such as PNG export).
     static func draw(_ stroke: Stroke, in ctx: inout GraphicsContext, viewport: Viewport) {
+        let smooth = StrokeSmoothing.catmullRom(stroke.points.map(\.position), samplesPerSegment: 6)
+        draw(stroke, smooth: smooth, in: &ctx, viewport: viewport)
+    }
+
+    /// Draws a stroke whose smoothed canvas-space polyline `smooth` has already been computed.
+    static func draw(_ stroke: Stroke, smooth: [Vec2], in ctx: inout GraphicsContext, viewport: Viewport) {
         guard let first = stroke.points.first else { return }
         let color = color(stroke.color)
         if stroke.points.count == 1 {
@@ -37,7 +47,6 @@ enum CanvasRenderer {
             ctx.fill(Path(ellipseIn: CGRect(x: v.x - r, y: v.y - r, width: 2 * r, height: 2 * r)), with: .color(color))
             return
         }
-        let smooth = StrokeSmoothing.catmullRom(stroke.points.map(\.position), samplesPerSegment: 6)
         let pts = smooth.map { viewport.toView($0) }
         let widths = stroke.points.map(\.width)
         let style = { (w: Double) in
@@ -64,28 +73,26 @@ enum CanvasRenderer {
 /// The drawing surface: dot grid, strokes, hover cursor, and mouse/trackpad input.
 struct CanvasView: View {
     @EnvironmentObject var model: AppModel
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                Color(nsColor: .textBackgroundColor)
+                CanvasRenderer.paper
                 Canvas { ctx, size in
-                    CanvasRenderer.drawGrid(
-                        &ctx, size: size, viewport: model.viewport,
-                        dot: scheme == .dark ? .white.opacity(0.14) : .black.opacity(0.14))
-                    for s in model.document.strokes { CanvasRenderer.draw(s, in: &ctx, viewport: model.viewport) }
-                    if let s = model.document.activeStroke {
-                        CanvasRenderer.draw(s, in: &ctx, viewport: model.viewport)
+                    CanvasRenderer.drawGrid(&ctx, size: size, viewport: model.viewport, dot: CanvasRenderer.gridDot)
+                    let cache = model.strokeCache
+                    cache.prune(keeping: model.document.strokes)
+                    for s in model.document.strokes {
+                        CanvasRenderer.draw(
+                            s, smooth: cache.smoothed(for: s), in: &ctx, viewport: model.viewport)
                     }
-                    if let h = model.hoverPoint {
-                        let r = max(model.penWidth * model.viewport.scale / 2, 2) + 1
-                        let rect = CGRect(x: h.x - r, y: h.y - r, width: 2 * r, height: 2 * r)
-                        ctx.stroke(
-                            Path(ellipseIn: rect), with: .color(CanvasRenderer.color(model.penColor).opacity(0.7)),
-                            lineWidth: 1)
+                    if let s = model.document.activeStroke {
+                        CanvasRenderer.draw(
+                            s, smooth: cache.smoothUncached(s), in: &ctx, viewport: model.viewport)
                     }
                 }
+                HoverCursorView(hover: model.hover)
+                    .allowsHitTesting(false)
                 InputCaptureView(model: model)
                 if model.document.strokes.isEmpty && model.document.activeStroke == nil {
                     VStack(spacing: 6) {
@@ -93,13 +100,29 @@ struct CanvasView: View {
                         Text("Draw with the mouse, or place a pen on the desk")
                             .font(.callout)
                     }
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(Color.black.opacity(0.35))
                     .allowsHitTesting(false)
                 }
             }
             .clipped()
             .onAppear { model.viewSize = geo.size }
             .onChange(of: geo.size) { _, s in model.viewSize = s }
+        }
+    }
+}
+
+/// Pen-size cursor ring; observes only `HoverState` so hover moves redraw nothing else.
+struct HoverCursorView: View {
+    @ObservedObject var hover: HoverState
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Canvas { ctx, _ in
+            guard let h = hover.point else { return }
+            let r = max(model.penWidth * model.viewport.scale / 2, 2) + 1
+            let rect = CGRect(x: h.x - r, y: h.y - r, width: 2 * r, height: 2 * r)
+            ctx.stroke(
+                Path(ellipseIn: rect), with: .color(CanvasRenderer.color(model.penColor).opacity(0.7)), lineWidth: 1)
         }
     }
 }
@@ -144,15 +167,15 @@ struct InputCaptureView: NSViewRepresentable {
             let p = point(e)
             MainActor.assumeIsolated {
                 model?.mouseDragged(to: p, time: e.timestamp)
-                model?.hoverPoint = CGPoint(x: p.x, y: p.y)
+                model?.hover.point = CGPoint(x: p.x, y: p.y)
             }
         }
         override func mouseUp(with e: NSEvent) { MainActor.assumeIsolated { model?.mouseUp() } }
         override func mouseMoved(with e: NSEvent) {
             let p = point(e)
-            MainActor.assumeIsolated { model?.hoverPoint = CGPoint(x: p.x, y: p.y) }
+            MainActor.assumeIsolated { model?.hover.point = CGPoint(x: p.x, y: p.y) }
         }
-        override func mouseExited(with e: NSEvent) { MainActor.assumeIsolated { model?.hoverPoint = nil } }
+        override func mouseExited(with e: NSEvent) { MainActor.assumeIsolated { model?.hover.point = nil } }
 
         override func scrollWheel(with e: NSEvent) {
             let k = e.hasPreciseScrollingDeltas ? 1.0 : 8.0
