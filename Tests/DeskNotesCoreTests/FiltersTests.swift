@@ -118,7 +118,8 @@ private func stdDev(_ xs: [Double]) -> Double {
             let p = Vec2(300 * t, 150 * t)
             lag = (p - f.filter(p, at: t)).length
         }
-        #expect(lag < 4 * 1.2)
+        let maxLag: Double = 4 * 1.2
+        #expect(lag < maxLag)
     }
 }
 
