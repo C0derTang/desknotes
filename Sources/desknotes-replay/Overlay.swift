@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreText
 import DeskNotesCapture
 import DeskNotesCore
 import Foundation
@@ -21,19 +22,23 @@ func writeOverlay(frame: FrameInput, output: TrackingOutput, to url: URL) throws
     ctx.scaleBy(x: 1, y: -1)
 
     func point(_ p: Vec2) -> CGPoint { CGPoint(x: p.x * w, y: p.y * h) }
-    for hand in frame.hands {
+    for (i, hand) in frame.hands.enumerated() {
         ctx.setFillColor(CGColor(red: 0.1, green: 0.8, blue: 1, alpha: 1))
-        for joint in hand.joints.values {
+        for joint in HandSkeleton.drawableJoints(hand) {
             let p = point(joint.location)
             ctx.fillEllipse(in: CGRect(x: p.x - 2.5, y: p.y - 2.5, width: 5, height: 5))
         }
         ctx.setStrokeColor(CGColor(red: 0.1, green: 0.8, blue: 1, alpha: 0.7))
         ctx.setLineWidth(1.5)
-        for finger in Finger.allCases {
-            let pts = finger.joints.compactMap { hand.point($0, minConfidence: 0) }
-            guard pts.count > 1 else { continue }
-            ctx.addLines(between: pts.map(point))
-            ctx.strokePath()
+        for segment in HandSkeleton.drawableBones(hand) {
+            ctx.move(to: point(segment.from))
+            ctx.addLine(to: point(segment.to))
+        }
+        ctx.strokePath()
+        if let wrist = hand.point(.wrist, minConfidence: HandMetrics.minJointConfidence) {
+            let role = i < output.roles.count ? output.roles[i] : nil
+            let w = point(wrist)
+            drawLabel(HandSkeleton.roleLabel(role), at: CGPoint(x: w.x + 6, y: w.y + 12), in: ctx)
         }
     }
     let down = output.contact.isDown
@@ -56,4 +61,20 @@ func writeOverlay(frame: FrameInput, output: TrackingOutput, to url: URL) throws
     else { throw RecordingError.imageEncodingFailed }
     CGImageDestinationAddImage(dest, image, nil)
     guard CGImageDestinationFinalize(dest) else { throw RecordingError.imageEncodingFailed }
+}
+
+/// Draws a small text label with its baseline origin at `point`, in a context flipped to top-left coordinates.
+private func drawLabel(_ text: String, at point: CGPoint, in ctx: CGContext) {
+    let font = CTFontCreateWithName("Menlo" as CFString, 9, nil)
+    let attributes: [NSAttributedString.Key: Any] = [
+        NSAttributedString.Key(kCTFontAttributeName as String): font,
+        NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(
+            red: 1, green: 0.85, blue: 0.2, alpha: 1),
+    ]
+    let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
+    ctx.saveGState()
+    ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+    ctx.textPosition = point
+    CTLineDraw(line, ctx)
+    ctx.restoreGState()
 }
