@@ -50,12 +50,8 @@ struct RegionMask: Sendable {
     /// Clears the mask and resizes it to `rect` (reuses storage).
     mutating func reset(to rect: PixelRect) {
         self.rect = rect
-        let count = rect.width * rect.height
-        if bits.count == count {
-            bits.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
-        } else {
-            bits = [UInt8](repeating: 0, count: count)
-        }
+        bits.resize(to: rect.width * rect.height, fill: 0)
+        bits.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
     }
 
     /// Bits at a pixel-space point (`body` outside the ROI).
@@ -235,6 +231,18 @@ struct RegionMask: Sendable {
     }
 }
 
+extension Array {
+    /// Resizes to `count` elements in place, keeping the storage (the ROI changes size every frame: reallocating and
+    /// zero-filling up to a few MB per frame costs page faults). Kept elements keep their values, new ones are `fill`.
+    mutating func resize(to count: Int, fill: Element) {
+        if count < self.count {
+            removeLast(self.count - count)
+        } else if count > self.count {
+            append(contentsOf: repeatElement(fill, count: count - self.count))
+        }
+    }
+}
+
 /// Box-filtered (3×3) luma over an ROI, as floats, for low-noise sub-pixel sampling.
 struct SmoothedROI: Sendable {
     var rect = PixelRect()
@@ -247,10 +255,10 @@ struct SmoothedROI: Sendable {
         let w = rect.width
         let h = rect.height
         let count = w * h
-        if values.count != count { values = [Float](repeating: 0, count: count) }
+        values.resize(to: count, fill: 0)
         // Horizontal sums over rows y0-1 ... y1 (clamped), stored for h + 2 rows.
         let rows = h + 2
-        if rowSums.count != rows * w { rowSums = [Float](repeating: 0, count: rows * w) }
+        rowSums.resize(to: rows * w, fill: 0)
         let iw = luma.width
         let ih = luma.height
         guard count > 0 else { return }
