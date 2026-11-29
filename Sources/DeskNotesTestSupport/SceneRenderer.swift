@@ -9,7 +9,7 @@ import Foundation
 /// bit-identical output.
 ///
 /// Speed (tests render thousands of frames in unoptimized debug builds): desks that recur are cached (`DeskCache`),
-/// together with their blurred version, so the blur only recomputes rows near what was drawn over the desk; the
+/// together with their blurred versions, so the blur only recomputes pixels near what was drawn over the desk; the
 /// result is bit-identical to blurring the whole frame (`SceneRendererGoldenTests`).
 public enum SceneRenderer {
     /// Renders `spec` and returns the image with its ground truth.
@@ -293,10 +293,13 @@ final class FloatCanvas {
                 continue
             }
             let interior = fast && y >= 2 && y <= lastRow - 2
+            let unrolled = (radius == 3 || radius == 4) && y >= radius && y <= lastRow - radius
             var x = x0
             while x <= x1 {
                 let o = rgb + (y * w + x) * 3
-                if interior {
+                if unrolled {
+                    Self.taps(tmp + (y * w + x) * 3, step: step, radius: radius, weights: weights, into: o)
+                } else if interior {
                     let c = tmp + (y * w + x) * 3
                     let m1 = c - step
                     let m2 = c - s2
@@ -329,6 +332,94 @@ final class FloatCanvas {
             }
             y += 1
         }
+    }
+
+    /// The tap loop of `blurRange` for one pixel at `c` away from the edges, unrolled for radius 3 and 4 (σ 1.25–2,
+    /// the real-like scenes' blur): the same products summed in the same order, about 3× faster unoptimized.
+    private static func taps(
+        _ c: UnsafeMutablePointer<Float>, step: Int, radius: Int, weights: UnsafeMutablePointer<Float>,
+        into o: UnsafeMutablePointer<Float>
+    ) {
+        let w0 = weights[0]
+        let w1 = weights[1]
+        let w2 = weights[2]
+        let w3 = weights[3]
+        let w4 = weights[4]
+        let w5 = weights[5]
+        let w6 = weights[6]
+        var r: Float = 0
+        var g: Float = 0
+        var b: Float = 0
+        if radius == 3 {
+            let a = c - 3 * step
+            let e = c - 2 * step
+            let f = c - step
+            let h = c + step
+            let k = c + 2 * step
+            let l = c + 3 * step
+            r += a[0] * w0
+            r += e[0] * w1
+            r += f[0] * w2
+            r += c[0] * w3
+            r += h[0] * w4
+            r += k[0] * w5
+            r += l[0] * w6
+            g += a[1] * w0
+            g += e[1] * w1
+            g += f[1] * w2
+            g += c[1] * w3
+            g += h[1] * w4
+            g += k[1] * w5
+            g += l[1] * w6
+            b += a[2] * w0
+            b += e[2] * w1
+            b += f[2] * w2
+            b += c[2] * w3
+            b += h[2] * w4
+            b += k[2] * w5
+            b += l[2] * w6
+        } else {
+            let w7 = weights[7]
+            let w8 = weights[8]
+            let a = c - 4 * step
+            let e = c - 3 * step
+            let f = c - 2 * step
+            let h = c - step
+            let k = c + step
+            let l = c + 2 * step
+            let m = c + 3 * step
+            let n = c + 4 * step
+            r += a[0] * w0
+            r += e[0] * w1
+            r += f[0] * w2
+            r += h[0] * w3
+            r += c[0] * w4
+            r += k[0] * w5
+            r += l[0] * w6
+            r += m[0] * w7
+            r += n[0] * w8
+            g += a[1] * w0
+            g += e[1] * w1
+            g += f[1] * w2
+            g += h[1] * w3
+            g += c[1] * w4
+            g += k[1] * w5
+            g += l[1] * w6
+            g += m[1] * w7
+            g += n[1] * w8
+            b += a[2] * w0
+            b += e[2] * w1
+            b += f[2] * w2
+            b += h[2] * w3
+            b += c[2] * w4
+            b += k[2] * w5
+            b += l[2] * w6
+            b += m[2] * w7
+            b += n[2] * w8
+        }
+        o[0] = r
+        o[1] = g
+        o[2] = b
     }
 
     /// For each row, the hull of the spans of rows within `radius`, widened by `pad` and clamped to the width.
@@ -386,8 +477,14 @@ final class FloatCanvas {
         let w1 = weights[1]
         let w2 = weights[2]
         let s2 = 2 * step
+        let unrolled = radius == 3 || radius == 4
         var i = first
         while i <= lastIndex {
+            if unrolled && i >= radius && i <= last - radius {
+                taps(s + i * step, step: step, radius: radius, weights: weights, into: d + i * step)
+                i += 1
+                continue
+            }
             if fast && i >= 2 && i <= last - 2 {
                 let c = s + i * step
                 let m1 = c - step
@@ -568,12 +665,25 @@ final class CoverageLayer {
         let w = width
         let c = cov
         let s = shade
+        // Coverage is 0 wherever the distance to the segment is at least `outer` (r + soft never exceeds it), so each
+        // row only visits the columns inside the capsule of radius `outer` (plus a pixel).
+        let outer = max(ra, rb) + max(softA, softB)
+        let bounded = min(softA, softB) > 0 && outer.isFinite
         var y = y0 - 1
         while y < y1 {
             y += 1
             let py = Double(y) + 0.5 - ay
-            var x = x0 - 1
-            while x < x1 {
+            var first = x0
+            var last = x1
+            if bounded {
+                guard let (lo, hi) = Self.capsuleRow(py: py, dx: dx, dy: dy, segment: inv > 0, radius: outer) else {
+                    continue
+                }
+                first = max(x0, Int((ax + lo - 0.5).rounded(.down)) - 1)
+                last = min(x1, Int((ax + hi - 0.5).rounded(.up)) + 1)
+            }
+            var x = first - 1
+            while x < last {
                 x += 1
                 let px = Double(x) + 0.5 - ax
                 var t = (px * dx + py * dy) * inv
@@ -595,6 +705,56 @@ final class CoverageLayer {
                 }
             }
         }
+    }
+
+    /// The `px` interval (relative to the segment start) of row `py` within `radius` of the segment from the origin to
+    /// (`dx`, `dy`) (of the origin alone when not `segment`): the hull of the two end disks and the band between them.
+    static func capsuleRow(py: Double, dx: Double, dy: Double, segment: Bool, radius: Double) -> (Double, Double)? {
+        var lo = Double.infinity
+        var hi = -Double.infinity
+        let r2 = radius * radius
+        let ha = r2 - py * py
+        if ha > 0 {
+            let e = ha.squareRoot()
+            lo = -e
+            hi = e
+        }
+        guard segment else { return lo <= hi ? (lo, hi) : nil }
+        let qy = py - dy
+        let hb = r2 - qy * qy
+        if hb > 0 {
+            let e = hb.squareRoot()
+            lo = min(lo, dx - e)
+            hi = max(hi, dx + e)
+        }
+        // Band: |px·dy − py·dx| < radius·len and 0 ≤ px·dx + py·dy ≤ len².
+        let len2 = dx * dx + dy * dy
+        let reach = radius * len2.squareRoot()
+        var bandLo = -Double.infinity
+        var bandHi = Double.infinity
+        let cross = py * dx
+        if abs(dy) > 1e-12 {
+            let u = (cross - reach) / dy
+            let v = (cross + reach) / dy
+            bandLo = min(u, v)
+            bandHi = max(u, v)
+        } else if abs(cross) >= reach {
+            bandLo = .infinity
+        }
+        let along = py * dy
+        if abs(dx) > 1e-12 {
+            let u = -along / dx
+            let v = (len2 - along) / dx
+            bandLo = max(bandLo, min(u, v))
+            bandHi = min(bandHi, max(u, v))
+        } else if along < 0 || along > len2 {
+            bandLo = .infinity
+        }
+        if bandLo <= bandHi {
+            lo = min(lo, bandLo)
+            hi = max(hi, bandHi)
+        }
+        return lo <= hi ? (lo, hi) : nil
     }
 
     /// Convex polygon (any winding) with an anti-aliased edge of half-width `soft`.
@@ -633,8 +793,29 @@ final class CoverageLayer {
             while y < y1 {
                 y += 1
                 let py = Double(y) + 0.5
-                var x = x0 - 1
-                while x < x1 {
+                // Coverage needs every edge distance below `soft`: n.x·px < soft − n.y·py − c bounds px per edge.
+                var lo = -Double.infinity
+                var hi = Double.infinity
+                if soft > 0 {
+                    var k = 0
+                    while k < edgeCount {
+                        let e = eb[k]
+                        k += 1
+                        let bound = soft - e.ny * py - e.c
+                        if e.nx > 1e-9 {
+                            hi = min(hi, bound / e.nx)
+                        } else if e.nx < -1e-9 {
+                            lo = max(lo, bound / e.nx)
+                        } else if bound < -1e-6 {
+                            hi = -Double.infinity
+                        }
+                    }
+                }
+                guard lo <= hi else { continue }
+                let first = lo.isFinite ? max(x0, Int((lo - 0.5).rounded(.down)) - 1) : x0
+                let last = hi.isFinite ? min(x1, Int((hi - 0.5).rounded(.up)) + 1) : x1
+                var x = first - 1
+                while x < last {
                     x += 1
                     let px = Double(x) + 0.5
                     var sd = -Double.infinity
@@ -1000,8 +1181,9 @@ final class FloatBuffer: @unchecked Sendable {
 
 /// Painted desks, and each one's blurred version per blur sigma, keyed by texture, frame size and (for the textures
 /// that slide) page offset. A scripted scenario renders the same desk every frame, so the desk is painted once and the
-/// blur only recomputes what was drawn over it. A desk is stored on its second request (one-off desks, like the
-/// per-scene random wood of the pen-tip sweeps, are never copied); least recently used desks are evicted. Entries are
+/// blur only recomputes what was drawn over it. A desk, and a blurred version for a given sigma, is stored on its
+/// second request (one-off desks and blurs, like the per-scene random wood and blur of the pen-tip sweeps, are never
+/// copied); least recently used desks are evicted. Entries are
 /// immutable except `blurred`, which is guarded by the cache lock; cached and freshly painted desks are the same
 /// pixels, so caching never changes a rendered frame.
 final class DeskCache: @unchecked Sendable {
@@ -1060,8 +1242,10 @@ final class DeskCache: @unchecked Sendable {
     final class Entry: @unchecked Sendable {
         let key: Key
         let desk: FloatBuffer
-        /// Blurred desk by sigma bit pattern (guarded by the cache lock).
-        var blurred: [UInt64: FloatBuffer] = [:]
+        /// Blurred desk by sigma bit pattern, oldest first (guarded by the cache lock).
+        var blurred: [(sigma: UInt64, buffer: FloatBuffer)] = []
+        /// Sigmas requested once (a blurred desk is stored on the second request, like a desk).
+        var requested: Set<UInt64> = []
 
         init(key: Key, desk: FloatBuffer) {
             self.key = key
@@ -1116,13 +1300,22 @@ final class DeskCache: @unchecked Sendable {
         return entry
     }
 
-    /// `entry`'s desk blurred like a frame (`FloatCanvas.gaussianBlur(sigma:)`), computed on first use.
-    func blurred(_ entry: Entry, sigma: Double) -> FloatBuffer {
+    /// Blurred versions kept per desk.
+    static let sigmasPerDesk = 3
+
+    /// `entry`'s desk blurred like a frame (`FloatCanvas.gaussianBlur(sigma:)`); nil the first time `sigma` is
+    /// requested (scenes with a one-off blur blur the whole frame instead of blurring the desk as well).
+    func blurred(_ entry: Entry, sigma: Double) -> FloatBuffer? {
         let k = sigma.bitPattern
         lock.lock()
-        if let b = entry.blurred[k] {
+        if let b = entry.blurred.first(where: { $0.sigma == k }) {
             lock.unlock()
-            return b
+            return b.buffer
+        }
+        guard entry.requested.contains(k) else {
+            entry.requested.insert(k)
+            lock.unlock()
+            return nil
         }
         lock.unlock()
         let canvas = FloatCanvas(width: entry.key.width, height: entry.key.height)
@@ -1131,8 +1324,9 @@ final class DeskCache: @unchecked Sendable {
         let b = FloatBuffer(copying: canvas.rgb, count: entry.desk.count)
         lock.lock()
         defer { lock.unlock() }
-        if let existing = entry.blurred[k] { return existing }
-        entry.blurred[k] = b
+        if let existing = entry.blurred.first(where: { $0.sigma == k }) { return existing.buffer }
+        entry.blurred.append((k, b))
+        if entry.blurred.count > Self.sigmasPerDesk { entry.blurred.removeFirst() }
         return b
     }
 }

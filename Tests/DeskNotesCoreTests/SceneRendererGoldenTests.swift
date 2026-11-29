@@ -96,8 +96,9 @@ import Testing
     ]
 
     @Test func renderedScenesMatchGoldenHashes() {
-        // Twice: the second pass renders over cached desks (and cached blurred desks).
-        for pass in 0..<2 {
+        // Three passes: the desk is stored on its second request, its blurred version on the third, so the passes
+        // cover painting, a cached desk with a full blur, and a cached desk with the partial blur.
+        for pass in 0..<3 {
             for (name, spec) in Self.specs() {
                 let rendered = SceneRenderer.render(spec)
                 let h = Self.hash(rendered.image)
