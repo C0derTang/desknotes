@@ -1,9 +1,13 @@
 import Foundation
 
 /// Two-threshold, frame-debounced switch: goes down after `framesToDown` consecutive frames at or above
-/// `downThreshold`, up after `framesToUp` consecutive frames below `upThreshold`, and never before a down segment has
-/// lasted `minDown` frames. A down segment therefore lasts at least `max(framesToUp, minDown)` frames — there is no
-/// single-frame flicker path.
+/// `downThreshold`, up after `framesToUp` frames below `upThreshold` with no frame at or above `downThreshold` in
+/// between, and never before a down segment has lasted `minDown` frames. A down segment therefore lasts at least
+/// `max(framesToUp, minDown)` frames — there is no single-frame flicker path.
+///
+/// While down, an ambiguous frame (between the two thresholds) neither counts toward going up nor resets the streak: a
+/// lifting pen whose probability wavers around `upThreshold` releases on its second low frame instead of staying down
+/// until two low frames happen to be adjacent.
 ///
 /// Frames without a measurement (`nil`, e.g. the tip was not found) are neutral for an ongoing streak — a dropout
 /// neither confirms nor refutes contact — but `framesToUp` consecutive missing frames release, and a missing frame
@@ -38,7 +42,11 @@ struct Hysteresis: Sendable, Equatable {
         }
         missing = 0
         if isDown {
-            streak = probability < up ? streak + 1 : 0
+            if probability < up {
+                streak += 1
+            } else if probability >= down {
+                streak = 0
+            }
             if streak >= max(framesToUp, 1), mayRelease { switchState() }
         } else {
             streak = probability >= down ? streak + 1 : 0
