@@ -64,10 +64,26 @@ struct TrackingSettings: Codable, Equatable, Sendable {
     var penDownMode: PenDownMode = .auto
     var tip = TipSettings()
     var contact = ContactSettings()
+    /// Experimental: capture the ink the camera sees (`TrackingEngine.Configuration.inkCapture`) and show it on the
+    /// canvas in place of the tracked strokes it is credited to. Off by default.
+    var captureInk = false
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey { case penDownMode, tip, contact, captureInk }
+
+    /// Missing keys (settings saved by older versions) fall back to defaults.
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        penDownMode = try c.decodeIfPresent(PenDownMode.self, forKey: .penDownMode) ?? .auto
+        tip = try c.decodeIfPresent(TipSettings.self, forKey: .tip) ?? TipSettings()
+        contact = try c.decodeIfPresent(ContactSettings.self, forKey: .contact) ?? ContactSettings()
+        captureInk = try c.decodeIfPresent(Bool.self, forKey: .captureInk) ?? false
+    }
 
     /// True when switching from `other` requires rebuilding the pipeline stages (not just the engine configuration).
     func stagesDiffer(from other: TrackingSettings) -> Bool {
-        tip != other.tip || contact != other.contact
+        tip != other.tip || contact != other.contact || captureInk != other.captureInk
     }
 
     /// Clamps values into sane ranges (up threshold strictly below the down threshold, frame counts ≥ 1).

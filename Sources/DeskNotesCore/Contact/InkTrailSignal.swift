@@ -20,9 +20,11 @@ struct InkReading: Sendable, Equatable {
 /// sides, unlike a wide faint shadow) that is darker than the background model (the desk as it looked before the pen
 /// arrived; unknown counts as new) means the pen drew there; a clean window means it moved on in the air. Found ink
 /// counts less the older the visit (the pen may have stopped and lifted since); clean desk counts fully. Positions
-/// where the tip dwelt for several frames are ignored (ink there is stale by the time it can be seen). While the tip
-/// keeps moving with nothing judgeable (trail under the pen), ink seen in the last frames weakly persists unless a
-/// clean trail appeared since.
+/// where the tip dwelt for several frames are ignored (ink there is stale by the time it can be seen), and so are
+/// positions the pen body now lies over (a pen pushed away from the grip covers its own trail; a light pen body there
+/// would read as clean desk). A window showing an old line (ink the background already had) is not clean: the pen may
+/// be retracing old ink. While the pen is down and the tip keeps moving with nothing judgeable (trail under the pen),
+/// ink seen in the last frames weakly persists unless a clean trail appeared since.
 struct InkTrailSignal: Sendable {
     struct Entry: Sendable, Equatable {
         var position: Vec2
@@ -58,9 +60,15 @@ struct InkTrailSignal: Sendable {
     /// Search radius (pixels) around a visited position (covers tip jitter and the line width).
     static func searchRadius(palm: Double) -> Int { Int(max(3, 0.026 * palm).rounded()) }
 
-    /// Judges the trail against the current frame, then records `tip` (pixel space) for frame `frame`.
+    /// Old-line pixels (thin dark line the background already had) in a judged window from which it is not clean.
+    static let oldLinePixels = 2
+
+    /// Judges the trail against the current frame, then records `tip` (pixel space) for frame `frame`. `pen` (the
+    /// refined pen at `tip`) excludes trail positions under the pen body; `isDown` is the current contact state (only a
+    /// down pen keeps recent ink alive while nothing can be judged).
     mutating func update(
-        tip: Vec2?, frame: Int, roi: SmoothedROI, background: BackgroundModel, mask: RegionMask, palm: Double
+        tip: Vec2?, frame: Int, roi: SmoothedROI, background: BackgroundModel, mask: RegionMask, palm: Double,
+        pen: PenObservation? = nil, isDown: Bool = true
     ) -> InkReading {
         var reading = InkReading()
         if let tip {
@@ -76,6 +84,7 @@ struct InkTrailSignal: Sendable {
                 guard e.lastFrame - e.firstFrame <= Self.maxDwell, e.position.distance(to: tip) >= minDist else {
                     continue
                 }
+                if let pen, Self.isUnderPen(e.position, pen: pen, margin: Double(radius)) { continue }
                 guard
                     let ratio = Self.darkness(
                         at: e.position, radius: radius, roi: roi, background: background, mask: mask, frame: frame)
@@ -98,11 +107,12 @@ struct InkTrailSignal: Sendable {
                 reading.evidence = (foundWeight - cleanWeight) / total
                 if reading.found > 0 { lastFoundFrame = frame }
                 if reading.clean > 0 { lastCleanFrame = frame }
-            } else if let last = lastTip, last.distance(to: tip) >= 0.5 * minDist, frame - lastFoundFrame <= 3,
+            } else if isDown, let last = lastTip, last.distance(to: tip) >= 0.5 * minDist, frame - lastFoundFrame <= 3,
                 lastCleanFrame < lastFoundFrame
             {
                 // Still moving, nothing judgeable yet (e.g. the trail is under the pen): ink seen a moment ago and
                 // no clean trail since — a pen lifting while it moves leaves clean desk behind within a frame or two.
+                // Only keeps a stroke alive: while up it would start one from a single (possibly old) ink reading.
                 reading.evidence = 0.5
             }
             lastTip = tip
@@ -112,6 +122,14 @@ struct InkTrailSignal: Sendable {
         }
         trail.removeAll { frame - $0.lastFrame > Self.memoryFrames }
         return reading
+    }
+
+    /// Whether `p` lies over the body of `pen` (between the tip and the grip, within the body radius plus `margin`).
+    static func isUnderPen(_ p: Vec2, pen: PenObservation, margin: Double) -> Bool {
+        let v = p - pen.tip
+        let along = v.dot(pen.axis)
+        let across = abs(v.dot(pen.axis.perpendicular))
+        return along > 0 && along < pen.length && across < pen.radius + margin
     }
 
     /// Marks recent trail positions in `mask` (`RegionMask.trail`) so the background model keeps them frozen.
@@ -132,7 +150,8 @@ struct InkTrailSignal: Sendable {
     }
 
     /// Judges the window around `p` on frame `frame`: ink = thin dark line pixels (`RegionMask.ink`) that are new
-    /// (darker than the background model, where known); clean = no thin dark line and no darkening. Ratios are
+    /// (darker than the background model, where known); clean = no new thin dark line, fewer than `oldLinePixels` old
+    /// ones and no darkening. Ratios are
     /// divided by the window's own gain (median current/background of its non-ink pixels), so exposure drift and a
     /// hand shadow over old ink do not read as new ink. Stale background pixels are ignored. Nil when too little of
     /// the window is observable.
@@ -183,7 +202,8 @@ struct InkTrailSignal: Sendable {
         let newInner = lines.filter { $0.inner && $0.ratio <= threshold }.count
         let newNear = lines.filter { $0.ratio <= threshold }.count
         let ink = newInner >= 2
-        let clean = newNear == 0 && Double(minRatio) >= cleanRatio
+        let oldNear = lines.count - newNear
+        let clean = newNear == 0 && oldNear < oldLinePixels && Double(minRatio) >= cleanRatio
         return (Double(minRatio), ink, clean)
     }
 }

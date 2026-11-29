@@ -87,6 +87,14 @@ struct SettingsView: View {
                     "Frames to up: \(model.trackingSettings.contact.framesToUp)",
                     value: $model.trackingSettings.contact.framesToUp, in: 1...10)
             }
+            Section("Experimental") {
+                Toggle("Capture real ink (experimental)", isOn: $model.trackingSettings.captureInk)
+                Text(
+                    "Shows the ink the camera sees on the paper in place of the tracked strokes it belongs to. "
+                        + "Changing it restarts tracking; captured ink stays on the canvas."
+                )
+                .font(.caption).foregroundStyle(.secondary)
+            }
             Section("Recording") {
                 Button(
                     model.isRecording ? "Stop Recording" : "Record Frames",
