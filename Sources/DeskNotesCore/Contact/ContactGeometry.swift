@@ -82,10 +82,31 @@ struct RegionMask: Sendable {
         let w = rect.width
         let rx0 = rect.x0
         let ry0 = rect.y0
+        // Per row, only the pixels near the part of the segment within reach of the row are tested: a pixel inside
+        // the capsule lies within its radius (≤ `reach` − 1) of its closest segment point, so that point's y is within
+        // reach of the row and the pixel's x within reach of that point's x (the 1 px of slack covers rounding). The
+        // test itself is unchanged, so exactly the same pixels are set.
+        let span = reach + 1
         bits.withUnsafeMutableBufferPointer { buf in
             for y in y0..<y1 {
                 let py = Double(y) + 0.5 - a.y
-                for x in x0..<x1 {
+                var t0 = 0.0
+                var t1 = 1.0
+                if abs(d.y) > 1e-9 {
+                    let ta = (py - span) / d.y
+                    let tb = (py + span) / d.y
+                    t0 = max(min(ta, tb), 0)
+                    t1 = min(max(ta, tb), 1)
+                    if t0 > t1 { continue }
+                } else if abs(py) > span {
+                    continue
+                }
+                let xa = a.x + d.x * t0
+                let xb = a.x + d.x * t1
+                let lo = Int(min(max((min(xa, xb) - span - 1).rounded(.down), Double(x0)), Double(x1)))
+                let hi = Int(min(max((max(xa, xb) + span + 1).rounded(.up), Double(x0)), Double(x1)))
+                guard lo < hi else { continue }
+                for x in lo..<hi {
                     let px = Double(x) + 0.5 - a.x
                     var t = (px * d.x + py * d.y) * inv
                     t = t < 0 ? 0 : (t > 1 ? 1 : t)
