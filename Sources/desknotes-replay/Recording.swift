@@ -3,6 +3,8 @@ import DeskNotesCore
 import Foundation
 
 func runRecordingCommand(_ options: ReplayOptions) throws {
+    // The app tracks on a user-interactive queue: time the replay at the same QoS (performance cores).
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
     let dir = URL(fileURLWithPath: options.recordingDir!)
     let reader = try RecordingReader(directory: dir)
     let labels = try options.labels.map(loadLabels)

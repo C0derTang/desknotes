@@ -745,8 +745,7 @@ public struct PenTraceDetector {
                     profile[j] = 0
                     continue
                 }
-                let c = sampler.sample(p)
-                let (r0, r1, r2) = barResponses(sampler, center: c, at: p, normal: normal)
+                let (r0, r1, r2) = barResponses(sampler, center: sampler.sampleBGRA(p), at: p, normal: normal)
                 profile[j] = max(max(max(0, r0), r1), r2)
             }
             // Local maxima (non-maximum suppression over ±5 px), two strongest per station.
@@ -813,7 +812,8 @@ public struct PenTraceDetector {
             if idle && requireSkin && (lastSkin >= 0 ? n - lastSkin > skinReach : n > skinlessLimit) { break }
             let p = grip + dir * s
             guard sampler.contains(p, margin: 2) else { break }
-            let c = sampler.sample(p)
+            let c4 = sampler.sampleBGRA(p)
+            let c = RGBSampler.rgb(c4)
             // With a skin-exit requirement only the pen beyond the fingers counts: skin itself is no pen.
             if requireSkin && PenGeometry.isSkin(c) {
                 buffer[n] = 0
@@ -823,7 +823,7 @@ public struct PenTraceDetector {
                 s += Self.rayStep
                 continue
             }
-            let (r0, r1, r2) = barResponses(sampler, center: c, at: p, normal: normal)
+            let (r0, r1, r2) = barResponses(sampler, center: c4, at: p, normal: normal)
             let bestResponse = max(r0, r1, r2)
             // The narrowest offset that (nearly) explains the response: thin lines (ink) pick the smallest.
             let bestOffset = r0 >= 0.85 * bestResponse ? 0 : (r1 >= 0.85 * bestResponse ? 1 : 2)
@@ -941,17 +941,30 @@ struct RGBSampler {
         Int(truncatingIfNeeded: (v + 0x1p52).bitPattern & 0x000F_FFFF_FFFF_FFFF)
     }
 
-    /// The BGRA pixel at byte offset `i`, as floats (lanes B, G, R, A).
+    /// The BGRA pixel at byte offset `i`, as floats (lanes B, G, R and a zero alpha lane, which keeps the
+    /// interpolation vectorized).
     @inline(__always) private func pixel4(_ i: Int) -> SIMD4<Float> {
-        SIMD4<Float>(UnsafeRawPointer(base + i).loadUnaligned(as: SIMD4<UInt8>.self))
+        let bgr = UnsafeRawPointer(base + i).loadUnaligned(as: UInt32.self).littleEndian & 0x00FF_FFFF
+        return SIMD4<Float>(unsafeBitCast(bgr, to: SIMD4<UInt8>.self))
     }
 
-    /// Interpolates all four BGRA lanes at once (each lane with the same per-channel arithmetic as a scalar
-    /// interpolation, so the result is bit-identical to interpolating R, G and B separately).
+    /// Bilinear RGB sample at `p` (see `sampleBGRA`).
+    @inline(__always) func sample(_ p: Vec2) -> SIMD3<Float> {
+        Self.rgb(sampleBGRA(p))
+    }
+
+    /// The R, G, B lanes of a `sampleBGRA` result.
+    @inline(__always) static func rgb(_ v: SIMD4<Float>) -> SIMD3<Float> {
+        SIMD3(v[2], v[1], v[0])
+    }
+
+    /// Bilinear sample at `p` in BGRA lane order (alpha zero). All four lanes are interpolated at once, each with the
+    /// same per-channel arithmetic as a scalar interpolation, so the R, G, B lanes are bit-identical to interpolating
+    /// each channel separately.
     ///
     /// The hot path of every pen trace, so it avoids trapping conversions and overflow checks: coordinates are clamped
     /// into the image first and the integer indices are clamped again (memory-safe for any input, NaN included).
-    @inline(__always) func sample(_ p: Vec2) -> SIMD3<Float> {
+    @inline(__always) func sampleBGRA(_ p: Vec2) -> SIMD4<Float> {
         let fx = min(max(p.x - 0.5, 0), Double(width - 1))
         let fy = min(max(p.y - 0.5, 0), Double(height - 1))
         // fx, fy ≥ 0: truncation is the floor, and floor(fx) == Double(Int(fx)) exactly.
@@ -971,8 +984,7 @@ struct RGBSampler {
         let d = pixel4((row1 &+ x1) &* 4)
         let top = a + (b - a) * tx
         let bottom = c + (d - c) * tx
-        let v = top + (bottom - top) * ty
-        return SIMD3(v[2], v[1], v[0])
+        return top + (bottom - top) * ty
     }
 }
 
@@ -995,26 +1007,34 @@ struct RGBSampler {
     return v.squareRoot()
 }
 
-/// `barResponse` at the three `PenTraceDetector.sideOffsets` (3.5, 5.5 and 8.5 px) in one pass: the inner samples of
-/// the 8.5 px offset (at 8.5 − 3 = 5.5 px) are the outer samples of the 5.5 px one, so they are sampled once.
-/// Bit-identical to three `barResponse` calls.
+/// `barResponse` at the three `PenTraceDetector.sideOffsets` (3.5, 5.5 and 8.5 px) in one pass, on BGRA samples
+/// (`RGBSampler.sampleBGRA`, center `c` included): the inner samples of the 8.5 px offset (at 8.5 − 3 = 5.5 px) are the
+/// outer samples of the 5.5 px one, so they are sampled once. Bit-identical to three `barResponse` calls.
 @inline(__always) func barResponses(
-    _ sampler: RGBSampler, center c: SIMD3<Float>, at p: Vec2, normal n: Vec2
+    _ sampler: RGBSampler, center c: SIMD4<Float>, at p: Vec2, normal n: Vec2
 ) -> (Float, Float, Float) {
-    let l0 = sampler.sample(p + n * 3.5)
-    let r0 = sampler.sample(p - n * 3.5)
-    let l1 = sampler.sample(p + n * 5.5)
-    let r1 = sampler.sample(p - n * 5.5)
-    let il1 = sampler.sample(p + n * 2.5)
-    let ir1 = sampler.sample(p - n * 2.5)
-    let l2 = sampler.sample(p + n * 8.5)
-    let r2 = sampler.sample(p - n * 8.5)
+    let l0 = sampler.sampleBGRA(p + n * 3.5)
+    let r0 = sampler.sampleBGRA(p - n * 3.5)
+    let l1 = sampler.sampleBGRA(p + n * 5.5)
+    let r1 = sampler.sampleBGRA(p - n * 5.5)
+    let il1 = sampler.sampleBGRA(p + n * 2.5)
+    let ir1 = sampler.sampleBGRA(p - n * 2.5)
+    let l2 = sampler.sampleBGRA(p + n * 8.5)
+    let r2 = sampler.sampleBGRA(p - n * 8.5)
     let v0 = min(squaredColorDistance(c, l0), squaredColorDistance(c, r0))
     let outer1 = min(squaredColorDistance(c, l1), squaredColorDistance(c, r1))
     let v1 = max(outer1, min(squaredColorDistance(il1, l1), squaredColorDistance(ir1, r1)))
     let outer2 = min(squaredColorDistance(c, l2), squaredColorDistance(c, r2))
     let v2 = max(outer2, min(squaredColorDistance(l1, l2), squaredColorDistance(r1, r2)))
     return (v0.squareRoot(), v1.squareRoot(), v2.squareRoot())
+}
+
+/// `squaredColorDistance` of two BGRA samples: the same sum, in the same R, G, B order, so bit-identical (the alpha
+/// lane of `RGBSampler.sampleBGRA` is zero, and adding +0 to a sum of squares changes nothing).
+@inline(__always) func squaredColorDistance(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> Float {
+    let d = a - b
+    let q = d * d
+    return (q[2] + q[1] + q[0] + q[3]) / 3
 }
 
 /// Color distance in 8-bit units: RGB Euclidean distance / √3 (a pure luma step of Δ gives Δ).
