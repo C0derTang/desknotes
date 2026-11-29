@@ -935,6 +935,12 @@ struct RGBSampler {
         return SIMD3(Float(base[i + 2]), Float(base[i + 1]), Float(base[i]))
     }
 
+    /// The non-negative integer value of an integer-valued `v` in [0, 2⁵²) without a trapping conversion (adding 2⁵²
+    /// puts it exactly into the mantissa bits); always in [0, 2⁵²).
+    @inline(__always) private static func index(_ v: Double) -> Int {
+        Int(truncatingIfNeeded: (v + 0x1p52).bitPattern & 0x000F_FFFF_FFFF_FFFF)
+    }
+
     /// The BGRA pixel at byte offset `i`, as floats (lanes B, G, R, A).
     @inline(__always) private func pixel4(_ i: Int) -> SIMD4<Float> {
         SIMD4<Float>(UnsafeRawPointer(base + i).loadUnaligned(as: SIMD4<UInt8>.self))
@@ -942,21 +948,27 @@ struct RGBSampler {
 
     /// Interpolates all four BGRA lanes at once (each lane with the same per-channel arithmetic as a scalar
     /// interpolation, so the result is bit-identical to interpolating R, G and B separately).
+    ///
+    /// The hot path of every pen trace, so it avoids trapping conversions and overflow checks: coordinates are clamped
+    /// into the image first and the integer indices are clamped again (memory-safe for any input, NaN included).
     @inline(__always) func sample(_ p: Vec2) -> SIMD3<Float> {
         let fx = min(max(p.x - 0.5, 0), Double(width - 1))
         let fy = min(max(p.y - 0.5, 0), Double(height - 1))
-        let x0 = Int(fx)
-        let y0 = Int(fy)
-        let x1 = min(x0 + 1, width - 1)
-        let y1 = min(y0 + 1, height - 1)
-        let tx = Float(fx - Double(x0))
-        let ty = Float(fy - Double(y0))
-        let row0 = y0 * width
-        let row1 = y1 * width
-        let a = pixel4((row0 + x0) * 4)
-        let b = pixel4((row0 + x1) * 4)
-        let c = pixel4((row1 + x0) * 4)
-        let d = pixel4((row1 + x1) * 4)
+        // fx, fy ≥ 0: truncation is the floor, and floor(fx) == Double(Int(fx)) exactly.
+        let flx = fx.rounded(.down)
+        let fly = fy.rounded(.down)
+        let x0 = min(Self.index(flx), width &- 1)
+        let y0 = min(Self.index(fly), height &- 1)
+        let x1 = min(x0 &+ 1, width &- 1)
+        let y1 = min(y0 &+ 1, height &- 1)
+        let tx = Float(fx - flx)
+        let ty = Float(fy - fly)
+        let row0 = y0 &* width
+        let row1 = y1 &* width
+        let a = pixel4((row0 &+ x0) &* 4)
+        let b = pixel4((row0 &+ x1) &* 4)
+        let c = pixel4((row1 &+ x0) &* 4)
+        let d = pixel4((row1 &+ x1) &* 4)
         let top = a + (b - a) * tx
         let bottom = c + (d - c) * tx
         let v = top + (bottom - top) * ty

@@ -360,30 +360,42 @@ enum PenLineRefiner {
         let stationCount = stations.count
         let offsets = stations.map { pen.length * $0 - sMid }
         let reachD = Double(reach)
+        let upper = Double(count - 2)
+        let channelStride = stationCount * count
+        // Station centers of one (offset, tilt) pair; scratch reused across pairs.
+        var centers = [Double](repeating: 0, count: stationCount)
         grad.withUnsafeBufferPointer { gp in
-            // Linear interpolation of channel `ch`'s gradient at station `k`, profile offset `t`.
-            @inline(__always) func g(_ ch: Int, _ k: Int, _ t: Double) -> Double {
+            // Linear interpolation of the three channels' gradients at station `k`, profile offset `t` (all three
+            // share the interpolation position, so it is computed once). Each channel's value is exactly the
+            // per-channel interpolation `gp[i] * (1 - u) + gp[i + 1] * u` (0 outside the profile).
+            @inline(__always) func g3(_ k: Int, _ t: Double) -> SIMD3<Double> {
                 let f = t + reachD
-                guard f >= 1, f < Double(count - 2) else { return 0 }
+                guard f >= 1, f < upper else { return .zero }
                 let i = Int(f)
                 let u = f - Double(i)
-                let row = (ch * stationCount + k) * count
-                return gp[row + i] * (1 - u) + gp[row + i + 1] * u
+                let v = 1 - u
+                let row = k * count + i
+                let r1 = row + channelStride
+                let r2 = r1 + channelStride
+                return SIMD3(
+                    gp[row] * v + gp[row + 1] * u, gp[r1] * v + gp[r1 + 1] * u, gp[r2] * v + gp[r2 + 1] * u)
             }
             var o = -maxShift
             while o <= maxShift + 1e-9 {
                 for beta in betas {
+                    for k in 0..<stationCount { centers[k] = o + beta * offsets[k] }
                     for ri in 0..<radii.count {
                         let r = radii[ri]
-                        var score = 0.0
-                        for ch in 0..<channels {
-                            var sum = 0.0
-                            for k in 0..<stationCount {
-                                let c = o + beta * offsets[k]
-                                sum += g(ch, k, c - r) - g(ch, k, c + r)
-                            }
-                            score += abs(sum)
+                        // Per channel, the same sum over the stations in the same order as one channel at a time.
+                        var sum = SIMD3<Double>.zero
+                        for k in 0..<stationCount {
+                            let c = centers[k]
+                            sum += g3(k, c - r) - g3(k, c + r)
                         }
+                        var score = 0.0
+                        score += abs(sum.x)
+                        score += abs(sum.y)
+                        score += abs(sum.z)
                         if score > perRadius[ri].score { perRadius[ri] = (score, o, beta) }
                     }
                 }
