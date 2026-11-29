@@ -95,6 +95,8 @@ import Testing
             Probe(name: "±1 px wobble every 4 frames", seed: 8, wobble: Vec2(1, 1)),
             Probe(name: "(-11, -9) knock", seed: 7, nudge: Vec2(-11, -9)),
             Probe(name: "(-14, -12) knock", seed: 7, nudge: Vec2(-14, -12)),
+            Probe(name: "(8, 6) slide", seed: 38, slide: Vec2(8, 6)),
+            Probe(name: "(-6, 8) slide", seed: 40, slide: Vec2(-6, 8)),
         ]
 
         @Test(arguments: probes)
@@ -102,12 +104,16 @@ import Testing
             Self.check(probe)
         }
 
-        /// A fresh seed range (DESKNOTES_INK_SWEEP=1 only: about 5 minutes): still, sliding and (4, 3)-nudged pages;
-        /// at least 95 % of the cases meet the probe bounds.
+        /// A fresh seed range (DESKNOTES_INK_SWEEP=1 only: about 9 minutes): still, (3, 4)-sliding and (4, 3)-nudged
+        /// pages, at least 95 % of which meet the probe bounds; and pages sliding (8, 6) or (−6, 8) px while the word is
+        /// written (the drift lags such a slide), at least 75 % of which do (`development` before #77: 4 of 16 on seeds
+        /// 33–40).
         @Test func freshSeeds() {
             guard ProcessInfo.processInfo.environment["DESKNOTES_INK_SWEEP"] == "1" else { return }
             var cases = 0
             var passed = 0
+            var slides = 0
+            var slidesPassed = 0
             for seed in UInt64(20)...40 {
                 let probes = [
                     Probe(name: "still", seed: seed), Probe(name: "slide (3, 4)", seed: seed, slide: Vec2(3, 4)),
@@ -118,9 +124,15 @@ import Testing
                     cases += 1
                     if Self.passes(h, w) { passed += 1 }
                 }
+                for slide in [Vec2(8, 6), Vec2(-6, 8)] {
+                    let (h, w) = Self.measure(Probe(name: "large slide", seed: seed, slide: slide))
+                    slides += 1
+                    if Self.passes(h, w) { slidesPassed += 1 }
+                }
             }
-            print("[ink probe] sweep: \(passed) of \(cases) cases pass")
+            print("[ink probe] sweep: \(passed) of \(cases) cases pass; large slides: \(slidesPassed) of \(slides)")
             #expect(passed * 100 >= cases * 95)
+            #expect(slidesPassed * 100 >= slides * 75)
         }
     }
 #endif

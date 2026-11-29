@@ -12,10 +12,8 @@ extension InkCapture {
         var e: [Float] = []
         var gx: [Float] = []
         var gy: [Float] = []
-        /// Position on the page relative to its center (units of `linearScale` raster pixels), for the page's linear
-        /// deformation.
+        /// Page raster x (to split the points into a left and a right half).
         var u: [Float] = []
-        var v: [Float] = []
         /// Index of each block's first point (plus the total count at the end).
         var blockStart: [Int] = []
         /// The blocks the page-wide estimate uses (every k-th, within `maxAlignPoints` points), and their point count.
@@ -36,7 +34,6 @@ extension InkCapture {
             gx.removeLast(gx.count - n)
             gy.removeLast(gy.count - n)
             u.removeLast(u.count - n)
-            v.removeLast(v.count - n)
         }
 
         mutating func removeAll() {
@@ -47,7 +44,6 @@ extension InkCapture {
             gx.removeAll(keepingCapacity: true)
             gy.removeAll(keepingCapacity: true)
             u.removeAll(keepingCapacity: true)
-            v.removeAll(keepingCapacity: true)
             blockStart.removeAll(keepingCapacity: true)
             globalBlocks.removeAll(keepingCapacity: true)
             globalCount = 0
@@ -85,10 +81,15 @@ extension InkCapture {
     static let stillLevelRate: Float = 0.1
     static let unexplainedSlowdown: Float = 10
 
-    /// Basins: shifting the alignment by `basinStep` raster pixels along x or y must cost at least `basinRatio` times
-    /// more, or the frame is on the plateau where nothing fits (misaligned by more than the structure is wide).
+    /// Basins: how much more shifting an alignment by `basinStep` raster pixels along x or y costs (the curvature). A
+    /// jump candidate needs a curvature of at least `basinRatio`; the frame's own fine step is off any basin (misaligned
+    /// by more than the structure is wide, so nothing fits) when its curvature's excess over 1 is below `basinShare`
+    /// of the median excess over the last `curvatureWindow` frames without a sudden mismatch (real pages are blurrier
+    /// than synthetic ones, and their basins shallower).
     static let basinStep = 2.0
     static let basinRatio: Float = 1.3
+    static let basinShare = 0.15
+    static let curvatureWindow = 31
 
     /// Jump candidates per frame (refined from the cheapest grid shifts at least `seedSpacing` raster pixels apart),
     /// kept when at most `candidateSpread` times the frame's best candidate's cost.
@@ -104,29 +105,18 @@ extension InkCapture {
     static let dominance: Float = 1.5
 
     /// A frame whose own fine step is longer than `ownStep` raster pixels is judged on it (not on the smoothed drift)
-    /// when the points left and right of their median agree on it within `splitTolerance`, and not judged otherwise.
+    /// when the points left and right of their median agree on it within `splitTolerance`. Otherwise, when the two
+    /// halves' own steps are at most `maxHalfGap` apart (the page bends a little), each half of the page is judged on
+    /// its own step; else the frame is not judged.
     static let ownStep = 0.75
     static let splitTolerance = 0.3
-
-    /// The page's linear deformation: coordinates in units of `linearScale` raster pixels from the page center; each
-    /// Gauss–Newton step damped per point by `linearDamping` for the terms along the lines (x), `verticalDamping` for
-    /// those across them (y: the points mostly lie along one or two lines of writing, so they say little about it)
-    /// and `translationDamping` for the translation, at most `maxLinearStep` per coefficient; `linearGain` of the result
-    /// is applied, and the coefficients stay within ±`maxLinear`.
-    static let linearScale = 100.0
-    static let linearDamping = 0.005
-    static let verticalDamping = 0.05
-    static let translationDamping = 0.0001
-    static let maxLinearStep = 0.5
-    static let linearGain = 0.15
-    static let maxLinear = 4.0
+    static let maxHalfGap = 1.5
 
     /// Largest |log residual| one alignment point contributes.
     static let alignResidualClamp: Float = 0.2
 
     /// Registers this frame with the page, before its tiles are judged; returns whether the page jumped (the next few
-    /// frames settle) and whether the frame may be judged at all. The page model is a translation (`pageDrift`) plus a
-    /// small linear deformation (`pageLinear`: the page bends and turns a little under the hand), both smoothed.
+    /// frames settle) and whether the frame may be judged at all.
     ///
     /// Points: every other pixel of the `tiles` whose frozen structure (rules, margin, holes, old and captured ink) has
     /// a gradient, away from hands and the pen (`nearOccluders`) and from the fresh ink around the pen (`pen`, page
@@ -141,10 +131,9 @@ extension InkCapture {
     ///    `minJumpGain` per point) cheaper than what the fine step explains, and in a basin of its own. Every frame
     ///    votes for each of its candidates (handwriting, rules and a partial view can make a wrong shift the cheapest
     ///    on one frame); a jump is applied once enough frames agree (see `jumpVotes`). Frames with candidates not yet
-    ///    confirmed are not judged.
-    /// 3. The smoothed drift takes `fineGain` of a Gauss–Newton step of translation and linear deformation. A frame
-    ///    whose own fine step is long is judged on it when two halves of its points agree on it (the page rocking),
-    ///    and not judged otherwise; nor is a sudden mismatch off any basin (a knock not found yet).
+    ///    confirmed are not judged, nor is a sudden mismatch whose fine step is off any basin (a knock not found yet).
+    /// 3. The smoothed drift takes `fineGain` of the fine step. A frame whose own fine step is long (the page rocking,
+    ///    or the drift lagging a slide) is judged on that step, or each half of the page on its own (see `ownStep`).
     mutating func align(
         tiles: [Int], frame: FrameInput, mapping: any DeskMapping, nearOccluders: Occluders, pen: Vec2?,
         freshRadius: Double
@@ -166,8 +155,15 @@ extension InkCapture {
         let explained = min(still, fineCost)
         let level = explained / Float(count)
         let sudden = level >= Self.jumpSurge * stillLevel
-        // Whether the fine step lands in a basin matters only on a sudden mismatch.
-        let inBasin = !sudden || isBasin(at: fine, cost: fineCost, blocks: blocks, luma: luma)
+        // Whether the fine step lands in a basin, relative to how curved the cost usually is (real pages are blurrier
+        // and their basins shallower than synthetic ones).
+        let excess = Double(curvature(at: fine, cost: fineCost, blocks: blocks, luma: luma)) - 1
+        let usual = recentCurvature.isEmpty ? 1 : recentCurvature.sorted()[recentCurvature.count / 2]
+        let inBasin = !sudden || excess >= Self.basinShare * usual
+        if !sudden {
+            recentCurvature.append(excess)
+            if recentCurvature.count > Self.curvatureWindow { recentCurvature.removeFirst() }
+        }
         var bestCost = explained
         var candidates: [(d: Vec2, cost: Float)] = []
         if sudden {
@@ -190,26 +186,29 @@ extension InkCapture {
         }
         // Fine tracking alone is noisy (a few tenths of a pixel per frame on a still page, more on real frames, whose
         // page also bends): smooth it.
-        let solution = affineStep(blocks: blocks, luma: luma)
-        let delta = solution.shift * c.fineGain
+        priorDrift = pageDrift
+        let delta = fine * c.fineGain
         pageDrift += delta
-        let m = Self.maxLinear
-        let linear = pageLinear + solution.linear * Self.linearGain
-        pageLinear = SIMD4<Double>(
-            min(max(linear[0], -m), m), min(max(linear[1], -m), m), min(max(linear[2], -m), m),
-            min(max(linear[3], -m), m))
         return (delta.length > c.settleStep, !(sudden && !inBasin))
     }
 
     /// Where tile `t` lies in this frame (page → desk raster pixels) and whether it may be judged (see `align`).
     func tileRegistration(_ t: Int) -> (drift: Vec2, judge: Bool) {
-        let base = baseDrift(t)
-        guard frameShift != .zero else { return (base, true) }
-        return (base + frameShift, frameSure)
+        guard frameShift != .zero else { return (pageDrift, true) }
+        // The frame's own step was measured from the drift before this frame's update.
+        if frameSure { return (priorDrift + frameShift, true) }
+        guard halves else { return (pageDrift, false) }
+        let x = (Double(t % tileColumns) + 0.5) * Double(configuration.tileSize)
+        return (priorDrift + (x < splitX ? halfLeft : halfRight), true)
     }
 
     /// Whether drift change `d` (costing `cost`) sits in a basin (see `basinRatio`).
     private mutating func isBasin(at d: Vec2, cost: Float, blocks: [Int], luma: LumaImage) -> Bool {
+        curvature(at: d, cost: cost, blocks: blocks, luma: luma) >= Self.basinRatio
+    }
+
+    /// How much more shifting drift change `d` (costing `cost`) by `basinStep` costs (the larger of x and y).
+    private mutating func curvature(at d: Vec2, cost: Float, blocks: [Int], luma: LumaImage) -> Float {
         let s = Self.basinStep
         let x =
             (alignmentCost(d + Vec2(s, 0), blocks: blocks, luma: luma)
@@ -217,7 +216,7 @@ extension InkCapture {
         let y =
             (alignmentCost(d + Vec2(0, s), blocks: blocks, luma: luma)
                 + alignmentCost(d - Vec2(0, s), blocks: blocks, luma: luma)) / 2
-        return max(x, y) >= Self.basinRatio * cost
+        return max(x, y) / max(cost, 1e-9)
     }
 
     /// This frame's jump candidates (see `align`) and the cheapest cost found.
@@ -313,16 +312,19 @@ extension InkCapture {
         return true
     }
 
-    /// How far apart the fine shifts of the points left and right of their median are, along the directions both
-    /// halves constrain (infinite when a half constrains nothing).
+    /// The fine shifts of the points left and right of their median (`splitX`, page raster x) into `halfLeft` and
+    /// `halfRight` (`halves` when both constrain at least one direction; along a direction a half does not constrain,
+    /// the whole frame's step); returns how far apart they are along the directions both constrain (infinite when a
+    /// half constrains nothing).
     private mutating func splitDisagreement(blocks: [Int], luma: LumaImage) -> Double {
+        halves = false
         guard blocks.count >= 4 else { return 0 }
-        let xs = blocks.map { alignPoints.image[alignPoints.blockStart[$0]].x }.sorted()
+        let xs = blocks.map { alignPoints.u[alignPoints.blockStart[$0]] }.sorted()
         let median = xs[xs.count / 2]
         var left: [Int] = []
         var right: [Int] = []
         for b in blocks {
-            if alignPoints.image[alignPoints.blockStart[b]].x < median { left.append(b) } else { right.append(b) }
+            if alignPoints.u[alignPoints.blockStart[b]] < median { left.append(b) } else { right.append(b) }
         }
         let a = fineShift(blocks: left, luma: luma)
         let b = fineShift(blocks: right, luma: luma)
@@ -333,9 +335,17 @@ extension InkCapture {
         let ta = minEigen * Double(a.points)
         let tb = minEigen * Double(b.points)
         guard ea.l1 >= ta, eb.l1 >= tb else { return .infinity }
-        let d = a.shift - b.shift
         let fullA = ea.l2 >= ta
         let fullB = eb.l2 >= tb
+        let l = fullA ? a.shift : a.shift + ea.v2 * frameShift.dot(ea.v2)
+        let r = fullB ? b.shift : b.shift + eb.v2 * frameShift.dot(eb.v2)
+        if l.distance(to: r) <= Self.maxHalfGap {
+            splitX = Double(median)
+            halfLeft = l
+            halfRight = r
+            halves = true
+        }
+        let d = a.shift - b.shift
         if fullA && fullB { return d.length }
         // One of them constrains a single direction: compare along it.
         return abs(d.dot(fullA ? eb.v1 : ea.v1))
@@ -354,25 +364,6 @@ extension InkCapture {
         return (l1, v1, l2, v1.perpendicular)
     }
 
-    /// The page drift at tile `t` (page → desk raster pixels): the translation plus the linear deformation at the
-    /// tile's center.
-    func baseDrift(_ t: Int) -> Vec2 {
-        guard pageLinear != .zero, tileColumns > 0 else { return pageDrift }
-        let size = Double(configuration.tileSize)
-        let cx = (Double(t % tileColumns) + 0.5) * size
-        let cy = (Double(t / tileColumns) + 0.5) * size
-        return driftAt(Vec2(cx, cy))
-    }
-
-    /// The page drift at page raster point `p`.
-    func driftAt(_ p: Vec2) -> Vec2 {
-        guard pageLinear != .zero else { return pageDrift }
-        let u = (p.x - Double(rasterW) / 2) / Self.linearScale
-        let v = (p.y - Double(rasterH) / 2) / Self.linearScale
-        let l = pageLinear
-        return pageDrift + Vec2(l[0] * u + l[1] * v, l[2] * u + l[3] * v)
-    }
-
     /// Lucas–Kanade from no change over `blocks` (see `align`).
     private mutating func fineShift(blocks: [Int], luma: LumaImage) -> FineShift {
         var result = FineShift()
@@ -388,124 +379,8 @@ extension InkCapture {
         return result
     }
 
-    /// Two Gauss–Newton steps of the page's translation and linear deformation from no change over `blocks`, damped
-    /// (see `linearDamping`: points close together say little about the deformation).
-    private mutating func affineStep(blocks: [Int], luma: LumaImage) -> (shift: Vec2, linear: SIMD4<Double>) {
-        var t = Vec2.zero
-        var l = SIMD4<Double>.zero
-        let clamp = Self.alignResidualClamp
-        let starts = alignPoints.blockStart
-        var a = [Double](repeating: 0, count: 36)
-        var b = [Double](repeating: 0, count: 6)
-        for _ in 0..<2 {
-            alignmentResiduals(t, blocks: blocks, luma: luma, linear: l)
-            // The normal equations' upper triangle (j = (gx, gy, gx u, gx v, gy u, gy v)) and right-hand side.
-            var s00 = 0.0, s01 = 0.0, s02 = 0.0, s03 = 0.0, s04 = 0.0, s05 = 0.0
-            var s11 = 0.0, s12 = 0.0, s13 = 0.0, s14 = 0.0, s15 = 0.0
-            var s22 = 0.0, s23 = 0.0, s24 = 0.0, s25 = 0.0
-            var s33 = 0.0, s34 = 0.0, s35 = 0.0
-            var s44 = 0.0, s45 = 0.0, s55 = 0.0
-            var b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0, b4 = 0.0, b5 = 0.0
-            var n = 0
-            let points = alignPoints
-            points.residual.withUnsafeBufferPointer { res in
-                for k in blocks {
-                    for i in starts[k]..<starts[k + 1] {
-                        let raw = res[i]
-                        guard !raw.isNaN else { continue }
-                        let r = Double(min(max(raw, -clamp), clamp))
-                        let j0 = Double(points.gx[i])
-                        let j1 = Double(points.gy[i])
-                        let u = Double(points.u[i])
-                        let v = Double(points.v[i])
-                        let j2 = j0 * u
-                        let j3 = j0 * v
-                        let j4 = j1 * u
-                        let j5 = j1 * v
-                        s00 += j0 * j0
-                        s01 += j0 * j1
-                        s02 += j0 * j2
-                        s03 += j0 * j3
-                        s04 += j0 * j4
-                        s05 += j0 * j5
-                        s11 += j1 * j1
-                        s12 += j1 * j2
-                        s13 += j1 * j3
-                        s14 += j1 * j4
-                        s15 += j1 * j5
-                        s22 += j2 * j2
-                        s23 += j2 * j3
-                        s24 += j2 * j4
-                        s25 += j2 * j5
-                        s33 += j3 * j3
-                        s34 += j3 * j4
-                        s35 += j3 * j5
-                        s44 += j4 * j4
-                        s45 += j4 * j5
-                        s55 += j5 * j5
-                        b0 -= j0 * r
-                        b1 -= j1 * r
-                        b2 -= j2 * r
-                        b3 -= j3 * r
-                        b4 -= j4 * r
-                        b5 -= j5 * r
-                        n += 1
-                    }
-                }
-            }
-            a = [
-                s00, s01, s02, s03, s04, s05, s01, s11, s12, s13, s14, s15, s02, s12, s22, s23, s24, s25, s03, s13, s23,
-                s33, s34, s35, s04, s14, s24, s34, s44, s45, s05, s15, s25, s35, s45, s55,
-            ]
-            b = [b0, b1, b2, b3, b4, b5]
-            guard n > 0 else { break }
-            for p in 0..<6 {
-                var damping = Self.translationDamping
-                if p >= 2 { damping = p == 2 || p == 4 ? Self.linearDamping : Self.verticalDamping }
-                a[p * 6 + p] += damping * Double(n)
-            }
-            guard let x = Self.solve(a, b, 6) else { break }
-            var dt = Vec2(x[0], x[1])
-            if dt.length > 1 { dt /= dt.length }
-            let lm = Self.maxLinearStep
-            let dl = SIMD4<Double>(
-                min(max(x[2], -lm), lm), min(max(x[3], -lm), lm), min(max(x[4], -lm), lm), min(max(x[5], -lm), lm))
-            t += dt
-            l += dl
-        }
-        return (t, l)
-    }
-
-    /// Solves the n×n system `a` x = `b` (row-major; Gaussian elimination with partial pivoting), nil when singular.
-    static func solve(_ a: [Double], _ b: [Double], _ n: Int) -> [Double]? {
-        var m = a
-        var y = b
-        for col in 0..<n {
-            var pivot = col
-            for r in (col + 1)..<n where abs(m[r * n + col]) > abs(m[pivot * n + col]) { pivot = r }
-            guard abs(m[pivot * n + col]) > 1e-15 else { return nil }
-            if pivot != col {
-                for k in 0..<n { m.swapAt(col * n + k, pivot * n + k) }
-                y.swapAt(col, pivot)
-            }
-            for r in (col + 1)..<n {
-                let f = m[r * n + col] / m[col * n + col]
-                guard f != 0 else { continue }
-                for k in col..<n { m[r * n + k] -= f * m[col * n + k] }
-                y[r] -= f * y[col]
-            }
-        }
-        var x = [Double](repeating: 0, count: n)
-        for r in Swift.stride(from: n - 1, through: 0, by: -1) {
-            var sum = y[r]
-            for k in (r + 1)..<n { sum -= m[r * n + k] * x[k] }
-            x[r] = sum / m[r * n + r]
-        }
-        return x
-    }
-
-    /// Collects this frame's alignment points (see `align`), each tile's at its own drift; the page-wide estimate uses
-    /// at most `maxAlignPoints` of them (every k-th block).
+    /// Collects this frame's alignment points (see `align`); the page-wide estimate uses at most `maxAlignPoints` of
+    /// them (every k-th block).
     private mutating func gatherAlignPoints(
         tiles: [Int], frame: FrameInput, mapping: any DeskMapping, nearOccluders: Occluders, pen: Vec2?,
         freshRadius: Double
@@ -521,16 +396,13 @@ extension InkCapture {
         let penY = pen?.y ?? -1e9
         let minGradient = c.minAlignGradient
         let table = Self.logTable
-        let centerX = Double(w) / 2
-        let centerY = Double(h) / 2
         for t in tiles {
             let x0 = (t % tileColumns) * size
             let y0 = (t / tileColumns) * size
             let x1 = min(x0 + size, w)
             let y1 = min(y0 + size, h)
-            let shift = baseDrift(t)
             func image(_ x: Double, _ y: Double) -> Vec2 {
-                let desk = Vec2((x + shift.x) / Double(w), (y + shift.y) / Double(h))
+                let desk = Vec2((x + pageDrift.x) / Double(w), (y + pageDrift.y) / Double(h))
                 return mapping.imagePoint(fromDesk: desk) * imageSize
             }
             let c00 = image(Double(x0), Double(y0))
@@ -575,8 +447,7 @@ extension InkCapture {
                                 alignPoints.e.append(table[Int(s0)])
                                 alignPoints.gx.append(gx)
                                 alignPoints.gy.append(gy)
-                                alignPoints.u.append(Float((Double(x) + 0.5 - centerX) / Self.linearScale))
-                                alignPoints.v.append(Float((Double(y) + 0.5 - centerY) / Self.linearScale))
+                                alignPoints.u.append(Float(x) + 0.5)
                             }
                         }
                         if alignPoints.count - start >= Self.minBlockPoints {
@@ -603,29 +474,20 @@ extension InkCapture {
     }
 
     /// Residuals log(frame) − structure − block mean of the points of `blocks` into `alignPoints.residual` (NaN
-    /// off-frame), at drift change `d` (from the gather drift) plus the linear deformation change `linear`.
-    private mutating func alignmentResiduals(
-        _ d: Vec2, blocks: [Int], luma: LumaImage, linear: SIMD4<Double> = .zero
-    ) {
+    /// off-frame), at drift change `d` (from the gather drift).
+    private mutating func alignmentResiduals(_ d: Vec2, blocks: [Int], luma: LumaImage) {
         let iw = luma.width
         let ih = luma.height
         let maxX = Double(iw - 1)
         let maxY = Double(ih - 1)
         let table = Self.logTable
         let starts = alignPoints.blockStart
-        let deformed = linear != .zero
         luma.pixels.withUnsafeBufferPointer { px in
             for k in blocks {
                 var sum: Float = 0
                 var n = 0
                 for i in starts[k]..<starts[k + 1] {
-                    var o = d
-                    if deformed {
-                        let u = Double(alignPoints.u[i])
-                        let v = Double(alignPoints.v[i])
-                        o += Vec2(linear[0] * u + linear[1] * v, linear[2] * u + linear[3] * v)
-                    }
-                    let p = alignPoints.image[i] + alignPoints.jx[i] * o.x + alignPoints.jy[i] * o.y
+                    let p = alignPoints.image[i] + alignPoints.jx[i] * d.x + alignPoints.jy[i] * d.y
                     let ix = p.x - 0.5
                     let iy = p.y - 0.5
                     guard ix >= 0, iy >= 0, ix <= maxX, iy <= maxY else {

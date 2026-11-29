@@ -1,6 +1,9 @@
 import Foundation
 
 extension InkCapture {
+    /// Readings neither new nor clean in a row that end a run of new-ink readings.
+    static let runMisses: UInt8 = 2
+
     /// 8-neighborhood offsets.
     static let neighbors = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
 
@@ -139,7 +142,7 @@ extension InkCapture {
         let brighten = c.brightenRate
         let wait = Int32(c.visitWaitFrames)
         let grace = Int32(c.visitGraceFrames)
-        let delay = Int32(c.maxInkDelayFrames)
+        let lateLimit = UInt8(min(max(c.maxInkDelayReadings, 0), 255))
         let rawOffsets = RidgeFilter.offsets(distance: d, stride: sw)
         let penX = context.pen?.x ?? -1e9
         let penY = context.pen?.y ?? -1e9
@@ -186,9 +189,13 @@ extension InkCapture {
                                     if extra, !onBlank { continue }
                                     if onBlank { pending = true }
                                     let level = UInt8(min(max(qc * 255, 0), 255))
-                                    // The first dark reading since the last clean one (a reading that is neither ends
-                                    // the run, not this).
-                                    if px[g].run == 0, px[g].firstDark <= px[g].clean { px[g].firstDark = now }
+                                    // The first dark reading since the last clean one (a run ended by other readings
+                                    // keeps it), and how many quiet readings came between the pen's visit and it.
+                                    if px[g].run == 0, px[g].firstDark <= px[g].clean {
+                                        px[g].firstDark = now
+                                        px[g].late = px[g].quiet
+                                    }
+                                    px[g].misses = 0
                                     px[g].darkest = min(px[g].darkest, level)
                                     // Only readings away from the pen confirm: near it, the nib, its cone and the
                                     // apex of its shadow are thin dark lines too.
@@ -202,11 +209,11 @@ extension InkCapture {
                                     let known = clean != Self.unknown
                                     // A pale pen body or the pen's shadow over fresh ink can fake a clean reading
                                     // just after it was laid, so visits shortly before the last clean reading count.
-                                    // Fresh ink shows while the pen is at it: a line that first showed long after the
-                                    // pen's last visit is the page seen misaligned (it moved, or bends back after the
-                                    // hand leaves), not writing. Not visited (yet): the tip track may come by late, so
-                                    // wait a while.
-                                    let visited = visit >= clean - grace && px[g].firstDark - visit <= delay
+                                    // Fresh ink shows while the pen is at it: a line that first showed only after
+                                    // several quiet readings since the pen's last visit is the page seen misaligned (it
+                                    // moved, or bends back after the hand leaves), not writing. Not visited (yet): the
+                                    // tip track may come by late, so wait a while.
+                                    let visited = visit >= clean - grace && px[g].late <= lateLimit
                                     if known, !visited, now - px[g].firstDark <= wait { continue }
                                     if known, visited {
                                         ink[g] = Self.opacity(px[g].darkest)
@@ -235,11 +242,16 @@ extension InkCapture {
                                     qc >= cleanRatio && ridge < cleanRidge
                                     && RidgeFilter.contrast(cur, ci, rawOffsets) < cleanRidge
                                 let isClean = blank && qc <= cleanMax
-                                // A run of new-ink readings is consecutive: any other reading ends it (a half-dark
-                                // edge read dark now and then, as the page shifts a little, never adds up).
+                                // A run of new-ink readings ends on a clean reading, or on two other readings in a
+                                // row (a half-dark edge read dark now and then, as the page shifts a little, never adds
+                                // up; one faint or blurred reading in a stroke does not break it).
+                                if px[g].quiet < 255 { px[g].quiet += 1 }
                                 if px[g].run > 0 {
-                                    px[g].run = 0
-                                    px[g].darkest = 255
+                                    px[g].misses += 1
+                                    if isClean || px[g].misses >= Self.runMisses {
+                                        px[g].run = 0
+                                        px[g].darkest = 255
+                                    }
                                 }
                                 if extra { continue }
                                 if blank, px[g].structure == 0 { px[g].structure = UInt8(min(max(v, 1), 255)) }
