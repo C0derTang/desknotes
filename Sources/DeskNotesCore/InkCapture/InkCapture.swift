@@ -254,6 +254,15 @@ public struct InkCapture: Sendable {
     var halfRight = Vec2.zero
     /// Recent frames' cost curvature excess (see `basinShare`).
     var recentCurvature: [Double] = []
+    /// A doubt about the registration (see `align`): the cost level from before it, in-basin frames seen since, the
+    /// two halves' cost at their own steps, and which registrations fit this frame.
+    var doubtLevel: Float?
+    var calmSeen = 0
+    var halvesCost: Float = .infinity
+    var doubting = false
+    var smoothFits = true
+    var ownFits = true
+    var halvesFit = true
     /// Recent alignment cost per point of the best alignment found (see `align`).
     var stillLevel: Float = 0.001
     /// Recent frames' jump candidates.

@@ -95,6 +95,8 @@ import Testing
             Probe(name: "±1 px wobble every 4 frames", seed: 8, wobble: Vec2(1, 1)),
             Probe(name: "(-11, -9) knock", seed: 7, nudge: Vec2(-11, -9)),
             Probe(name: "(-14, -12) knock", seed: 7, nudge: Vec2(-14, -12)),
+            Probe(name: "(-15, -13) knock", seed: 61, nudge: Vec2(-15, -13)),
+            Probe(name: "(-18, -16) knock", seed: 14, nudge: Vec2(-18, -16)),
             Probe(name: "(8, 6) slide", seed: 38, slide: Vec2(8, 6)),
             Probe(name: "(-6, 8) slide", seed: 40, slide: Vec2(-6, 8)),
         ]
@@ -102,6 +104,18 @@ import Testing
         @Test(arguments: probes)
         func survivesPageMotion(_ probe: Probe) {
             Self.check(probe)
+        }
+
+        /// A knock just past the coarse search (about (−22, −20) raster pixels): while writing, the search still finds it
+        /// from the word's own ink; with the pen only hovering it is not found, and the false ink is reported, not gated.
+        @Test func knockPastTheSearch() {
+            let probe = Probe(name: "(-18, -16) knock", seed: 60, nudge: Vec2(-18, -16))
+            let written = Self.run(probe, writes: true).score
+            let hover = Self.run(probe, writes: false).score
+            print("[ink probe] \(probe.description): hover \(hover.capturedPixels) px; writing IoU \(written.iou)")
+            #expect(written.iou >= 0.7)
+            #expect(written.falseShare < 0.05)
+            #expect(hover.falseOnOldInk <= hover.truePixels / 50)
         }
 
         /// A fresh seed range (DESKNOTES_INK_SWEEP=1 only: about 9 minutes): still, (3, 4)-sliding and (4, 3)-nudged

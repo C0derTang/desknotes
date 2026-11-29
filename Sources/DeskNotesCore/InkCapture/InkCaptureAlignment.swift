@@ -112,6 +112,9 @@ extension InkCapture {
     static let splitTolerance = 0.3
     static let maxHalfGap = 1.5
 
+    /// In-basin frames that clear a doubt about the registration (see `align`).
+    static let calmFrames = 10
+
     /// Largest |log residual| one alignment point contributes.
     static let alignResidualClamp: Float = 0.2
 
@@ -132,6 +135,9 @@ extension InkCapture {
     ///    votes for each of its candidates (handwriting, rules and a partial view can make a wrong shift the cheapest
     ///    on one frame); a jump is applied once enough frames agree (see `jumpVotes`). Frames with candidates not yet
     ///    confirmed are not judged, nor is a sudden mismatch whose fine step is off any basin (a knock not found yet).
+    ///    Such a mismatch also raises a doubt: until a jump, a fitting registration or `calmFrames` frames in a basin
+    ///    clear it, a frame is judged only on a registration that fits (a knock out of reach must not be judged half by
+    ///    half on wrong steps, its false ink turning into page structure).
     /// 3. The smoothed drift takes `fineGain` of the fine step. A frame whose own fine step is long (the page rocking,
     ///    or the drift lagging a slide) is judged on that step, or each half of the page on its own (see `ownStep`).
     mutating func align(
@@ -164,6 +170,17 @@ extension InkCapture {
             recentCurvature.append(excess)
             if recentCurvature.count > Self.curvatureWindow { recentCurvature.removeFirst() }
         }
+        // A doubt: raised by a sudden mismatch off any basin (a knock the search may not have found), cleared by a
+        // jump, by a frame whose own registration fits (see `fits`), or once `calmFrames` frames sit in a basin.
+        if doubtLevel != nil, excess >= Self.basinShare * usual {
+            calmSeen += 1
+            if calmSeen >= Self.calmFrames { doubtLevel = nil }
+        }
+        if sudden, !inBasin, doubtLevel == nil {
+            doubtLevel = stillLevel
+            calmSeen = 0
+        }
+        halvesCost = .infinity
         var bestCost = explained
         var candidates: [(d: Vec2, cost: Float)] = []
         if sudden {
@@ -177,12 +194,27 @@ extension InkCapture {
         let rate = slow ? Self.stillLevelRate / Self.unexplainedSlowdown : Self.stillLevelRate
         stillLevel += (bestCost / Float(count) - stillLevel) * rate
         if !candidates.isEmpty {
-            return (vote(candidates, blocks: blocks, luma: luma, explained: explained), false)
+            let jumped = vote(candidates, blocks: blocks, luma: luma, explained: explained)
+            if jumped { doubtLevel = nil }
+            return (jumped, false)
         }
         // How sure the frame's own fine step is: the points left and right of their median must agree on it.
         if fine.length > Self.ownStep {
             frameShift = fine
             frameSure = splitDisagreement(blocks: blocks, luma: luma) <= Self.splitTolerance
+        }
+        // While in doubt, a registration is used only if it fits: its cost back near the level from before the doubt,
+        // or well below no change's — and the smoothed drift only in a basin. A fitting own (or per-half) step ends
+        // the doubt.
+        doubting = false
+        if let base = doubtLevel {
+            let limit = Self.jumpSurge * base * Float(count)
+            let enough = (1 - c.alignHysteresis) * still
+            doubting = true
+            smoothFits = explained <= limit && excess >= Self.basinShare * usual
+            ownFits = fineCost <= limit || fineCost <= enough
+            halvesFit = halvesCost <= limit || halvesCost <= enough
+            if frameShift != .zero, frameSure ? ownFits : (halves && halvesFit) { doubtLevel = nil }
         }
         // Fine tracking alone is noisy (a few tenths of a pixel per frame on a still page, more on real frames, whose
         // page also bends): smooth it.
@@ -194,10 +226,10 @@ extension InkCapture {
 
     /// Where tile `t` lies in this frame (page → desk raster pixels) and whether it may be judged (see `align`).
     func tileRegistration(_ t: Int) -> (drift: Vec2, judge: Bool) {
-        guard frameShift != .zero else { return (pageDrift, true) }
+        guard frameShift != .zero else { return (pageDrift, !doubting || smoothFits) }
         // The frame's own step was measured from the drift before this frame's update.
-        if frameSure { return (priorDrift + frameShift, true) }
-        guard halves else { return (pageDrift, false) }
+        if frameSure { return (priorDrift + frameShift, !doubting || ownFits) }
+        guard halves, !doubting || halvesFit else { return (pageDrift, false) }
         let x = (Double(t % tileColumns) + 0.5) * Double(configuration.tileSize)
         return (priorDrift + (x < splitX ? halfLeft : halfRight), true)
     }
@@ -344,6 +376,9 @@ extension InkCapture {
             halfLeft = l
             halfRight = r
             halves = true
+            if doubtLevel != nil {
+                halvesCost = alignmentCost(l, blocks: left, luma: luma) + alignmentCost(r, blocks: right, luma: luma)
+            }
         }
         let d = a.shift - b.shift
         if fullA && fullB { return d.length }
