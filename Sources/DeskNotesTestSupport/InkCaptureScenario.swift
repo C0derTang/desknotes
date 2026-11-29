@@ -51,11 +51,13 @@ public enum InkCaptureScenario {
 
     /// The scene: `leadFrames` with only the fist, the script (the first `strokeLimit` strokes), then `tailFrames`
     /// with the hands gone. `slide` is the page offset in pixels reached by the end of the writing (eased in over the
-    /// script); `nudge` is a further offset added halfway through the script over `nudgeFrames` frames (the page
-    /// knocked by the hand). With `writes` false the pen goes through the same motions without leaving ink (`newInk`
+    /// script); `nudge` is a further offset added at fraction `nudgeAt` of the script over `nudgeFrames` frames (the
+    /// page knocked by the hand), taken back `returnAfter` frames later when set; `wobble` adds a square wave of that
+    /// amplitude flipping sign every `wobblePeriod` frames over the script (the page rocking). With `writes` false the pen goes through the same motions without leaving ink (`newInk`
     /// still holds the word, as the area reference).
     public static func scene(
-        seed: UInt64, slide: Vec2 = .zero, nudge: Vec2 = .zero, nudgeFrames: Int = 1, writes: Bool = true,
+        seed: UInt64, slide: Vec2 = .zero, nudge: Vec2 = .zero, nudgeFrames: Int = 1, nudgeAt: Double = 0.5,
+        returnAfter: Int? = nil, wobble: Vec2 = .zero, wobblePeriod: Int = 4, writes: Bool = true,
         strokeLimit: Int = .max, leadFrames: Int = 10, tailFrames: Int = 24
     ) -> Scene {
         let size = Vec2(Double(Scenarios.frameSize.width), Double(Scenarios.frameSize.height))
@@ -104,15 +106,23 @@ public enum InkCaptureScenario {
             frames.append(ScenarioFrame(timestamp: 0, spec: spec))
         }
         var offsets: [Vec2] = []
-        let nudgeStart = scriptStart + scriptCount / 2
+        let nudgeStart = scriptStart + Int((Double(scriptCount) * nudgeAt).rounded())
         for i in frames.indices {
             frames[i].timestamp = Double(i) / 30
             frames[i].spec.desk = .linedPaper(seed: seed, marginX: 170)
             frames[i].spec.inkStrokes = old + (writes ? frames[i].spec.inkStrokes : [])
             let progress = min(max(Double(i - scriptStart) / Double(max(scriptCount - 1, 1)), 0), 1)
             let eased = progress * progress * (3 - 2 * progress)
-            let knocked = min(max(Double(i - nudgeStart + 1) / Double(max(nudgeFrames, 1)), 0), 1)
-            let offset = slide * eased + nudge * knocked
+            var knocked = min(max(Double(i - nudgeStart + 1) / Double(max(nudgeFrames, 1)), 0), 1)
+            if let back = returnAfter, i >= nudgeStart + back {
+                knocked = 1 - min(max(Double(i - nudgeStart - back + 1) / Double(max(nudgeFrames, 1)), 0), 1)
+            }
+            var rocking = Vec2.zero
+            if i >= scriptStart, i < scriptStart + scriptCount {
+                let phase = (i - scriptStart) / max(wobblePeriod, 1)
+                rocking = phase % 2 == 0 ? wobble : -wobble
+            }
+            let offset = slide * eased + nudge * knocked + rocking
             frames[i].spec.deskOffset = offset
             offsets.append(offset)
         }
