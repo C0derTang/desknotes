@@ -7,8 +7,12 @@ import Foundation
 /// - **Trace cache**: the classifier's trace of a hand is kept for the current frame (keyed by `FrameInput.timestamp`
 ///   and the hand's index); the tip stage reuses it when it passes its own motion gate. Entries of earlier frames
 ///   are dropped as soon as a new timestamp is seen.
-/// - **Accepted tips**: the tip stage's last accepted tip per hand, which the grip check uses as its search prior and,
-///   for a hand already holding a pen, as weak evidence when its own trace finds nothing.
+/// - **Accepted tips**: the tip stage's last accepted tips with the anchor of the hand they were traced for, which the
+///   grip check uses as its search prior and, for a hand already holding a pen, as weak evidence when its own trace
+///   finds nothing. A tip is only handed to a hand anchored near the one it was traced for (not matched by index), so
+///   two hands swapping their order in `FrameInput.hands` cannot share a prior.
+/// - **Direction prior**: the image-space direction pens point from the grip (away from the writer), shared by both
+///   stages; up in the frame by default, or derived from the desk calibration (`setDirectionPrior(from:)`).
 /// - **Skin-exit switch**: skin tells the fingers from the pen only on a neutral desk (paper). The desk is judged on
 ///   a 16 × 12 grid relative to the scene's white point (the brightest cells, when they look like paper), so a warm
 ///   camera cast does not matter, and the decision is sticky: it turns on at a neutral fraction of
@@ -29,11 +33,48 @@ public final class PenTraceContext {
     private var cacheTime: TimeInterval?
     private var traces: [Int: PenTraceDetector.Result] = [:]
     private var neutralOn: Bool?
-    private var acceptedTips: [Int: (position: Vec2, time: TimeInterval)] = [:]
+    private var acceptedTips: [(position: Vec2, anchor: Vec2, time: TimeInterval)] = []
     private var lastCheck: TimeInterval = 0
+
+    /// Image-space direction (normalized coordinates) pens usually point from the grip: away from the writer. Desk
+    /// View frames put the writer at the bottom, so up by default; nil = any orientation.
+    public var imageDirectionPrior: Vec2? = PenTraceContext.defaultImageDirection
+
+    /// Default image-space direction prior: up in the frame (Desk View puts the writer at the bottom).
+    public static let defaultImageDirection = Vec2(0, -1)
+
+    /// An accepted tip is handed to a hand anchored within this many palm sizes of the hand it was traced for.
+    public static let acceptedAnchorPalms = 0.5
 
     /// Creates an empty context.
     public init() {}
+
+    /// Pixel-space unit direction prior for frames of `imageSize` (nil = any orientation).
+    public func directionPrior(imageSize: Vec2) -> Vec2? {
+        imageDirectionPrior.flatMap { Self.pixelDirection($0, imageSize: imageSize) }
+    }
+
+    /// Pixel-space unit vector of the image-space direction `d` for frames of `imageSize` (nil when degenerate).
+    public static func pixelDirection(_ d: Vec2, imageSize: Vec2) -> Vec2? {
+        let pixel = (d * imageSize).normalized
+        return pixel == .zero ? nil : pixel
+    }
+
+    /// Derives the direction prior from a desk calibration: desk-space "up" (away from the writer, toward the top of
+    /// the calibrated region) mapped back into the image at the desk center. Keeps the default when the mapping is
+    /// degenerate there.
+    public func setDirectionPrior(from mapping: any DeskMapping) {
+        if let d = Self.awayFromWriter(mapping) { imageDirectionPrior = d }
+    }
+
+    /// Image-space unit direction of desk-space up at the desk center under `mapping` (nil when degenerate).
+    public static func awayFromWriter(_ mapping: any DeskMapping) -> Vec2? {
+        let near = mapping.imagePoint(fromDesk: Vec2(0.5, 0.55))
+        let far = mapping.imagePoint(fromDesk: Vec2(0.5, 0.45))
+        let d = far - near
+        guard d.x.isFinite, d.y.isFinite, d.length > 1e-9 else { return nil }
+        return d.normalized
+    }
 
     /// Forgets the cache and the skin-exit decision.
     public func reset() {
@@ -57,15 +98,28 @@ public final class PenTraceContext {
         return neutralOn ?? false
     }
 
-    /// Records the tip the tip stage accepted (traced, within its motion gate) for `handIndex` (image space).
-    func recordAccepted(_ tip: Vec2, at time: TimeInterval, handIndex: Int) {
-        acceptedTips[handIndex] = (tip, time)
+    /// Records the tip the tip stage accepted (traced, within its motion gate) for the hand whose anchor
+    /// (`HandMetrics.anchor`, pixel space) is `anchor` with palm size `palm` px; `tip` is in image space.
+    func recordAccepted(_ tip: Vec2, anchor: Vec2, palm: Double, at time: TimeInterval) {
+        let gate = Self.acceptedAnchorPalms * palm
+        acceptedTips.removeAll { $0.time < time - 1 || $0.anchor.distance(to: anchor) <= gate }
+        acceptedTips.append((tip, anchor, time))
+        if acceptedTips.count > 4 { acceptedTips.removeFirst(acceptedTips.count - 4) }
     }
 
-    /// The tip stage's accepted tip for `handIndex` from a frame before `time`, at most `maxAge` seconds old.
-    func acceptedTip(before time: TimeInterval, handIndex: Int, maxAge: TimeInterval) -> Vec2? {
-        guard let a = acceptedTips[handIndex], a.time < time, time - a.time <= maxAge else { return nil }
-        return a.position
+    /// The tip stage's accepted tip for the hand whose anchor is `anchor` (pixel space): traced for a hand anchored
+    /// within `acceptedAnchorPalms` × `palm` px of it, on a frame before `time` and at most `maxAge` seconds old (the
+    /// newest such tip, the closest anchor on ties). Image space.
+    func acceptedTip(before time: TimeInterval, anchor: Vec2, palm: Double, maxAge: TimeInterval) -> Vec2? {
+        let gate = Self.acceptedAnchorPalms * palm
+        var best: (position: Vec2, time: TimeInterval, distance: Double)?
+        for a in acceptedTips where a.time < time && time - a.time <= maxAge {
+            let d = a.anchor.distance(to: anchor)
+            guard d <= gate else { continue }
+            if let b = best, b.time > a.time || (b.time == a.time && b.distance <= d) { continue }
+            best = (a.position, a.time, d)
+        }
+        return best?.position
     }
 
     func cachedTrace(_ frame: FrameInput, handIndex: Int) -> PenTraceDetector.Result? {

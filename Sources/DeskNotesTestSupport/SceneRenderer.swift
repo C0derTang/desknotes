@@ -3,8 +3,9 @@ import Foundation
 
 /// Deterministic software renderer for synthetic Desk View frames.
 ///
-/// Layer order: desk → ink → shadows (pen + hands, multiplied onto the desk) → hands → pen (optionally
-/// motion-blurred) → index finger again when `penUnderIndexFinger` → optical Gaussian blur → ambient + sensor noise. All geometry is in pixel space with pixel centers at integer + 0.5. Identical specs give
+/// Layer order: desk → ink → shadows (pen + hands, multiplied onto the desk) → hands (and `extraSkin`) → pen
+/// (optionally motion-blurred) → index finger again when `penUnderIndexFinger` → optical Gaussian blur → ambient +
+/// sensor noise. All geometry is in pixel space with pixel centers at integer + 0.5. Identical specs give
 /// bit-identical output.
 public enum SceneRenderer {
     /// Renders `spec` and returns the image with its ground truth.
@@ -68,6 +69,13 @@ public enum SceneRenderer {
             }
             mask.addConvexPolygon(shapes.palm.map { $0 + offset }, soft: soft)
         }
+        if !spec.extraSkin.isEmpty {
+            let offset = shadowDir * (max(spec.handHeightMM, 0) * k)
+            let soft = penumbra(max(spec.handHeightMM, 0) * k, light) + 0.5
+            for c in spec.extraSkin {
+                mask.addCapsule(c.a + offset, c.b + offset, ra: c.radius, rb: c.radius, softA: soft, softB: soft)
+            }
+        }
         mask.darken(canvas, strength: Float(min(max(light.shadowStrength, 0), 1)))
 
         // Hands.
@@ -79,7 +87,11 @@ public enum SceneRenderer {
             }
             skin.addConvexPolygon(shapes.palm, soft: 0.5, shade: HandShapes.palmShade, axis: shapes.palmAxis)
         }
-        skin.blend(into: canvas, color: skinColor, alpha: 1)
+        for c in spec.extraSkin {
+            skin.addCapsule(c.a, c.b, ra: c.radius, rb: c.radius, softA: 0.5, softB: 0.5, shade: 1)
+        }
+        let handColor = spec.skinColor.map { (Float($0.r), Float($0.g), Float($0.b)) } ?? skinColor
+        skin.blend(into: canvas, color: handColor, alpha: 1)
 
         // Pen on top of everything, smeared over `penMotion` when the pen moved during the exposure.
         if let pen = spec.pen {
@@ -94,7 +106,7 @@ public enum SceneRenderer {
                         over.addCapsule(c.a, c.b, ra: c.ra, rb: c.rb, softA: 0.5, softB: 0.5, shade: c.shade)
                     }
                 }
-                over.blend(into: canvas, color: skinColor, alpha: 1)
+                over.blend(into: canvas, color: handColor, alpha: 1)
             }
         }
 

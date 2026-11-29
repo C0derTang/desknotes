@@ -6,11 +6,13 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
     let dir = URL(fileURLWithPath: options.recordingDir!)
     let reader = try RecordingReader(directory: dir)
     let labels = try options.labels.map(loadLabels)
-    var stages = makeStages(options)
+    // The app derives the pen stages' direction prior from the desk calibration (and maps to desk space with it):
+    // so does the replay.
+    let mapping = try loadCalibrationMapping(dir)
+    var stages = makeStages(options, mapping: mapping)
     if options.oracleTips, let labels { stages.tip = OracleTipDetector(labels: labels, detector: stages.tip) }
     let oracle = options.oracleTips ? labels.map(OracleTipTrack.init) : nil
-    let exporting = options.exportCanvas != nil || options.exportCanvasDir != nil
-    var engine = makeEngine(stages, mapping: exporting ? try loadCalibrationMapping(dir) : IdentityDeskMapping())
+    var engine = makeEngine(stages, mapping: mapping)
     var canvas = CanvasReplay()
     var dump = SignalDump()
     var acc = RunAccumulator()

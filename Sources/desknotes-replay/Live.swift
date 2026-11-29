@@ -141,7 +141,7 @@ func runLiveCommand(_ options: ReplayOptions) throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         mapping = try Calibration.decoded(from: data).makeMapping()
     }
-    let sink = LiveSink(engine: makeEngine(makeStages(options), mapping: mapping), json: options.json)
+    let sink = LiveSink(engine: makeEngine(makeStages(options, mapping: mapping), mapping: mapping), json: options.json)
     try runCapture(
         options: options, configure: { $0.onFrame = { sink.handle($0) } },
         finish: {

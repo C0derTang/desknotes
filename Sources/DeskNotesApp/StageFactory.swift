@@ -1,17 +1,19 @@
 import DeskNotesCore
 import Foundation
 
-/// Builds the four pipeline stages (and the engine around them) from app settings. This is the single place where
-/// stage implementations are chosen.
+/// Builds the four pipeline stages (and the engine around them) from app settings and the desk calibration. This is
+/// the single place where stage implementations are chosen.
 enum StageFactory {
-    /// A fresh engine with stages built from `settings`.
+    /// A fresh engine with stages built from `settings`; the pen stages' direction prior comes from `mapping`.
     static func makeEngine(settings: TrackingSettings, mapping: any DeskMapping) -> TrackingEngine {
         var config = TrackingEngine.Configuration()
         config.penDownMode = settings.penDownMode
         // A debounced estimator reports down `framesToDown - 1` frames after the touch (see `backdateFrames`).
         config.backdateFrames = max(settings.contact.framesToDown - 1, 0)
-        // One pen-tracing context for both pen stages: the grip check's trace of a frame is reused for the tip.
+        // One pen-tracing context for both pen stages: the grip check's trace of a frame is reused for the tip, and
+        // both trace with the same direction prior (pens point away from the writer: desk-space up in the image).
         let pen = PenTraceContext()
+        pen.setDirectionPrior(from: mapping)
         return TrackingEngine(
             roles: makeRoles(context: pen), tip: makeTip(settings.tip, context: pen),
             contact: makeContact(settings.contact),

@@ -145,6 +145,11 @@ public struct SceneSpec: Sendable {
     /// Pixel-space offset of the page (ruled lines, margin and ink) — the paper sliding a few pixels under the hand.
     /// Hands, pen and shadows are not moved, nor are the non-ruled desk textures.
     public var deskOffset: Vec2
+    /// Skin color of the hands (nil = the default medium tone, `SceneRenderer.skinColor`).
+    public var skinColor: SyntheticColor?
+    /// Extra skin capsules drawn (and shadowed) with the hands, under the pen: pixel-space segments with a radius in
+    /// pixels (e.g. a middle finger the pen rests on).
+    public var extraSkin: [(a: Vec2, b: Vec2, radius: Double)]
 
     /// Creates a scene; defaults to an empty 960×720 wood desk under the default light.
     public init(
@@ -152,7 +157,7 @@ public struct SceneSpec: Sendable {
         light: LightSpec = LightSpec(), pen: PenSpec? = nil, hands: [SyntheticHandPlacement] = [],
         inkPolyline: [Vec2] = [], inkStrokes: [[Vec2]] = [], noiseSigma: Double = 2.5, seed: UInt64 = 0,
         handHeightMM: Double = 15, blurSigma: Double = 1, penMotion: Vec2 = .zero, penUnderIndexFinger: Bool = false,
-        deskOffset: Vec2 = .zero
+        deskOffset: Vec2 = .zero, skinColor: SyntheticColor? = nil, extraSkin: [(a: Vec2, b: Vec2, radius: Double)] = []
     ) {
         self.size = size
         self.desk = desk
@@ -168,6 +173,8 @@ public struct SceneSpec: Sendable {
         self.penMotion = penMotion
         self.penUnderIndexFinger = penUnderIndexFinger
         self.deskOffset = deskOffset
+        self.skinColor = skinColor
+        self.extraSkin = extraSkin
     }
 
     /// Image size in pixels as a vector.

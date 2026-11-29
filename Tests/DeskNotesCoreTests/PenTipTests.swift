@@ -1,7 +1,8 @@
-import DeskNotesCore
 import DeskNotesTestSupport
 import Foundation
 import Testing
+
+@testable import DeskNotesCore
 
 // Expectations compare plain typed locals: CI's older compiler times out type-checking mixed-literal arithmetic.
 //
@@ -407,6 +408,77 @@ struct TipStats: CustomStringConvertible {
         #expect(median <= 3)
         #expect(p95 <= 20)
         #expect(rate >= 0.95)
+    }
+
+    /// The standard synthetic grip lays the pen on top of the fingers, so it does not visibly leave skin: with the
+    /// skin-exit requirement on (as on real paper desks), the fallback trace must still find these pens, as accurately
+    /// as the plain trace. Neutral desks only (skin exit never applies on wood). Release builds run 160 scenes (about
+    /// 100 neutral ones), debug builds 40.
+    @Test func skinExitTraceFallsBackOnTheStandardGrip() {
+        let tracer = PenTraceDetector(requireSkinExit: true)
+        var paths: [PenTracePath: Int] = [:]
+        #if DEBUG
+            let count = 40
+        #else
+            let count = 160
+        #endif
+        var neutral = TipStats(name: "trace/skinExitFallback")
+        for i in 0..<count {
+            let scene = PenScenes.make(seed: UInt64(i), family: .standard)
+            guard scene.desk != .wood else { continue }
+            neutral.total += 1
+            guard let r = tracer.traceDetailed(scene.frame, hand: scene.frame.hands[0], prior: nil) else { continue }
+            paths[r.path, default: 0] += 1
+            neutral.errors.append(scene.frame.toPixels(r.estimate.position).distance(to: scene.trueTip))
+        }
+        print(neutral, "paths:", paths)
+        let median = neutral.median
+        let p95 = neutral.p95
+        let rate = neutral.detectionRate
+        let fallbacks = paths[.fallback, default: 0]
+        let fallbackShare = Double(fallbacks) / Double(max(neutral.total, 1))
+        let close = neutral.errors.filter { $0 <= 8 }.count
+        let closeShare = Double(close) / Double(max(neutral.total, 1))
+        #expect(median <= 3)
+        #expect(closeShare >= 0.85)
+        #expect(rate >= 0.95)
+        #expect(fallbackShare >= 0.3)
+        #if !DEBUG
+            // A few skin-exit results land on a shadow or ink line (6 of 100 scenes beyond 10 px).
+            #expect(p95 <= 10)
+        #endif
+    }
+
+    /// `PenTipDetector` reports which path produced its tip, and `TrackingEngine` passes it on with the contact
+    /// signals.
+    @Test func detectorReportsTheTipPath() {
+        let size = PenScenes.size
+        // A paper desk (skin-exit tracing applies): the skin-exit or the fallback trace.
+        var spec = SceneSpec(desk: .paper, hands: [], seed: 1)
+        let pen = PenSpec(tip: Vec2(0.45, 0.45), axisAngle: 0.95, length: 110, bodyWidth: 12, bodyColor: (28, 28, 32))
+        spec.pen = pen
+        spec.hands = [SyntheticHand.penGripPlacement(for: pen, scale: 330, imageSize: size)]
+        let rendered = SceneRenderer.render(spec)
+        let frame = FrameInput(timestamp: 0, image: rendered.image, hands: rendered.hands)
+        var detector = PenTipDetector()
+        let estimate = detector.detect(frame, handIndex: 0)
+        let path = detector.lastPath
+        let signal = detector.tipSignals["tipPath"]
+        #expect(estimate != nil)
+        #expect(path == .skinExit || path == .fallback)
+        #expect(signal == Double(path.rawValue))
+        // Without a hand: no tip.
+        _ = detector.detect(frame, handIndex: nil)
+        let none = detector.lastPath
+        #expect(none == .none)
+        // A wood desk: the plain trace.
+        var wood = PenTipDetector()
+        var woodSpec = spec
+        woodSpec.desk = .wood(seed: 2)
+        let woodRendered = SceneRenderer.render(woodSpec)
+        _ = wood.detect(FrameInput(timestamp: 0, image: woodRendered.image, hands: woodRendered.hands), handIndex: 0)
+        let woodPath = wood.lastPath
+        #expect(woodPath == .plain)
     }
 
     /// The composite detector on scripted writing (ink trailing the tip, motion blur, lifts between strokes).

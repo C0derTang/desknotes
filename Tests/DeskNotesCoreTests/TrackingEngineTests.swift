@@ -1,3 +1,4 @@
+import DeskNotesTestSupport
 import Foundation
 import Testing
 
@@ -482,5 +483,29 @@ private func checkInkInvariants(_ events: [InkEvent]) -> Bool {
         let began = ink.filter { if case .began = $0 { true } else { false } }.count
         print("TrackingEngine property test: \(frames) frames, \(began) strokes, \(ink.count) ink events")
         #expect(began > 50)
+    }
+}
+
+@Suite struct TrackingEngineTipSignalTests {
+    /// The tip stage's `tipPath` reaches the overlay with the contact signals.
+    @Test func tipPathTravelsWithTheContactSignals() {
+        let size = Vec2(960, 720)
+        let pen = PenSpec(tip: Vec2(0.45, 0.45), axisAngle: 0.95, length: 110, bodyWidth: 12, bodyColor: (28, 28, 32))
+        let spec = SceneSpec(
+            desk: .paper, pen: pen, hands: [SyntheticHand.penGripPlacement(for: pen, scale: 330, imageSize: size)],
+            seed: 1)
+        let rendered = SceneRenderer.render(spec)
+        let frame = FrameInput(timestamp: 0, image: rendered.image, hands: rendered.hands)
+        let context = PenTraceContext()
+        var engine = TrackingEngine(
+            roles: HandRoleClassifier(context: context), tip: PenTipDetector(context: context),
+            contact: ContactEstimator(), gestures: GestureRecognizer(), mapping: IdentityDeskMapping())
+        let output = engine.process(frame)
+        let path = output.contact.signals["tipPath"]
+        let traced =
+            path == Double(PenTipDetector.TipPath.skinExit.rawValue)
+            || path == Double(PenTipDetector.TipPath.fallback.rawValue)
+        #expect(output.tip != nil)
+        #expect(traced)
     }
 }
