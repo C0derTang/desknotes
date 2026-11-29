@@ -803,6 +803,14 @@ public struct PenTraceDetector {
         var lastSkin = behindOrigin ? 0 : -1
         // A ray that has met no skin yet may still cross a finger, but only within the usual start limit.
         let skinlessLimit = Int(Self.runStartLimit * palm / Self.rayStep)
+        // With a skin-exit requirement, a sample before the ray's first skin (with none behind the origin) can neither
+        // start a run (no skin behind it) nor lie inside one (every earlier start lacks skin too). Up to
+        // `maxGapSamples` before both scan limits its response cannot change where the scan stops either (it only
+        // keeps the scan going for `maxGapSamples` samples, and nothing stops the scan that early: skin met in
+        // between stops it `skinReach` ≥ `maxGapSamples` samples later at the soonest). Such samples are not measured.
+        let unmeasuredLimit =
+            requireSkin && !behindOrigin && skinReach >= Self.maxGapSamples
+            ? min(skinlessLimit, startLimit) - Self.maxGapSamples : -1
         while s <= maxS && n < buffer.count {
             let idle = lastAbove < 0 || n - lastAbove > Self.maxGapSamples
             // Past the start limit, nothing more can be gained once no run is in progress; with a skin-exit
@@ -819,6 +827,13 @@ public struct PenTraceDetector {
                 buffer[n] = 0
                 offsets[n] = 4
                 lastSkin = n
+                n += 1
+                s += Self.rayStep
+                continue
+            }
+            if lastSkin < 0 && n <= unmeasuredLimit {
+                buffer[n] = 0
+                offsets[n] = 0
                 n += 1
                 s += Self.rayStep
                 continue
