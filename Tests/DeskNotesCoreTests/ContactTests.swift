@@ -652,7 +652,7 @@ enum ContactHarness {
     /// With the default detector, two short false segments remain (seed 27: 3–6 frames just after a lift, 0.5–4 mm
     /// above the paper, with tips within 10 px) — contact timing at the lift, not tip errors; the bound is 1 per 15
     /// scenarios.
-    @Test(.enabled(if: realDetectorEnabled)) func realDetectorVisibleShadowDoesNotWriteInTheAir() {
+    @Test(.enabled(if: realDetectorEnabled)) func realDetectorVisibleShadowRarelyWritesInTheAir() {
         var condition = ContactHarness.Condition(shadowStrength: 0.4)
         condition.detector = { Self.defaultDetector() }
         let m = Self.evaluate(condition, tag: "detector0.4")
@@ -674,13 +674,13 @@ enum ContactHarness {
         #expect(f1 >= 0.88)
     }
 
-    /// Debug-CI coverage of the default detector where its skin-exit mode applies: the first two paper-desk scenarios
-    /// (the release-only tests above cover all 30 seeds).
+    /// Debug-CI coverage of the default detector where its skin-exit mode applies: the first paper-desk scenario
+    /// (seed 5; the release-only tests above cover all 30 seeds).
     @Test func realDetectorOnPaperInDebug() {
         let paper = (1...30).map { UInt64($0) }.filter {
             ContactHarness.scenario(seed: $0, condition: .init(shadowStrength: 0.4)).desk == "paper"
         }
-        let seeds = Array(paper.prefix(2))
+        let seeds = Array(paper.prefix(1))
         var condition = ContactHarness.Condition(shadowStrength: 0.4)
         condition.detector = { Self.defaultDetector() }
         let results = ContactHarness.runAll(seeds, condition: condition)
@@ -701,7 +701,7 @@ enum ContactHarness {
         }
         let tracedShare = Double(traced) / Double(max(frames, 1))
         let f1: Double = m.f1
-        #expect(seeds.count == 2)
+        #expect(seeds == [5])
         #expect(tracedShare >= 0.85)
         #expect(m.missedStrokes == 0)
         #expect(m.falseSegments <= 1)

@@ -40,12 +40,29 @@ public struct PenGripClassifier: Sendable {
         public var minPenLength: Double = 0.25
         public var maxStrongPenLength: Double = 1.4
         public var maxPenLength: Double = 1.8
-        /// Strong evidence from the fallback trace (no visible skin exit): the nib's darkest point at most this
-        /// fraction of the desk's luma (`PenTraceDetector.nibDarkness`).
+        /// Strong evidence from the fallback trace (no visible skin exit): the nib dark along its length, at most this
+        /// fraction of the desk's luma (`PenTraceDetector.sustainedNibDarkness`).
         public var maxFallbackNibDarkness: Double = 0.45
+        /// For a hand that is not already a pen grip, the fallback trace (no visible skin exit) is skipped with more
+        /// than `maxExtendedFingersForFallback` extended long (non-thumb) fingers (an open, spread or two-finger
+        /// hand), and its evidence cannot be strong with more than `maxExtendedFingersForStrongFallback` (index-only
+        /// pointing): a finger's shaded edge ending on handwriting looks like a pen without a skin exit. A pen grip
+        /// keeps the full fallback (real writing hands often read as pointing).
+        public var maxExtendedFingersForFallback: Int = 1
+        public var maxExtendedFingersForStrongFallback: Int = 0
 
         /// Default parameters.
         public init() {}
+    }
+
+    /// How a hand may use the fallback trace (no visible skin exit).
+    public enum FallbackUse: Sendable, Equatable {
+        /// Traced; the evidence may be strong.
+        case full
+        /// Traced; the evidence is weak at most (keeps a grip, never makes one).
+        case weakOnly
+        /// Not traced.
+        case off
     }
 
     /// Image evidence of a pen held by a hand.
@@ -92,7 +109,7 @@ public struct PenGripClassifier: Sendable {
     /// skin-exit switch comes from it and the trace is cached there for `handIndex`.
     public func penEvidence(
         _ hand: HandObservation, in frame: FrameInput, prior: Vec2? = nil, context: PenTraceContext? = nil,
-        handIndex: Int = 0
+        handIndex: Int = 0, fallback: FallbackUse = .full
     ) -> Evidence? {
         let size = frame.image.size
         guard let scale = PenGeometry.handScale(hand, imageSize: size),
@@ -105,7 +122,7 @@ public struct PenGripClassifier: Sendable {
             ?? PenTraceContext.pixelDirection(PenTraceContext.defaultImageDirection, imageSize: size)
         let tracer = PenTraceDetector(directionPrior: direction, requireSkinExit: skin)
         let priorEstimate = prior.map { PenTipEstimate(position: $0, confidence: 1, source: .imageTrace) }
-        let traced = tracer.traceDetailed(frame, hand: hand, prior: priorEstimate)
+        let traced = tracer.traceDetailed(frame, hand: hand, prior: priorEstimate, allowFallback: fallback != .off)
         context?.store(traced, frame, handIndex: handIndex)
         guard let result = traced, let axis = result.estimate.axis else { return nil }
         let p = parameters
@@ -121,7 +138,9 @@ public struct PenGripClassifier: Sendable {
         guard contrast >= p.weakContrast else { return nil }
         // A fallback trace (no visible skin exit) also needs a dark nib to be strong: without the skin exit, blurred
         // finger edges and hand-shadow bands are pen-like too.
-        let nibOK = result.path != .fallback || (result.nibDarkness ?? 1) <= p.maxFallbackNibDarkness
+        let nibOK =
+            result.path != .fallback
+            || (fallback == .full && (result.nibDarkness ?? 1) <= p.maxFallbackNibDarkness)
         let strong =
             confidence >= p.strongConfidence && result.support >= p.strongSupport && contrast >= p.strongContrast
             && length <= p.maxStrongPenLength && nibOK
@@ -131,10 +150,19 @@ public struct PenGripClassifier: Sendable {
     /// Image grip: a landmark proposal with image evidence (see `penEvidence`).
     public func imageGrip(
         _ hand: HandObservation, in frame: FrameInput, prior: Vec2? = nil, context: PenTraceContext? = nil,
-        handIndex: Int = 0
+        handIndex: Int = 0, fallback: FallbackUse = .full
     ) -> Evidence? {
         guard proposesGrip(hand, imageSize: frame.image.size) else { return nil }
-        return penEvidence(hand, in: frame, prior: prior, context: context, handIndex: handIndex)
+        return penEvidence(hand, in: frame, prior: prior, context: context, handIndex: handIndex, fallback: fallback)
+    }
+
+    /// How `hand` may use the fallback trace: fully when it already is a pen grip, else by its extended long fingers
+    /// (`PointingClassifier.extendedLongFingers`, see `maxExtendedFingersForFallback`).
+    public func fallbackUse(_ hand: HandObservation, imageSize: Vec2, isPenGrip: Bool) -> FallbackUse {
+        if isPenGrip { return .full }
+        let extended = PointingClassifier.extendedLongFingers(hand, imageSize: imageSize)
+        if extended > parameters.maxExtendedFingersForFallback { return .off }
+        return extended > parameters.maxExtendedFingersForStrongFallback ? .weakOnly : .full
     }
 
     /// Single-frame decision: landmark grip, or strong image evidence.

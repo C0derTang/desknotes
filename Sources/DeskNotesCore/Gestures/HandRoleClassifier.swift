@@ -209,8 +209,10 @@ public struct HandRoleClassifier: HandRoleClassifying {
                         before: frame.timestamp, anchor: anchor, palm: palm, maxAge: Self.acceptedTipMaxAge)
                 }
             }
+            let fallback = penGrip.fallbackUse(hand, imageSize: size, isPenGrip: track.role == .penGrip)
             found = penGrip.imageGrip(
-                hand, in: frame, prior: accepted ?? track.evidenceTip, context: context, handIndex: handIndex)
+                hand, in: frame, prior: accepted ?? track.evidenceTip, context: context, handIndex: handIndex,
+                fallback: fallback)
             if found == nil, track.role == .penGrip, let accepted,
                 penGrip.proposesGrip(hand, imageSize: frame.image.size)
             {

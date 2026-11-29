@@ -138,6 +138,8 @@ public struct PenTraceDetector {
     /// the desk's luma.
     static let maxNibLumaRatio = 0.5
     static let nibLength = 0.12
+    /// `sustainedNibDarkness`: the nib must be dark over at least this fraction of its stations.
+    static let sustainedNibQuantile = 0.4
     /// Nib search length past the body end (fraction of the grip distance) for long tapered nibs.
     static let longNibFraction = 0.3
     /// Farthest a dark nib may extend the located tip, in palm sizes.
@@ -162,14 +164,16 @@ public struct PenTraceDetector {
         var bodyEnd: Vec2 = .zero
         /// Which trace produced the result.
         var path: PenTracePath = .plain
-        /// Fallback results: the nib's darkness relative to the desk beside it (`nibDarkness`; ≤ `maxNibLumaRatio`
-        /// for a dark nib).
+        /// Fallback results: how dark the nib is along its length relative to the desk beside it
+        /// (`sustainedNibDarkness`; low for a dark nib, high when only a stray dark spot — a letter — touches it).
         var nibDarkness: Double?
     }
 
-    /// `fallbackOnly` (with `requireSkinExit`): run only the fallback trace (plain, restricted to pen-like results).
+    /// With `requireSkinExit`: `fallbackOnly` runs only the fallback trace (plain, restricted to pen-like results);
+    /// `allowFallback` false runs only the skin-exit trace.
     func traceDetailed(
-        _ frame: FrameInput, hand: HandObservation, prior: PenTipEstimate?, fallbackOnly: Bool = false
+        _ frame: FrameInput, hand: HandObservation, prior: PenTipEstimate?, fallbackOnly: Bool = false,
+        allowFallback: Bool = true
     ) -> Result? {
         let size = frame.image.size
         guard let palm = PenGeometry.handScale(hand, imageSize: size),
@@ -203,6 +207,7 @@ public struct PenTraceDetector {
                 return r
             }
             // No pen leaves the fingers visibly: the plain trace, restricted to pen-like results.
+            guard allowFallback || fallbackOnly else { return nil }
             var plain = self
             plain.requireSkinExit = false
             plain.fallbackChecks = true
@@ -211,7 +216,7 @@ public struct PenTraceDetector {
             r.path = .fallback
             if let axis = r.estimate.axis {
                 let tip = frame.toPixels(r.estimate.position)
-                r.nibDarkness = Self.nibDarkness(sampler, tip: tip, axis: axis, width: r.width, palm: palm)
+                r.nibDarkness = Self.sustainedNibDarkness(sampler, tip: tip, axis: axis, width: r.width, palm: palm)
             }
             return r
         }
@@ -437,6 +442,37 @@ public struct PenTraceDetector {
             }
         }
         return best
+    }
+
+    /// Like `nibDarkness`, but sustained: per station along the last `nibLength` palm sizes behind `tip`, the darkest
+    /// point near the axis relative to the brighter desk side; the result is the `sustainedNibQuantile` quantile over
+    /// the stations, so the nib must be dark along a good part of its length (a letter touching the end of a finger's
+    /// edge is dark at one spot only).
+    static func sustainedNibDarkness(
+        _ sampler: RGBSampler, tip: Vec2, axis: Vec2, width: Double, palm: Double
+    ) -> Double {
+        let normal = axis.perpendicular
+        let side = min(max(width, 4), 16) / 2 + 6
+        var values: [Double] = []
+        var s = 0.0
+        while s <= nibLength * palm {
+            let c = tip + axis * s
+            s += 1.5
+            guard sampler.contains(c, margin: side + 2) else { continue }
+            let desk = Double(
+                max(
+                    PenGeometry.luma(sampler.sample(c + normal * side)),
+                    PenGeometry.luma(sampler.sample(c - normal * side))))
+            guard desk > 20 else { continue }
+            var best = Double.infinity
+            for lat in [-2.0, -1.0, 0, 1.0, 2.0] {
+                best = min(best, Double(PenGeometry.luma(sampler.sample(c + normal * lat))) / desk)
+            }
+            values.append(best)
+        }
+        guard !values.isEmpty else { return .infinity }
+        values.sort()
+        return values[min(values.count - 1, Int(sustainedNibQuantile * Double(values.count)))]
     }
 
     /// Fraction of stations 6 px … `continuationLength` palm sizes beyond `tip` (along `direction`, tip-ward) where a

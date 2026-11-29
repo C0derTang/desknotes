@@ -154,6 +154,7 @@ public struct PenTipDetector: PenTipDetecting, PenTipSignalReporting {
             record(tip, at: t)
             let anchor = HandMetrics.anchor(hand, imageSize: size)
             if let anchor { context.recordAccepted(estimate.position, anchor: anchor, palm: palm, at: t) }
+            acceptedAnchor = anchor
             // Where the grip lies relative to the hand (to recover from landmark glitches).
             gripOffset = anchor.map { grip - $0 }
             heldFrames = 0
@@ -196,11 +197,16 @@ public struct PenTipDetector: PenTipDetecting, PenTipSignalReporting {
     ) -> PenTraceDetector.Result? {
         let t = frame.timestamp
         let predicted = prior.map { frame.toPixels($0.position) }
-        // A tip that jumped back along the pen toward the grip: the trace stopped short (at a letter or the shadow
-        // crossing the pen); a pen does not shorten that fast.
+        // A tip that jumped back along the pen toward the grip further than the hand moved that way: the trace
+        // stopped short (at a letter or the shadow crossing the pen); a held pen does not shorten that fast. (A fast
+        // stroke toward the writer moves the hand with the tip.)
+        let handShift =
+            HandMetrics.anchor(hand, imageSize: frame.image.size).flatMap { a in acceptedAnchor.map { a - $0 } }
+            ?? .zero
         func shortened(_ r: PenTraceDetector.Result) -> Bool {
             guard let predicted, let axis = lastAxis else { return false }
-            return (frame.toPixels(r.estimate.position) - predicted).dot(axis) > Self.maxShorteningPalms * palm
+            let along = (frame.toPixels(r.estimate.position) - predicted).dot(axis) - handShift.dot(axis)
+            return along > Self.maxShorteningPalms * palm
         }
         let gate = Self.maxSkinJumpPalms * palm
         func within(_ r: PenTraceDetector.Result) -> Bool {
@@ -268,8 +274,9 @@ public struct PenTipDetector: PenTipDetecting, PenTipSignalReporting {
             tip.distance(to: predicted) <= gate
         {
             let lateral = axis.perpendicular * (tip - predicted).dot(axis.perpendicular)
+            let carried = axis * handShift.dot(axis)
             var c = r
-            c.estimate.position = frame.toNormalized(predicted + lateral)
+            c.estimate.position = frame.toNormalized(predicted + carried + lateral)
             corrected = c
         }
         if var p = pending, p.time == lastFrameTime, p.position.distance(to: tip) <= Self.confirmPalms * palm {
@@ -327,6 +334,7 @@ public struct PenTipDetector: PenTipDetecting, PenTipSignalReporting {
         recentAxes.removeAll()
         skinExitShare = 1
         framesSinceProbe = 0
+        acceptedAnchor = nil
         lastPath = .none
         context.reset()
     }
@@ -342,8 +350,9 @@ public struct PenTipDetector: PenTipDetecting, PenTipSignalReporting {
     /// A tip beyond the skin-exit jump gate is accepted when the next frame's trace lands within this (palm sizes).
     static let confirmPalms = 0.06
     /// With skin-exit tracing, a tip more than this (palm sizes) back along the pen axis toward the grip from the last
-    /// accepted tip is a short trace, not pen motion: it replaces the track only after `relockConfirmations` frames.
-    static let maxShorteningPalms = 0.08
+    /// accepted tip, beyond the hand anchor's own motion that way, is a short trace, not pen motion: it replaces the
+    /// track only after `relockConfirmations` frames.
+    static let maxShorteningPalms = 0.16
     /// A replacement tip whose pen axis turned more than this (radians) from the recent axis …
     static let maxRelockTurn = 18.0 * Double.pi / 180
     /// … needs this many confirming frames after the first (one when the axis agrees).
@@ -384,6 +393,8 @@ public struct PenTipDetector: PenTipDetecting, PenTipSignalReporting {
     private var recentAxes: [Vec2] = []
     /// Share of traced frames the skin-exit trace found the pen on (exponential average; starts at 1).
     private var skinExitShare = 1.0
+    /// Hand anchor (pixel space) when the last tip was accepted.
+    private var acceptedAnchor: Vec2?
     private var framesSinceProbe = 0
 
     private mutating func record(_ tip: Vec2, at t: TimeInterval) {

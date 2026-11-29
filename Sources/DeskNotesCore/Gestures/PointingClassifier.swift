@@ -183,6 +183,19 @@ public struct PointingClassifier: Sendable {
         return m
     }
 
+    /// Number of long (non-thumb) fingers whose tips reach at least `minExtension` knuckle widths ahead of the
+    /// knuckle line (0 when the hand cannot be measured).
+    public static func extendedLongFingers(
+        _ hand: HandObservation, imageSize: Vec2, minExtension: Double = Parameters().minExtension
+    ) -> Int {
+        guard let scale = knuckleWidth(hand, imageSize: imageSize),
+            let (base, forward) = axis(hand, imageSize: imageSize)
+        else { return 0 }
+        return longFingers.filter { f in
+            HandMetrics.pixel(f.tip, hand, imageSize).map { ($0 - base).dot(forward) / scale >= minExtension } ?? false
+        }.count
+    }
+
     // MARK: - Geometry
 
     /// Extended-finger length (MCP → tip, projected) in knuckle widths, used only to estimate the hand scale when

@@ -161,7 +161,7 @@ struct SignalDump {
 
     /// Writes the CSV; `truth` (labeled pen-down per frame) is optional.
     func write(to path: String, truth: [Bool]?) throws {
-        let keys = ContactEstimator.signalKeys + ["oracleSource"]
+        let keys = ContactEstimator.signalKeys + ["tipPath", "oracleSource"]
         var text = "frame,t,label,isDown,p,tipX,tipY," + keys.joined(separator: ",") + "\n"
         for (i, r) in rows.enumerated() {
             let label = truth.map { i < $0.count && $0[i] ? "1" : "0" } ?? ""
