@@ -227,10 +227,10 @@ private enum RealLike {
         #expect(onset <= 10)
     }
 
-    /// A resting spread hand at 3 % jitter for 10 s: zoom stays within ±5 % on at least 9 of 10 seeds.
+    /// A resting spread hand at 3 % jitter for 10 s: zoom stays within ±5 % on at least 45 of 50 seeds.
     @Test func stillSpreadHandDoesNotDriftForTenSeconds() {
         var within = 0
-        for seed: UInt64 in 61...70 {
+        for seed: UInt64 in 61...110 {
             var noise = SeededRandom(seed: seed)
             var p = RealLike.Pipeline()
             let hand = DeskViewGestureHand(pose: .spread(0.5), knuckles: Vec2(470, 640), rotation: -0.2)
@@ -242,7 +242,124 @@ private enum RealLike {
             print("10 s spread hand seed \(seed): zoom product \(zoom)")
             if zoom >= 0.95 && zoom <= 1.05 { within += 1 }
         }
-        #expect(within >= 9)
+        print("10 s spread hand: \(within) of 50 seeds within ±5 %")
+        #expect(within >= 45)
+    }
+
+    /// Slow spreads (0.4 → 0.6 over 2 and 3 s) zoom by the true tip-distance ratio: re-locking during the motion
+    /// loses nothing.
+    @Test(arguments: [60, 90])
+    func slowSpreadReproducesTheRatio(frames: Int) {
+        func hand(_ spread: Double) -> DeskViewGestureHand {
+            DeskViewGestureHand(pose: .spread(spread), knuckles: Vec2(470, 640), rotation: -0.2)
+        }
+        let truth =
+            hand(0.6).tip(.index).distance(to: hand(0.6).tip(.middle))
+            / hand(0.4).tip(.index).distance(to: hand(0.4).tip(.middle))
+        for seed: UInt64 in 91...95 {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            for i in 0..<(frames + 60) {
+                let t = Double(min(max(i - 20, 0), frames)) / Double(frames)
+                p.step(
+                    hand(0.4 + 0.2 * t).observation(
+                        imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise))
+            }
+            let zoom = p.zoomProduct
+            let error = abs(zoom / truth - 1)
+            print("Slow spread over \(frames) frames, seed \(seed): zoom \(zoom) vs \(truth)")
+            #expect(error < 0.1)
+        }
+    }
+
+    /// After a spread and a rest long enough to re-lock, a second small spread (+9 % tip distance) still zooms.
+    @Test func secondSpreadAfterARestZooms() {
+        func hand(_ spread: Double) -> DeskViewGestureHand {
+            DeskViewGestureHand(pose: .spread(spread), knuckles: Vec2(470, 640), rotation: -0.2)
+        }
+        func distance(_ spread: Double) -> Double { hand(spread).tip(.index).distance(to: hand(spread).tip(.middle)) }
+        // Spread whose tip distance is 9 % larger than at 0.5.
+        var second = 0.5
+        while distance(second) < distance(0.5) * 1.09 { second += 0.001 }
+        for seed: UInt64 in 96...100 {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            var spreads: [Double] = Array(repeating: 0.4, count: 10)
+            spreads += (1...10).map { 0.4 + 0.01 * Double($0) }
+            spreads += Array(repeating: 0.5, count: 50)
+            let restEnd = spreads.count
+            spreads += (1...6).map { 0.5 + (second - 0.5) * Double($0) / 6 }
+            spreads += Array(repeating: second, count: 30)
+            for spread in spreads {
+                p.step(
+                    hand(spread).observation(
+                        imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise))
+            }
+            let later = p.events[restEnd...].joined().reduce(1.0) { acc, e in
+                if case .zoom(let s, _) = e { return acc * s }
+                return acc
+            }
+            print("Second spread after a rest, seed \(seed): zoom \(later) (target ×1.09)")
+            #expect(later >= 1.06)
+        }
+    }
+
+    /// A hand letting go of the pen and spreading during the pen-grip cooldown does not zoom when the cooldown ends.
+    @Test func spreadDuringPenCooldownDoesNotZoomLater() {
+        var noise = SeededRandom(seed: 101)
+        var recognizer = GestureRecognizer()
+        var events: [NavigationEvent] = []
+        func hand(_ spread: Double) -> DeskViewGestureHand {
+            DeskViewGestureHand(pose: .spread(spread), knuckles: Vec2(470, 640), rotation: -0.2)
+        }
+        for i in 0..<70 {
+            let spread = 0.35 + 0.25 * Double(min(max(i - 10, 0), 10)) / 10
+            let obs = hand(spread).observation(
+                imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise)
+            let role: HandRole = i < 10 ? .penGrip : RealLike.two
+            let frame = RealLike.frame([obs], t: Double(i) / 30)
+            events += recognizer.update(frame, roles: [role], mapping: IdentityDeskMapping())
+        }
+        let zoom = events.reduce(1.0) { acc, e in
+            if case .zoom(let s, _) = e { return acc * s }
+            return acc
+        }
+        print("Spread during pen cooldown: zoom \(zoom)")
+        #expect(zoom >= 0.97 && zoom <= 1.03)
+    }
+
+    /// Very slow pans keep moving once started: no stall longer than 6 frames at 1 px per frame with 2 % jitter, or
+    /// at 0.5 px per frame with 1 % jitter (the same speed-to-jitter ratio; at 2 % jitter, 0.5 px per frame takes
+    /// about 40 frames to tell from a still hand).
+    @Test(arguments: [(1.0, 0.02), (0.5, 0.01)])
+    func verySlowPanDoesNotStall(speed: Double, jitter: Double) {
+        for seed: UInt64 in 111...115 {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            let direction = Vec2(-0.6, -0.8)
+            let moving = 150
+            for i in 0..<(20 + moving) {
+                let travel = speed * Double(max(i - 20, 0))
+                let hand = DeskViewGestureHand(
+                    pose: .pointResting, knuckles: Vec2(560, 640) + direction * travel, rotation: -0.3)
+                p.step(
+                    hand.observation(
+                        imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: jitter), rng: &noise))
+            }
+            let panFrames = p.events.indices.filter { i in
+                i >= 20 && p.events[i].contains { if case .pan = $0 { true } else { false } }
+            }
+            // Stalls after the pan has started moving with the finger (its first 40 frames may wait in the dead zone).
+            let started = panFrames.filter { $0 >= 60 }
+            var longest = 0
+            for (a, b) in zip(started, started.dropFirst()) { longest = max(longest, b - a - 1) }
+            if let last = started.last { longest = max(longest, p.events.count - 1 - last) }
+            print(
+                "Very slow pan \(speed) px/frame seed \(seed): longest stall \(longest) frames, \(started.count) pan frames"
+            )
+            #expect(!started.isEmpty)
+            #expect(longest <= 6)
+        }
     }
 
     /// After a real spread, a long still rest at 3 % jitter re-locks the zoom: it no longer drifts.

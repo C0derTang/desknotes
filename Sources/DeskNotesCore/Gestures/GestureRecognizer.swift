@@ -27,26 +27,40 @@ public struct GestureRecognizer: GestureRecognizing {
         public var panDeadzoneJitterMultiple: Double = 2.5
         /// Weight of the newest frame in the fingertip jitter estimate (it starts at the cap).
         public var jitterSmoothing: Double = 0.1
-        /// One finger: leash radius while panning in hand scales.
-        public var panMovingDeadzoneKnuckles: Double = 0.01
+        /// One finger: leash radius while panning in hand scales …
+        public var panMovingDeadzoneKnuckles: Double = 0.005
+        /// … and at least this many pixels (below `deadzonePixels`: once a pan is moving, a smaller leash keeps very
+        /// slow pans from stalling on jitter).
+        public var minMovingDeadzonePixels: Double = 1.5
         /// One finger: the pan counts as moving once its emitted position travelled this many hand scales within
         /// `panMotionFrames` frames …
         public var panMotionKnuckles: Double = 0.04
-        /// … (window, frames) …
+        /// … (window, frames), or once the leash was pulled on at least `panMotionPulls` of those frames …
         public var panMotionFrames: Int = 8
+        /// See `panMotionFrames`.
+        public var panMotionPulls: Int = 6
         /// … and as resting again after this many consecutive frames in which the smoothed fingertip moved less than
-        /// `panMotionKnuckles` within `panMotionFrames` frames.
+        /// `panRestMotionFraction` × `panMotionKnuckles` within `panRestWindowFrames` frames (hysteresis and a longer
+        /// window: a very slow pan keeps moving).
         public var panRestFrames: Int = 6
+        /// See `panRestFrames`.
+        public var panRestWindowFrames: Int = 20
+        /// … or less than this multiple of the fingertip jitter σ (a still hand at high jitter is not a pan).
+        public var panRestJitterMultiple: Double = 2
+        /// See `panRestFrames`.
+        public var panRestMotionFraction: Double = 0.5
         /// One finger: a pan engages with the moving radius (still resting) when its raw fingertip travelled this many
         /// hand scales over the warm-up frames.
         public var panWarmUpMotionKnuckles: Double = 0.04
+        /// … and at least this multiple of the fingertip jitter σ.
+        public var panWarmUpJitterMultiple: Double = 2
         /// One finger: per frame, the leash radius shrinks by this fraction of the rest radius while moving (the
         /// rest-radius lag is caught up over a few frames) …
         public var panCatchUpRate: Double = 0.35
         /// … and grows back by this fraction while resting.
         public var panRestoreRate: Double = 0.1
         /// One Euro minimum cutoff (Hz) for fingertip smoothing.
-        public var smoothingMinCutoff: Double = 1.0
+        public var smoothingMinCutoff: Double = 0.7
         /// One Euro speed coefficient (per hand scale/second) for fingertip smoothing.
         public var smoothingBetaKnuckles: Double = 3.4
         /// One Euro derivative cutoff (Hz).
@@ -63,8 +77,14 @@ public struct GestureRecognizer: GestureRecognizing {
         public var minScale: Double = 0.8
         /// Per-event zoom scale clamp.
         public var maxScale: Double = 1.25
-        /// Two fingers: no zoom until their distance differs by this fraction from its mean since the gesture engaged.
+        /// Two fingers: no zoom until their distance differs by this fraction from its reference (the change also
+        /// bounds the re-lock band). A steadily tracked hand uses a smaller change, down to `minPinchZoomChangeFloor`:
+        /// `pinchZoomJitterMultiple` × the running average's expected jitter, from the hand's measured fingertip jitter.
         public var minPinchZoomChange: Double = 0.08
+        /// See `minPinchZoomChange`.
+        public var minPinchZoomChangeFloor: Double = 0.04
+        /// See `minPinchZoomChange`.
+        public var pinchZoomJitterMultiple: Double = 5
         /// Two fingers: index–middle distances from at most this many frames before engaging seed the zoom reference …
         public var pinchBackdateFrames: Int = 4
         /// … and how many of the oldest of them seed it (the rest are the frames the role switch itself took).
@@ -85,13 +105,18 @@ public struct GestureRecognizer: GestureRecognizing {
         /// … and the mean of its newest two differs by at least this fraction from the mean of its first two.
         public var pinchOnsetChange: Double = 0.25
         /// Two fingers: once zoom is unlocked, it locks again after the distance stayed within `minPinchZoomChange` of
-        /// one value for this many consecutive frames (a long rest at high jitter does not drift).
+        /// its median for this many consecutive frames without a trend (a long rest at high jitter does not drift). It
+        /// unlocks again, from the zoom already reached, once the distance moves `minPinchZoomChange` from that median.
         public var pinchRelockFrames: Int = 10
+        /// Two fingers: no re-lock while the mean of the newer half of those frames differs from the older half's by
+        /// this fraction or more (a slow spread is still a zoom); while locked, such trending distances are not added
+        /// to the reference.
+        public var pinchRelockMaxTrend: Double = 0.02
         /// Two fingers: a zoom event changes the scale by at most this fraction (a catch-up from the reference is
         /// spread over several frames).
         public var maxZoomStep: Double = 0.06
-        /// Two fingers: zoom stays locked for this many frames after a pen grip was seen (a hand letting go of the pen
-        /// parts its fingers; writing must never navigate).
+        /// Two fingers: zoom stays locked for this many frames after a pen grip was seen, its reference following the
+        /// distance meanwhile (a hand letting go of the pen parts its fingers; writing must never navigate).
         public var penGripZoomCooldownFrames: Int = 15
         /// The lone hand's running index–middle distance average restarts when its last sample is older than this many
         /// frames (a fingertip dropout on a hand that stays in view).
@@ -152,9 +177,12 @@ public struct GestureRecognizer: GestureRecognizing {
     /// Frames emitted since the two-finger gesture engaged, and when it engaged.
     private var pinchFrames = 0
     private var pinchEngageTime: TimeInterval = 0
-    /// Re-lock: the distance the unlocked zoom has stayed near, and for how many consecutive frames.
-    private var relockCenter: Double?
-    private var relockCount = 0
+    /// Re-lock: recent smoothed distances while unlocked (oldest first), and the frozen reference while re-locked
+    /// (nil when not re-locked).
+    private var relockWindow: [Double] = []
+    private var relockReference: Double?
+    /// Recent smoothed distances while locked (oldest first), to keep a trend out of the reference.
+    private var lockTrendWindow: [Double] = []
     /// One-finger leash: current radius (pixels; nil = the rest radius), whether the pan is moving, recent emitted
     /// and smoothed positions (oldest first), and consecutive slow frames while moving.
     private var panRadius: Double?
@@ -206,6 +234,7 @@ public struct GestureRecognizer: GestureRecognizing {
         var tips: [(time: TimeInterval, tip: Vec2)] = []
         /// Estimated index-tip jitter variance per axis (pixels²; nil until measured).
         var tipJitter: Double?
+        var tipJitterSamples = 0
     }
 
     /// Creates an idle recognizer.
@@ -453,7 +482,9 @@ public struct GestureRecognizer: GestureRecognizing {
         guard let first = history.first else { return }
         // A fingertip already travelling when the pan engages starts with the moving radius; a resting one starts the
         // filter from the mean of the warm-up tips (a single noisy sample would make the leash drift at first).
-        warmedUpMoving = first.tip.distance(to: tips[0]) >= parameters.panWarmUpMotionKnuckles * lastScale
+        let travelling = max(
+            parameters.panWarmUpMotionKnuckles * lastScale, parameters.panWarmUpJitterMultiple * tipSigma())
+        warmedUpMoving = first.tip.distance(to: tips[0]) >= travelling
         if !warmedUpMoving {
             let mean = (history.reduce(Vec2.zero) { $0 + $1.tip } + tips[0]) / Double(history.count + 1)
             _ = pointFilter.filter(mean / filterScale, at: first.time - parameters.nominalFrameInterval)
@@ -473,15 +504,16 @@ public struct GestureRecognizer: GestureRecognizing {
         pinchPanUnlocked = false
         pinchFrames = 0
         pinchEngageTime = t
-        relockCenter = nil
-        relockCount = 0
+        relockWindow = []
+        relockReference = nil
+        lockTrendWindow = []
         let resumeWindow = Double(parameters.releaseFrames + 6) * parameters.nominalFrameInterval
         let resumes = lastPanMotionTime.map { t - $0 <= resumeWindow } ?? false
         // A pan resuming right after a moving one starts moving. One whose fingertip was already travelling before it
         // engaged starts with the moving radius but resting: the leash widens back unless the pan starts moving.
         panMoving = mode == .pan && resumes
         let narrowed = panMoving || (mode == .pan && warmedUpMoving)
-        panRadius = narrowed ? max(parameters.deadzonePixels, parameters.panMovingDeadzoneKnuckles * lastScale) : nil
+        panRadius = narrowed ? movingPanRadius() : nil
         warmedUpMoving = false
         anchorTrail = [point]
         pointTrail = [point]
@@ -501,7 +533,7 @@ public struct GestureRecognizer: GestureRecognizing {
         let reference = seeds.sorted()[seeds.count / 2]
         var streak = 0
         for d in recent.dropFirst(seeds.count) {
-            streak = abs(d / reference - 1) >= parameters.minPinchZoomChange ? streak + 1 : 0
+            streak = abs(d / reference - 1) >= zoomChange(reference) ? streak + 1 : 0
         }
         if streak > 0 {
             unlockStreak = streak
@@ -525,7 +557,7 @@ public struct GestureRecognizer: GestureRecognizing {
         let hand = frame.hands[0]
         let size = frame.image.size
         if let tip = HandMetrics.pixel(.indexTip, hand, size) {
-            updateTipJitter(tip, at: t)
+            updateTipJitter(tip, at: t, scale: PointingClassifier.knuckleWidth(hand, imageSize: size) ?? lastScale)
             lone.tips.append((t, tip))
             if lone.tips.count > keep { lone.tips.removeFirst(lone.tips.count - keep) }
         }
@@ -553,11 +585,11 @@ public struct GestureRecognizer: GestureRecognizing {
         if lone.averages.count > keep { lone.averages.removeFirst(lone.averages.count - keep) }
     }
 
-    /// Folds one raw index tip into the jitter estimate: for white landmark noise of σ per axis, the second difference
+    /// Folds one raw index tip into the jitter estimate (`scale`: this hand's knuckle width, pixels): for white landmark noise of σ per axis, the second difference
     /// of three consecutive frames has a squared length of 12 σ² on average (smooth motion adds little). It starts at
     /// the cap's σ and single samples are clipped, so a Vision label jump only widens the dead zone for a moment.
-    private mutating func updateTipJitter(_ tip: Vec2, at t: TimeInterval) {
-        let capSigma = parameters.panRestDeadzoneKnuckles * lastScale / max(parameters.panDeadzoneJitterMultiple, 1e-6)
+    private mutating func updateTipJitter(_ tip: Vec2, at t: TimeInterval, scale: Double) {
+        let capSigma = parameters.panRestDeadzoneKnuckles * scale / max(parameters.panDeadzoneJitterMultiple, 1e-6)
         let cap = capSigma * capSigma
         let n = lone.tips.count
         let maxGap = 1.5 * parameters.nominalFrameInterval
@@ -565,8 +597,11 @@ public struct GestureRecognizer: GestureRecognizing {
         else { return }
         let second = tip - lone.tips[n - 1].tip * 2 + lone.tips[n - 2].tip
         let sample = min(second.lengthSquared / 12, 4 * cap)
+        // The cap counts as one prior sample; the first samples are averaged, later ones smoothed.
         let previous = lone.tipJitter ?? cap
-        lone.tipJitter = previous + (sample - previous) * parameters.jitterSmoothing
+        lone.tipJitterSamples += 1
+        let weight = max(parameters.jitterSmoothing, 1 / Double(lone.tipJitterSamples + 1))
+        lone.tipJitter = previous + (sample - previous) * weight
     }
 
     private mutating func clearPairs() {
@@ -678,16 +713,18 @@ public struct GestureRecognizer: GestureRecognizing {
     /// One-finger leash radius (pixels) for this frame: the rest radius, shrinking toward the moving radius while the
     /// pan is moving and growing back once the fingertip has been slow for `panRestFrames` frames.
     private mutating func panLeashRadius(point: Vec2) -> Double {
-        let moving = max(parameters.deadzonePixels, parameters.panMovingDeadzoneKnuckles * lastScale)
-        let cap = max(parameters.deadzonePixels, parameters.panRestDeadzoneKnuckles * lastScale)
-        let jitterRadius = lone.tipJitter.map { $0.squareRoot() * parameters.panDeadzoneJitterMultiple } ?? cap
-        let rest = min(max(jitterRadius, moving), cap)
-        let window = max(parameters.panMotionFrames, 1)
+        let moving = movingPanRadius()
+        let rest = restPanRadius()
+        let window = max(parameters.panRestWindowFrames, 1)
         pointTrail.append(point)
         if pointTrail.count > window + 1 { pointTrail.removeFirst(pointTrail.count - window - 1) }
         if panMoving {
             let travelled = pointTrail.count > window ? pointTrail[0].distance(to: point) : .infinity
-            panSlowFrames = travelled < parameters.panMotionKnuckles * lastScale ? panSlowFrames + 1 : 0
+            // Slower than a fraction of the motion threshold, and than the hand's jitter allows telling apart.
+            let slow = max(
+                parameters.panRestMotionFraction * parameters.panMotionKnuckles * lastScale,
+                parameters.panRestJitterMultiple * tipSigma())
+            panSlowFrames = travelled < slow ? panSlowFrames + 1 : 0
             if panSlowFrames >= parameters.panRestFrames { panMoving = false }
         }
         let current = panRadius ?? rest
@@ -699,13 +736,41 @@ public struct GestureRecognizer: GestureRecognizing {
         return radius
     }
 
+    /// Estimated fingertip jitter σ per axis (pixels); the cap's σ until measured.
+    private func tipSigma() -> Double {
+        let capSigma = parameters.panRestDeadzoneKnuckles * lastScale / max(parameters.panDeadzoneJitterMultiple, 1e-6)
+        return lone.tipJitter.map { $0.squareRoot() } ?? capSigma
+    }
+
+    /// One-finger leash radius (pixels) at rest: a multiple of the fingertip jitter, between the moving radius and the
+    /// hand-relative cap.
+    private func restPanRadius() -> Double {
+        let cap = max(parameters.deadzonePixels, parameters.panRestDeadzoneKnuckles * lastScale)
+        return min(max(tipSigma() * parameters.panDeadzoneJitterMultiple, movingPanRadius()), cap)
+    }
+
+    /// One-finger leash radius (pixels) while moving: hand-relative, at least `minMovingDeadzonePixels`.
+    private func movingPanRadius() -> Double {
+        max(parameters.minMovingDeadzonePixels, parameters.panMovingDeadzoneKnuckles * lastScale)
+    }
+
     /// Records the emitted one-finger position; a resting pan starts moving once it travelled `panMotionKnuckles`
     /// within `panMotionFrames` frames (jitter inside the rest radius never moves it).
     private mutating func notePanAnchor() {
         let window = max(parameters.panMotionFrames, 1)
         anchorTrail.append(anchorPoint)
         if anchorTrail.count > window + 1 { anchorTrail.removeFirst(anchorTrail.count - window - 1) }
-        if !panMoving, anchorTrail[0].distance(to: anchorPoint) >= parameters.panMotionKnuckles * lastScale {
+        guard !panMoving else { return }
+        // A resting leash is only pulled by real motion (jitter stays inside it): a fingertip that keeps pulling it
+        // on most recent frames is a slow pan, even before it covered `panMotionKnuckles`.
+        let pulls = zip(anchorTrail, anchorTrail.dropFirst()).filter { $0.distance(to: $1) > 1e-9 }.count
+        let net = anchorTrail[0].distance(to: anchorPoint)
+        // Pulls only mean motion against the full rest radius (not while a narrowed start widens back).
+        let fullRadius = (panRadius ?? .infinity) >= 0.9 * restPanRadius()
+        let slowPan =
+            fullRadius && pulls >= parameters.panMotionPulls
+            && net >= parameters.panMovingDeadzoneKnuckles * lastScale
+        if net >= parameters.panMotionKnuckles * lastScale || slowPan {
             panMoving = true
             panSlowFrames = 0
         }
@@ -723,37 +788,86 @@ public struct GestureRecognizer: GestureRecognizing {
             return
         }
         let current = lone.pairAverage ?? distance
+        if let frozen = relockReference {
+            // Re-locked after a rest: compare with that rest's median; unlocking resumes from the zoom already
+            // reached (`anchorDistance` is left alone), so nothing of the motion is lost.
+            let moved = abs(current / frozen - 1) >= zoomChange(frozen)
+            unlockStreak = moved ? unlockStreak + 1 : 0
+            if unlockStreak >= max(1, parameters.minPinchZoomFrames) {
+                pinchZoomUnlocked = true
+                relockReference = nil
+                unlockStreak = 0
+            }
+            return
+        }
+        if afterWriting {
+            // A hand letting go of the pen parts its fingers: whatever it does meanwhile is no zoom reference.
+            lockedDistances = [current]
+            unlockStreak = 0
+            streakReference = nil
+            anchorDistance = current
+            return
+        }
         if lockedDistances.isEmpty { lockedDistances.append(current) }
         let sorted = lockedDistances.sorted()
         let reference = streakReference ?? sorted[sorted.count / 2]
         anchorDistance = reference
         let supported = lockedDistances.count + 1 >= parameters.minPinchReferenceSamples
-        let moved = supported && abs(current / reference - 1) >= parameters.minPinchZoomChange
+        let moved = supported && abs(current / reference - 1) >= zoomChange(reference)
         streakReference = moved ? reference : nil
-        lockedDistances.append(current)
-        if lockedDistances.count > 31 { lockedDistances.removeFirst() }
+        // A slow spread must not drag its own reference along: while the recent distances trend, they are not added.
+        lockTrendWindow.append(current)
+        let n = max(parameters.pinchRelockFrames, 2)
+        if lockTrendWindow.count > n { lockTrendWindow.removeFirst(lockTrendWindow.count - n) }
+        if !(lockTrendWindow.count == n && trends(lockTrendWindow)) {
+            lockedDistances.append(current)
+            if lockedDistances.count > 31 { lockedDistances.removeFirst() }
+        }
         // The change must persist: a noisy frame or two does not unlock zoom.
         unlockStreak = moved ? unlockStreak + 1 : 0
-        if !afterWriting, unlockStreak >= max(1, parameters.minPinchZoomFrames) { pinchZoomUnlocked = true }
+        if unlockStreak >= max(1, parameters.minPinchZoomFrames) { pinchZoomUnlocked = true }
     }
 
-    /// Unlocked two-finger zoom: locks again once the smoothed distance stayed within `minPinchZoomChange` of one
-    /// value for `pinchRelockFrames` frames; that rest's distances become the new reference.
+    /// Relative two-finger distance change that counts as a zoom at `distance` pixels (see `minPinchZoomChange`): the
+    /// running average of a distance between two tips that each jitter by σ per axis jitters by about
+    /// √2 σ √(w / (2 − w)) for average weight w.
+    private func zoomChange(_ distance: Double) -> Double {
+        let sigma = tipSigma()
+        let w = min(max(parameters.pinchAverageWeight, 0), 1)
+        let averageJitter = 2.0.squareRoot() * sigma * (w / max(2 - w, 1e-6)).squareRoot()
+        let adaptive = parameters.pinchZoomJitterMultiple * averageJitter / max(distance, 1e-6)
+        return min(parameters.minPinchZoomChange, max(parameters.minPinchZoomChangeFloor, adaptive))
+    }
+
+    /// Whether the newer half of `window` differs in mean from the older half by `pinchRelockMaxTrend` or more.
+    private func trends(_ window: [Double]) -> Bool {
+        let half = window.count / 2
+        guard half > 0 else { return false }
+        let older = window.prefix(half).reduce(0, +) / Double(half)
+        let newer = window.suffix(window.count - half).reduce(0, +) / Double(window.count - half)
+        return older > 0 && abs(newer / older - 1) >= parameters.pinchRelockMaxTrend
+    }
+
+    /// Unlocked two-finger zoom: locks again once the last `pinchRelockFrames` smoothed distances all stayed within
+    /// `minPinchZoomChange` of their median without a trend, the newest within half of it; that median becomes the
+    /// frozen re-lock reference.
     private mutating func updateRelock(distance: Double) {
-        let current = lone.pairAverage ?? distance
-        if let center = relockCenter, abs(current / center - 1) < parameters.minPinchZoomChange {
-            relockCount += 1
-        } else {
-            relockCenter = current
-            relockCount = 0
+        let n = max(parameters.pinchRelockFrames, 2)
+        relockWindow.append(lone.pairAverage ?? distance)
+        if relockWindow.count > n { relockWindow.removeFirst(relockWindow.count - n) }
+        guard relockWindow.count == n else { return }
+        let median = relockWindow.sorted()[n / 2]
+        let band = zoomChange(median)
+        guard median > 0, relockWindow.allSatisfy({ abs($0 / median - 1) < band }) else {
+            return
         }
-        guard relockCount >= max(parameters.pinchRelockFrames, 1) else { return }
+        // No trend, and the newest distance near the middle (not a spread that just turned around).
+        guard !trends(relockWindow), let newest = relockWindow.last, abs(newest / median - 1) < band / 2 else { return }
         pinchZoomUnlocked = false
-        lockedDistances = [current]
+        relockReference = median
+        relockWindow = []
         unlockStreak = 0
         streakReference = nil
-        relockCenter = nil
-        relockCount = 0
     }
 
     /// Fingertips (pixel space) of all pointing hands, ordered by hand then finger, with the hands' mean scale
