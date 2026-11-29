@@ -159,6 +159,10 @@ public struct TrackingEngine {
 
         let estimate = contactStage.update(frame, tip: tip)
         output.contact = estimate
+        // Tip-stage diagnostics (e.g. which trace found the tip) travel with the contact signals to the overlay.
+        if let reporter = tipStage as? any PenTipSignalReporting {
+            output.contact.signals.merge(reporter.tipSignals) { current, _ in current }
+        }
         split("contact", &output.timings)
 
         let tipDesk = tip.map { mapping.deskPoint(fromImage: $0.position) }.flatMap { insideDesk($0) ? $0 : nil }

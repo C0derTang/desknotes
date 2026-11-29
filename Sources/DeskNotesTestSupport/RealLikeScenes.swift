@@ -15,6 +15,10 @@ import Foundation
 /// - the notebook's red margin line running through the pen's search area (25–70 px left of the first tip);
 /// - heavy optical blur (σ 1.4–2 px), sensor noise and, in half of the scenes, motion blur up to 8 px.
 ///
+/// Grip variety (`Variant`, default the recorded writer): the pen out from under the index fingertip, between thumb
+/// and index on top of the fingers (no skin exit along the pen), or resting along the middle finger; light to very
+/// dark skin; gray, black, blue, white or red pens.
+///
 /// Landmark errors (Vision on real frames): a common offset of up to 20 px, per-joint jitter (σ = 3% of the palm),
 /// thumb and index tips lagging 0.05–0.2 palm sizes back toward the wrist (the visible pinch is hidden), joints
 /// beyond the bottom edge clamped to it with confidence 0.15–0.4, and in 30% of the scenes no usable thumb tip.
@@ -43,6 +47,50 @@ public enum RealLikeScenes {
         case noPen
     }
 
+    /// How the pen leaves the writing hand.
+    public enum Grip: String, Sendable, CaseIterable {
+        /// Out from under the index fingertip (the recorded grip): a visible skin exit.
+        case underIndex
+        /// Between thumb and index, lying on top of the fingers: no skin exit along the pen.
+        case betweenThumbAndIndex
+        /// Resting along the middle finger, which runs on under the pen past the pinch.
+        case alongMiddleFinger
+    }
+
+    /// Grip style, skin tone and pen color of a scene (nil = the recorded writer's).
+    public struct Variant: Sendable {
+        /// How the pen leaves the hand.
+        public var grip: Grip
+        /// Skin color (nil = the default medium tone).
+        public var skin: SyntheticColor?
+        /// Pen body color (nil = the recorded gray gel pen, 95–125 gray).
+        public var penBody: SyntheticColor?
+
+        /// Creates a variant.
+        public init(grip: Grip = .underIndex, skin: SyntheticColor? = nil, penBody: SyntheticColor? = nil) {
+            self.grip = grip
+            self.skin = skin
+            self.penBody = penBody
+        }
+
+        /// The recorded writer: pen under the index fingertip, medium skin, gray gel pen.
+        public static let recorded = Variant()
+    }
+
+    /// Skin tones for grip-variety scenes: light, medium, dark, very dark.
+    public static let skinTones: [SyntheticColor] = [(232, 190, 165), (168, 120, 96), (112, 74, 54), (74, 50, 38)]
+    /// Pen bodies for grip-variety scenes: gray gel, black, blue, white, red.
+    public static let penBodies: [SyntheticColor] = [
+        (110, 98, 96), (30, 30, 34), (40, 70, 170), (226, 226, 220), (185, 45, 45),
+    ]
+
+    /// Variant with `grip` for scene `index`: skin tones and pen bodies cycle (`skinTones[index % 4]`,
+    /// `penBodies[index % 5]`), so any 20 consecutive indices cover every combination.
+    public static func variant(_ grip: Grip, index: Int) -> Variant {
+        let i = max(index, 0)
+        return Variant(grip: grip, skin: skinTones[i % skinTones.count], penBody: penBodies[i % penBodies.count])
+    }
+
     static let size = Vec2(960, 720)
 
     /// Palm size per pixel of hand scale for the synthetic pen-grip hand.
@@ -59,7 +107,9 @@ public enum RealLikeScenes {
     /// Deterministic scene for `seed`. `frame` > 0 continues the same scene as a writing sequence: the hand and pen
     /// move right along the line by `writingSpeed` px per frame (timestamp `frame` / 30 s), the current stroke
     /// grows, and landmark jitter, sensor noise and motion blur (along the motion) are drawn per frame.
-    public static func make(seed: UInt64, kind: Kind = .writing, frame: Int = 0) -> Scene {
+    /// `variant` changes the grip, skin tone and pen color only (the rest of the scene is the same for a seed).
+    public static func make(seed: UInt64, kind: Kind = .writing, frame: Int = 0, variant: Variant = .recorded) -> Scene
+    {
         var rng = SeededRandom(seed: SeededRandom.mix(seed &* 0x2545_F491 &+ 0xD35C))
         var frameRng = SeededRandom(seed: SeededRandom.mix(seed &* 0x9E37_79B9 &+ UInt64(frame) &* 0x632B_E5AB))
         func uniform(_ a: Double, _ b: Double) -> Double { a + (b - a) * rng.nextUnit() }
@@ -76,7 +126,7 @@ public enum RealLikeScenes {
         let length = palm * uniform(0.6, 0.8)
         let width = uniform(12, 16)
         let gray = uniform(95, 125)
-        let body: SyntheticColor = (UInt8(gray), UInt8(gray - 12), UInt8(gray - 14))
+        let body: SyntheticColor = variant.penBody ?? (UInt8(gray), UInt8(gray - 12), UInt8(gray - 14))
         let height = kind == .hovering ? uniform(3, 8) : 0
         let grip = tip + axis * length
         // The hand is rotated counter-clockwise from the pen (fingers up-left), pinch at the grip.
@@ -116,11 +166,19 @@ public enum RealLikeScenes {
         let errors = LandmarkErrors(rng: &rng)
         // The notebook's red margin line runs through the pen's search area, 25–70 px left of where writing starts.
         let marginX = start.x - uniform(25, 70)
+        // Along the middle finger: the finger runs on under the pen from the pinch toward the tip (and a little to
+        // the side away from the thumb).
+        var extraSkin: [(a: Vec2, b: Vec2, radius: Double)] = []
+        if variant.grip == .alongMiddleFinger && kind != .noPen {
+            let side = axis.perpendicular * (0.03 * palm)
+            extraSkin.append((grip - axis * (0.05 * length) + side, grip - axis * (0.35 * length) + side, 0.065 * palm))
+        }
         let spec = SceneSpec(
             desk: .linedPaper(seed: seed, marginX: marginX), light: light, pen: pen, hands: [placement],
             inkStrokes: ink, noiseSigma: uniform(2.5, 3.5), seed: seed &+ UInt64(frame) &* 7919,
             handHeightMM: handHeight,
-            blurSigma: uniform(1.4, 2.0), penMotion: motion, penUnderIndexFinger: true)
+            blurSigma: uniform(1.4, 2.0), penMotion: motion, penUnderIndexFinger: variant.grip == .underIndex,
+            skinColor: variant.skin, extraSkin: extraSkin)
         let rendered = SceneRenderer.render(spec)
         let hand = errors.apply(rendered.hands[0], palm: palm, rng: &frameRng)
         let input = FrameInput(timestamp: Double(frame) / 30, image: rendered.image, hands: [hand])

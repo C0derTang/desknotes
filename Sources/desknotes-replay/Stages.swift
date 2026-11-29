@@ -8,10 +8,11 @@ struct Stages {
     var gestures: any GestureRecognizing
 }
 
-/// Builds the pipeline stages with default parameters.
-func makeStages(_ options: ReplayOptions) -> Stages {
+/// Builds the pipeline stages with default parameters; the pen stages' direction prior comes from `mapping`.
+func makeStages(_ options: ReplayOptions, mapping: any DeskMapping = IdentityDeskMapping()) -> Stages {
     // One pen-tracing context for both pen stages: the grip check's trace of a frame is reused for the tip.
     let pen = PenTraceContext()
+    pen.setDirectionPrior(from: mapping)
     return Stages(
         roles: HandRoleClassifier(context: pen), tip: PenTipDetector(context: pen), contact: ContactEstimator(),
         gestures: GestureRecognizer())

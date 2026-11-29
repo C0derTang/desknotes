@@ -40,11 +40,20 @@ import Foundation
 /// - snapping fans from at most `maxSkinSnapOrigins` distinct crossings.
 /// The caller decides whether the skin-exit rules apply (`PenTraceContext.skinExitApplies`: on a skin-colored desk
 /// such as wood skin says nothing).
+///
+/// Fallback (`requireSkinExit`): many grips show no skin exit at all — the pen lies on top of the fingers, leaves
+/// between thumb and index, or the skin is too dark or too pale for the skin rule. When the skin-exit trace finds no
+/// pen, the plain trace runs instead, and only pen-like results compete as in skin-exit mode (`maxSkinPenLength`,
+/// two-sided `bodyContrast`, no line running on past the tip), plus a pen that lies on the desk clear of skin on both
+/// sides for `minFreeLength` (a finger edge or crease has skin beside it). The result reports which trace produced
+/// it (`PenTracePath`).
 public struct PenTraceDetector {
     /// Pixel-space direction the tip usually points from the grip (nil = any orientation).
     public var directionPrior: Vec2?
     /// Whether a pen run must start where the ray leaves skin (the pen emerges from the fingers).
     public var requireSkinExit: Bool
+    /// Plain trace restricted to pen-like results (the skin-exit fallback).
+    private var fallbackChecks = false
 
     /// Creates a detector with the default tuning.
     public init(directionPrior: Vec2? = nil, requireSkinExit: Bool = false) {
@@ -120,10 +129,17 @@ public struct PenTraceDetector {
     /// printed line, not a pen.
     static let maxLineContinuation = 0.6
     static let continuationLength = 0.15
+    /// A continuing bar whose center is at most this fraction of the brighter side's luma is ink, not a printed line.
+    static let inkLumaRatio: Float = 0.65
+    /// … and at most this wide (px, or this fraction of the pen width when larger); a wider dark bar is still pen.
+    static let inkMaxWidth = 4.5
+    static let inkWidthFraction = 0.35
     /// A result's nib (darkest point over `nibLength` palm sizes behind the tip) must be at most this fraction of
     /// the desk's luma.
     static let maxNibLumaRatio = 0.5
     static let nibLength = 0.12
+    /// `sustainedNibDarkness`: the nib must be dark over at least this fraction of its stations.
+    static let sustainedNibQuantile = 0.4
     /// Nib search length past the body end (fraction of the grip distance) for long tapered nibs.
     static let longNibFraction = 0.3
     /// Farthest a dark nib may extend the located tip, in palm sizes.
@@ -146,9 +162,19 @@ public struct PenTraceDetector {
         var support: Double = 1
         /// Pixel-space end of the pen-wide body (the nib, or an ink line, may continue past it).
         var bodyEnd: Vec2 = .zero
+        /// Which trace produced the result.
+        var path: PenTracePath = .plain
+        /// Fallback results: how dark the nib is along its length relative to the desk beside it
+        /// (`sustainedNibDarkness`; low for a dark nib, high when only a stray dark spot — a letter — touches it).
+        var nibDarkness: Double?
     }
 
-    func traceDetailed(_ frame: FrameInput, hand: HandObservation, prior: PenTipEstimate?) -> Result? {
+    /// With `requireSkinExit`: `fallbackOnly` runs only the fallback trace (plain, restricted to pen-like results);
+    /// `allowFallback` false runs only the skin-exit trace.
+    func traceDetailed(
+        _ frame: FrameInput, hand: HandObservation, prior: PenTipEstimate?, fallbackOnly: Bool = false,
+        allowFallback: Bool = true
+    ) -> Result? {
         let size = frame.image.size
         guard let palm = PenGeometry.handScale(hand, imageSize: size),
             let grip = PenGeometry.gripPoint(hand, imageSize: size)
@@ -171,7 +197,28 @@ public struct PenTraceDetector {
         return frame.image.pixels.withUnsafeBufferPointer { buffer -> Result? in
             guard let base = buffer.baseAddress else { return nil }
             let sampler = RGBSampler(base: base, width: frame.image.width, height: frame.image.height)
-            return trace(sampler, frame: frame, grip: grip, guess: guess, halfWidth: halfWidth, palm: palm)
+            guard requireSkinExit else {
+                return trace(sampler, frame: frame, grip: grip, guess: guess, halfWidth: halfWidth, palm: palm)
+            }
+            if !fallbackOnly,
+                var r = trace(sampler, frame: frame, grip: grip, guess: guess, halfWidth: halfWidth, palm: palm)
+            {
+                r.path = .skinExit
+                return r
+            }
+            // No pen leaves the fingers visibly: the plain trace, restricted to pen-like results.
+            guard allowFallback || fallbackOnly else { return nil }
+            var plain = self
+            plain.requireSkinExit = false
+            plain.fallbackChecks = true
+            guard var r = plain.trace(sampler, frame: frame, grip: grip, guess: guess, halfWidth: halfWidth, palm: palm)
+            else { return nil }
+            r.path = .fallback
+            if let axis = r.estimate.axis {
+                let tip = frame.toPixels(r.estimate.position)
+                r.nibDarkness = Self.sustainedNibDarkness(sampler, tip: tip, axis: axis, width: r.width, palm: palm)
+            }
+            return r
         }
     }
 
@@ -222,12 +269,22 @@ public struct PenTraceDetector {
             let contrast = PenGeometry.bodyContrast(
                 frame.image, tip: tip, axis: axis, width: r.width, length: Self.contrastLength * palm)
             guard contrast >= Self.minSkinBodyContrast else { return false }
-            // A pen has a dark nib; a shadow (of a finger, of the pen) only dims the desk.
-            guard Self.nibDarkness(sampler, tip: tip, axis: axis, width: r.width, palm: palm) <= Self.maxNibLumaRatio
-            else { return false }
+            if fallbackChecks {
+                // Without a skin exit, the visible pen must still lie on the desk with no skin on either side (a
+                // finger edge or crease has skin beside it).
+                guard
+                    Self.clearOfSkin(sampler, grip: grip, tip: tip, axis: axis, width: r.width) >= Self.minFreeLength
+                        * palm
+                else { return false }
+            } else {
+                // A pen has a dark nib; a shadow (of a finger, of the pen) only dims the desk.
+                guard
+                    Self.nibDarkness(sampler, tip: tip, axis: axis, width: r.width, palm: palm) <= Self.maxNibLumaRatio
+                else { return false }
+            }
             // A pen ends at its nib; a printed line (the margin, a ruled line) runs on along the same axis.
-            return Self.continuation(sampler, tip: tip, direction: -axis, width: r.width, palm: palm)
-                < Self.maxLineContinuation
+            let beyond = Self.continuation(sampler, tip: tip, direction: -axis, width: r.width, palm: palm)
+            return beyond < Self.maxLineContinuation
         }
         // Fan from the grip. When the pen does not visibly leave the grip itself (the thumb/index midpoint is off
         // the pen axis: tripod grip, landmark error, a missing fingertip), also fan from points snapped onto bar
@@ -253,7 +310,8 @@ public struct PenTraceDetector {
                 sampler, frame: frame, candidate: first, grip: grip, palm: palm, maxS: maxS, recenterRun: false,
                 buffer: &buffer, offsets: &offsets)
         {
-            if fromGrip.support >= Self.cleanSupport && (!requireSkinExit || plausible(fromGrip)) { return fromGrip }
+            let checked = requireSkinExit || fallbackChecks
+            if fromGrip.support >= Self.cleanSupport && (!checked || plausible(fromGrip)) { return fromGrip }
             results.append(fromGrip)
             gripWidth = fromGrip.width
         }
@@ -296,6 +354,10 @@ public struct PenTraceDetector {
                 }
             }
             return nil
+        }
+        if fallbackChecks {
+            results = results.filter(plausible)
+            best = results.first { $0.support >= Self.minSupport } ?? results.max { $0.support < $1.support }
         }
         for r in results where r.support >= Self.minSupport && r.width >= minWidth {
             guard let current = best else { break }
@@ -382,9 +444,45 @@ public struct PenTraceDetector {
         return best
     }
 
+    /// Like `nibDarkness`, but sustained: per station along the last `nibLength` palm sizes behind `tip`, the darkest
+    /// point near the axis relative to the brighter desk side; the result is the `sustainedNibQuantile` quantile over
+    /// the stations, so the nib must be dark along a good part of its length (a letter touching the end of a finger's
+    /// edge is dark at one spot only).
+    static func sustainedNibDarkness(
+        _ sampler: RGBSampler, tip: Vec2, axis: Vec2, width: Double, palm: Double
+    ) -> Double {
+        let normal = axis.perpendicular
+        let side = min(max(width, 4), 16) / 2 + 6
+        var values: [Double] = []
+        var s = 0.0
+        while s <= nibLength * palm {
+            let c = tip + axis * s
+            s += 1.5
+            guard sampler.contains(c, margin: side + 2) else { continue }
+            let desk = Double(
+                max(
+                    PenGeometry.luma(sampler.sample(c + normal * side)),
+                    PenGeometry.luma(sampler.sample(c - normal * side))))
+            guard desk > 20 else { continue }
+            var best = Double.infinity
+            for lat in [-2.0, -1.0, 0, 1.0, 2.0] {
+                best = min(best, Double(PenGeometry.luma(sampler.sample(c + normal * lat))) / desk)
+            }
+            values.append(best)
+        }
+        guard !values.isEmpty else { return .infinity }
+        values.sort()
+        return values[min(values.count - 1, Int(sustainedNibQuantile * Double(values.count)))]
+    }
+
     /// Fraction of stations 6 px … `continuationLength` palm sizes beyond `tip` (along `direction`, tip-ward) where a
-    /// bar still crosses the axis (±1.5 px): high for a line that runs on past the supposed tip.
-    static func continuation(_ sampler: RGBSampler, tip: Vec2, direction: Vec2, width: Double, palm: Double) -> Double {
+    /// faint bar still crosses the axis (±1.5 px): high for a printed line (ruled line, margin) that runs on past the
+    /// supposed tip. Dark, thin bars (center at most `inkLumaRatio` of the brighter side, at most `inkMaxWidth` /
+    /// `inkWidthFraction` × pen width wide) are ink — fresh ink a down-stroke left along the pen axis ahead of the nib
+    /// — and do not count; a wider dark bar is the rest of a nib the trace fell short of, and does.
+    static func continuation(
+        _ sampler: RGBSampler, tip: Vec2, direction: Vec2, width: Double, palm: Double
+    ) -> Double {
         let normal = direction.perpendicular
         let offset = min(max(width / 2 + 2.5, 3.5), 11)
         var hits = 0
@@ -395,17 +493,58 @@ public struct PenTraceDetector {
             s += 2
             guard sampler.contains(p, margin: offset + 3) else { continue }
             total += 1
+            var bar = false
+            var darkest = Float.infinity
+            var darkestAt = p
+            var darkestSide: Float = 0
             for lat in [-1.5, 0, 1.5] {
                 let q = p + normal * lat
-                if barResponse(sampler, center: sampler.sample(q), at: q, normal: normal, offset: offset)
-                    >= responseFloor
-                {
-                    hits += 1
-                    break
+                let center = sampler.sample(q)
+                if barResponse(sampler, center: center, at: q, normal: normal, offset: offset) >= responseFloor {
+                    bar = true
+                }
+                let side = max(
+                    PenGeometry.luma(sampler.sample(q + normal * offset)),
+                    PenGeometry.luma(sampler.sample(q - normal * offset)))
+                if side > 1, PenGeometry.luma(center) / side < darkest {
+                    darkest = PenGeometry.luma(center) / side
+                    darkestAt = q
+                    darkestSide = side
                 }
             }
+            guard bar else { continue }
+            if darkest <= inkLumaRatio {
+                // Dark and thin (narrower than a nib): ink.
+                let half = 0.5 * (darkest * darkestSide + darkestSide)
+                var dark = 0
+                for k in -8...8 where PenGeometry.luma(sampler.sample(darkestAt + normal * Double(k))) <= half {
+                    dark += 1
+                }
+                if Double(dark) <= max(inkMaxWidth, inkWidthFraction * width) { continue }
+            }
+            hits += 1
         }
         return total == 0 ? 0 : Double(hits) / Double(total)
+    }
+
+    /// Length (px) of the grip → `tip` span (along `axis`, tip → grip) where neither side just outside the pen is skin.
+    static func clearOfSkin(_ sampler: RGBSampler, grip: Vec2, tip: Vec2, axis: Vec2, width: Double) -> Double {
+        let normal = axis.perpendicular
+        let side = min(max(width, 4), 16) / 2 + 3
+        let length = (grip - tip).dot(axis)
+        var free = 0
+        var s = 0.0
+        while s <= length {
+            let p = tip + axis * s
+            s += rayStep
+            guard sampler.contains(p, margin: side + 1) else { continue }
+            if !PenGeometry.isSkin(sampler.sample(p + normal * side))
+                && !PenGeometry.isSkin(sampler.sample(p - normal * side))
+            {
+                free += 1
+            }
+        }
+        return Double(free) * rayStep
     }
 
     /// Length (px) of `run` whose center and both sides (just outside the bar) are not skin.
@@ -760,6 +899,16 @@ public struct PenTraceDetector {
 }
 
 // MARK: - Shared geometry and sampling
+
+/// Which trace found a pen.
+public enum PenTracePath: String, Sendable, CaseIterable {
+    /// Skin-exit trace: the pen visibly leaves the fingers (real frames on a neutral desk).
+    case skinExit
+    /// Skin-exit tracing applied but found no pen; the plain trace restricted to pen-like results found it.
+    case fallback
+    /// Plain trace (skin-exit tracing off: a skin-colored desk, or a bare `PenTraceDetector`).
+    case plain
+}
 
 /// A line in pixel space: `origin + direction * s` (direction is a unit vector pointing toward the tip).
 struct PenLine {

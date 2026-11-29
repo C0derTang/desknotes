@@ -9,8 +9,12 @@ public struct HandRoleClassifier: HandRoleClassifying {
         public var pointing = PointingClassifier.Parameters()
         /// Pen-grip decision (landmark pinch, or image evidence of a pen leaving the fingers).
         public var penGrip = PenGripClassifier.Parameters()
-        /// Frames of image evidence (`PenGripClassifier.imageGrip`, within one more frame) needed before it counts.
+        /// Frames of image evidence (`PenGripClassifier.imageGrip`) within the last `imageGripConfirmWindow` frames
+        /// needed before it counts.
         public var framesToConfirmImageGrip: Int = 3
+        /// Frames over which `framesToConfirmImageGrip` frames of evidence are counted (two dropped traces do not
+        /// restart the count).
+        public var imageGripConfirmWindow: Int = 5
         /// An image-evidence pen grip is re-checked in the image every this many frames.
         public var imageGripRecheckInterval: Int = 2
         /// Consecutive frames a new role must be observed before a hand switches to it.
@@ -177,7 +181,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
     /// to `.penGrip` from image evidence.
     ///
     /// Hysteresis: becoming a pen grip takes strong evidence on this frame and evidence on `framesToConfirmImageGrip`
-    /// of the last `framesToConfirmImageGrip + 1` frames (a blurred hand edge or shadow can look like a pen for a
+    /// of the last `imageGripConfirmWindow` frames (a blurred hand edge or shadow can look like a pen for a
     /// frame, and a real pen's trace can drop out for one); an
     /// existing pen grip is kept by any evidence. An established grip is re-checked in the image only every
     /// `imageGripRecheckInterval` frames (tracing is the classifier's main cost); in between, the last check stands.
@@ -198,10 +202,17 @@ public struct HandRoleClassifier: HandRoleClassifying {
         if recheck {
             // The tip stage's last accepted tip is the best search prior; for a hand already holding a pen it also
             // counts as weak evidence when this frame's trace finds nothing (a blurred or briefly hidden pen).
-            let accepted = context.acceptedTip(
-                before: frame.timestamp, handIndex: handIndex, maxAge: Self.acceptedTipMaxAge)
+            let size = frame.image.size
+            let accepted = HandMetrics.anchor(hand, imageSize: size).flatMap { anchor in
+                PenGeometry.handScale(hand, imageSize: size).flatMap { palm in
+                    context.acceptedTip(
+                        before: frame.timestamp, anchor: anchor, palm: palm, maxAge: Self.acceptedTipMaxAge)
+                }
+            }
+            let fallback = penGrip.fallbackUse(hand, imageSize: size, isPenGrip: track.role == .penGrip)
             found = penGrip.imageGrip(
-                hand, in: frame, prior: accepted ?? track.evidenceTip, context: context, handIndex: handIndex)
+                hand, in: frame, prior: accepted ?? track.evidenceTip, context: context, handIndex: handIndex,
+                fallback: fallback)
             if found == nil, track.role == .penGrip, let accepted,
                 penGrip.proposesGrip(hand, imageSize: frame.image.size)
             {
@@ -214,10 +225,11 @@ public struct HandRoleClassifier: HandRoleClassifying {
             found = PenGripClassifier.Evidence(
                 tip: PenTipEstimate(position: tip, confidence: 1, source: .imageTrace), isStrong: false)
         }
-        // Evidence on `framesToConfirmImageGrip` of the last `framesToConfirmImageGrip + 1` frames (one dropped
+        // Evidence on `framesToConfirmImageGrip` of the last `imageGripConfirmWindow` frames (a dropped
         // trace does not restart the count).
         track.evidenceHistory = (track.evidenceHistory << 1) | (found == nil ? 0 : 1)
-        let window = UInt32((1 << (parameters.framesToConfirmImageGrip + 1)) - 1)
+        let span = min(max(parameters.imageGripConfirmWindow, parameters.framesToConfirmImageGrip), 31)
+        let window = UInt32((1 << span) - 1)
         let recent = (track.evidenceHistory & window).nonzeroBitCount
         guard let found else { return false }
         let keeps = track.role == .penGrip
