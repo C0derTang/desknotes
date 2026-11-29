@@ -6,7 +6,10 @@ import Testing
 @testable import desknotes_replay
 
 @Suite struct CanvasExportTests {
-    private func replayWriting() -> CanvasReplay {
+    /// The synthetic writing replay, run once for the suite (both export tests read it).
+    private static let writing = replayWriting()
+
+    private static func replayWriting() -> CanvasReplay {
         let run = makeScenario("writing", seed: 1)
         var engine = makeEngine(makeStages(ReplayOptions()))
         var canvas = CanvasReplay()
@@ -30,7 +33,7 @@ import Testing
     }
 
     @Test func syntheticWritingExportsExpectedStrokesInsidePage() throws {
-        let canvas = replayWriting()
+        let canvas = Self.writing
         let strokes = canvas.document.strokes
         let expected = 3
         #expect(strokes.count == expected)
@@ -48,7 +51,7 @@ import Testing
     }
 
     @Test func writesPNGAndSVGFiles() throws {
-        let canvas = replayWriting()
+        let canvas = Self.writing
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let png = dir.appendingPathComponent("a.png")

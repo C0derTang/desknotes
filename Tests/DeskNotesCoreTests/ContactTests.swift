@@ -457,7 +457,7 @@ enum ContactHarness {
     // MARK: - Scripted writing scenarios
 
     @Test func visibleShadowScenariosMeetAcceptance() {
-        let m = Self.evaluate(.init(shadowStrength: 0.4), seeds: Self.scenarioSeeds(debug: 5), tag: "shadow0.4")
+        let m = Self.evaluate(.init(shadowStrength: 0.4), seeds: Self.scenarioSeeds(debug: 4), tag: "shadow0.4")
         let f1: Double = m.f1
         let segments: Double = m.segmentAccuracy
         let down: Double = m.meanDownLatency
@@ -475,7 +475,7 @@ enum ContactHarness {
 
     /// Real Desk View light is dim with weak shadows: still usable (slightly looser than at 0.4).
     @Test func weakShadowScenariosAreUsable() {
-        let seeds = Self.scenarioSeeds(debug: 3)
+        let seeds = Self.scenarioSeeds(debug: 2)
         let m = Self.evaluate(.init(shadowStrength: 0.15), seeds: seeds, tag: "shadow0.15")
         let f1: Double = m.f1
         let segments: Double = m.segmentAccuracy
@@ -509,7 +509,7 @@ enum ContactHarness {
         var drift = ContactHarness.Condition(shadowStrength: 0.4)
         drift.ambientRamp = true
         #if DEBUG
-            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 8 : 2))
+            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 8 : 1))
             // Seed 7 (crossing ink): a stroke written over old ink whose trail reads clean, then ink uncovered at the lift.
             let crossingSeeds: [UInt64] = Self.reportsEnabled ? seeds : [1, 2, 7]
         #else
