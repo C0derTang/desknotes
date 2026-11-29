@@ -314,21 +314,27 @@ struct StripScorer {
         let ox = Double(rect.x0)
         let oy = Double(rect.y0)
         let blocking = RegionMask.body | RegionMask.ink
+        let limitX = Double(rw - 1)
+        let limitY = Double(rh - 1)
         return roi.values.withUnsafeBufferPointer { values in
             mask.bits.withUnsafeBufferPointer { bits in
                 // Bilinear sample of the smoothed ROI at a pixel-space point; NaN when masked or outside.
+                // The integer parts are taken without trapping conversions: past the range guard every coordinate is
+                // finite and non-negative (truncation is the floor) and below the ROI size.
                 @inline(__always) func probe(_ px: Double, _ py: Double) -> Float {
                     let fx = px - 0.5 - ox
                     let fy = py - 0.5 - oy
-                    guard fx >= 0, fy >= 0, fx < Double(rw - 1), fy < Double(rh - 1) else { return .nan }
-                    let mxi = Int(px - ox)
-                    let myi = Int(py - oy)
-                    guard mxi < rw, myi < rh, bits[myi * rw + mxi] & blocking == 0 else { return .nan }
-                    let ix = Int(fx)
-                    let iy = Int(fy)
-                    let wx = Float(fx - Double(ix))
-                    let wy = Float(fy - Double(iy))
-                    let i = iy * rw + ix
+                    guard fx >= 0, fy >= 0, fx < limitX, fy < limitY else { return .nan }
+                    let mxi = floorIndex(px - ox)
+                    let myi = floorIndex(py - oy)
+                    guard mxi < rw, myi < rh, bits[myi &* rw &+ mxi] & blocking == 0 else { return .nan }
+                    let flx = fx.rounded(.down)
+                    let fly = fy.rounded(.down)
+                    let ix = floorIndex(flx)
+                    let iy = floorIndex(fly)
+                    let wx = Float(fx - flx)
+                    let wy = Float(fy - fly)
+                    let i = iy &* rw &+ ix
                     let top = values[i] + (values[i + 1] - values[i]) * wx
                     let bottom = values[i + rw] + (values[i + rw + 1] - values[i + rw]) * wx
                     return top + (bottom - top) * wy
@@ -385,4 +391,10 @@ struct StripScorer {
             }
         }
     }
+}
+
+/// `Int(v)` for a finite `v` in [0, 2⁵²) without a trapping conversion: the floor of `v` added to 2⁵² lands exactly in
+/// the mantissa bits. (Truncation, which `Int(_:)` does, is the floor for non-negative values.)
+@inline(__always) func floorIndex(_ v: Double) -> Int {
+    Int(truncatingIfNeeded: (v.rounded(.down) + 0x1p52).bitPattern & 0x000F_FFFF_FFFF_FFFF)
 }

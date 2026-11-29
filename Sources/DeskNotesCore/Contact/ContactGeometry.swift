@@ -50,12 +50,8 @@ struct RegionMask: Sendable {
     /// Clears the mask and resizes it to `rect` (reuses storage).
     mutating func reset(to rect: PixelRect) {
         self.rect = rect
-        let count = rect.width * rect.height
-        if bits.count == count {
-            bits.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
-        } else {
-            bits = [UInt8](repeating: 0, count: count)
-        }
+        bits.resize(to: rect.width * rect.height, fill: 0)
+        bits.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
     }
 
     /// Bits at a pixel-space point (`body` outside the ROI).
@@ -82,10 +78,31 @@ struct RegionMask: Sendable {
         let w = rect.width
         let rx0 = rect.x0
         let ry0 = rect.y0
+        // Per row, only the pixels near the part of the segment within reach of the row are tested: a pixel inside
+        // the capsule lies within its radius (≤ `reach` − 1) of its closest segment point, so that point's y is within
+        // reach of the row and the pixel's x within reach of that point's x (the 1 px of slack covers rounding). The
+        // test itself is unchanged, so exactly the same pixels are set.
+        let span = reach + 1
         bits.withUnsafeMutableBufferPointer { buf in
             for y in y0..<y1 {
                 let py = Double(y) + 0.5 - a.y
-                for x in x0..<x1 {
+                var t0 = 0.0
+                var t1 = 1.0
+                if abs(d.y) > 1e-9 {
+                    let ta = (py - span) / d.y
+                    let tb = (py + span) / d.y
+                    t0 = max(min(ta, tb), 0)
+                    t1 = min(max(ta, tb), 1)
+                    if t0 > t1 { continue }
+                } else if abs(py) > span {
+                    continue
+                }
+                let xa = a.x + d.x * t0
+                let xb = a.x + d.x * t1
+                let lo = Int(min(max((min(xa, xb) - span - 1).rounded(.down), Double(x0)), Double(x1)))
+                let hi = Int(min(max((max(xa, xb) + span + 1).rounded(.up), Double(x0)), Double(x1)))
+                guard lo < hi else { continue }
+                for x in lo..<hi {
                     let px = Double(x) + 0.5 - a.x
                     var t = (px * d.x + py * d.y) * inv
                     t = t < 0 ? 0 : (t > 1 ? 1 : t)
@@ -148,24 +165,28 @@ struct RegionMask: Sendable {
         let keep = 1 - contrast
         roi.values.withUnsafeBufferPointer { v in
             bits.withUnsafeMutableBufferPointer { out in
+                // Straight-line per pixel (every neighbour loaded, the tests combined as bit masks, wrapping index
+                // arithmetic on indices that stay inside the ROI) so the loops vectorize; the same pixels are marked.
+                @inline(__always) func below(_ c: Float, _ a: Float) -> UInt8 { c < a ? 1 : 0 }
+                let kw = k &* w
                 for y in k..<(h - k) {
+                    let row = y &* w
                     for x in k..<(w - k) {
-                        let i = y * w + x
+                        let i = row &+ x
                         let c = v[i] / keep
-                        if (c < v[i - k] && c < v[i + k]) || (c < v[i - k * w] && c < v[i + k * w])
-                            || (c < v[i - k * w - k] && c < v[i + k * w + k])
-                            || (c < v[i - k * w + k] && c < v[i + k * w - k])
-                        {
-                            out[i] |= Self.ink
-                        }
+                        let horizontal = below(c, v[i &- k]) & below(c, v[i &+ k])
+                        let vertical = below(c, v[i &- kw]) & below(c, v[i &+ kw])
+                        let diagonal = below(c, v[i &- kw &- k]) & below(c, v[i &+ kw &+ k])
+                        let antiDiagonal = below(c, v[i &- kw &+ k]) & below(c, v[i &+ kw &- k])
+                        out[i] |= (horizontal | vertical | diagonal | antiDiagonal) &* Self.ink
                     }
                 }
                 // Grow by one pixel: the blurred edges of a line are dark too but fail the both-sides test.
                 for y in 1..<(h - 1) {
+                    let row = y &* w
                     for x in 1..<(w - 1) {
-                        let i = y * w + x
-                        guard out[i] & Self.ink != 0, out[i] & Self.inkCore == 0 else { continue }
-                        out[i] |= Self.inkCore
+                        let i = row &+ x
+                        out[i] |= out[i] & Self.ink != 0 ? Self.inkCore : 0
                     }
                 }
                 for y in 1..<(h - 1) {
@@ -210,6 +231,18 @@ struct RegionMask: Sendable {
     }
 }
 
+extension Array {
+    /// Resizes to `count` elements in place, keeping the storage (the ROI changes size every frame: reallocating and
+    /// zero-filling up to a few MB per frame costs page faults). Kept elements keep their values, new ones are `fill`.
+    mutating func resize(to count: Int, fill: Element) {
+        if count < self.count {
+            removeLast(self.count - count)
+        } else if count > self.count {
+            append(contentsOf: repeatElement(fill, count: count - self.count))
+        }
+    }
+}
+
 /// Box-filtered (3×3) luma over an ROI, as floats, for low-noise sub-pixel sampling.
 struct SmoothedROI: Sendable {
     var rect = PixelRect()
@@ -222,23 +255,26 @@ struct SmoothedROI: Sendable {
         let w = rect.width
         let h = rect.height
         let count = w * h
-        if values.count != count { values = [Float](repeating: 0, count: count) }
+        values.resize(to: count, fill: 0)
         // Horizontal sums over rows y0-1 ... y1 (clamped), stored for h + 2 rows.
         let rows = h + 2
-        if rowSums.count != rows * w { rowSums = [Float](repeating: 0, count: rows * w) }
+        rowSums.resize(to: rows * w, fill: 0)
         let iw = luma.width
         let ih = luma.height
         guard count > 0 else { return }
+        // Wrapping index arithmetic (every index lies inside the image / the ROI buffers) so the loops vectorize.
+        let x0 = rect.x0
         luma.pixels.withUnsafeBufferPointer { src in
             rowSums.withUnsafeMutableBufferPointer { rs in
                 for r in 0..<rows {
-                    let y = min(max(rect.y0 + r - 1, 0), ih - 1)
-                    let row = y * iw
+                    let y = min(max(rect.y0 &+ r &- 1, 0), ih &- 1)
+                    let row = y &* iw
+                    let out = r &* w
                     for i in 0..<w {
-                        let x = rect.x0 + i
-                        let xl = max(x - 1, 0)
-                        let xr = min(x + 1, iw - 1)
-                        rs[r * w + i] = Float(src[row + xl]) + Float(src[row + x]) + Float(src[row + xr])
+                        let x = x0 &+ i
+                        let xl = max(x &- 1, 0)
+                        let xr = min(x &+ 1, iw &- 1)
+                        rs[out &+ i] = Float(src[row &+ xl]) + Float(src[row &+ x]) + Float(src[row &+ xr])
                     }
                 }
             }
@@ -247,8 +283,11 @@ struct SmoothedROI: Sendable {
             values.withUnsafeMutableBufferPointer { out in
                 let ninth: Float = 1.0 / 9.0
                 for r in 0..<h {
+                    let a = r &* w
+                    let b = a &+ w
+                    let c = b &+ w
                     for i in 0..<w {
-                        out[r * w + i] = (rs[r * w + i] + rs[(r + 1) * w + i] + rs[(r + 2) * w + i]) * ninth
+                        out[a &+ i] = (rs[a &+ i] + rs[b &+ i] + rs[c &+ i]) * ninth
                     }
                 }
             }
@@ -360,30 +399,42 @@ enum PenLineRefiner {
         let stationCount = stations.count
         let offsets = stations.map { pen.length * $0 - sMid }
         let reachD = Double(reach)
+        let upper = Double(count - 2)
+        let channelStride = stationCount * count
+        // Station centers of one (offset, tilt) pair; scratch reused across pairs.
+        var centers = [Double](repeating: 0, count: stationCount)
         grad.withUnsafeBufferPointer { gp in
-            // Linear interpolation of channel `ch`'s gradient at station `k`, profile offset `t`.
-            @inline(__always) func g(_ ch: Int, _ k: Int, _ t: Double) -> Double {
+            // Linear interpolation of the three channels' gradients at station `k`, profile offset `t` (all three
+            // share the interpolation position, so it is computed once). Each channel's value is exactly the
+            // per-channel interpolation `gp[i] * (1 - u) + gp[i + 1] * u` (0 outside the profile).
+            @inline(__always) func g3(_ k: Int, _ t: Double) -> SIMD3<Double> {
                 let f = t + reachD
-                guard f >= 1, f < Double(count - 2) else { return 0 }
+                guard f >= 1, f < upper else { return .zero }
                 let i = Int(f)
                 let u = f - Double(i)
-                let row = (ch * stationCount + k) * count
-                return gp[row + i] * (1 - u) + gp[row + i + 1] * u
+                let v = 1 - u
+                let row = k * count + i
+                let r1 = row + channelStride
+                let r2 = r1 + channelStride
+                return SIMD3(
+                    gp[row] * v + gp[row + 1] * u, gp[r1] * v + gp[r1 + 1] * u, gp[r2] * v + gp[r2 + 1] * u)
             }
             var o = -maxShift
             while o <= maxShift + 1e-9 {
                 for beta in betas {
+                    for k in 0..<stationCount { centers[k] = o + beta * offsets[k] }
                     for ri in 0..<radii.count {
                         let r = radii[ri]
-                        var score = 0.0
-                        for ch in 0..<channels {
-                            var sum = 0.0
-                            for k in 0..<stationCount {
-                                let c = o + beta * offsets[k]
-                                sum += g(ch, k, c - r) - g(ch, k, c + r)
-                            }
-                            score += abs(sum)
+                        // Per channel, the same sum over the stations in the same order as one channel at a time.
+                        var sum = SIMD3<Double>.zero
+                        for k in 0..<stationCount {
+                            let c = centers[k]
+                            sum += g3(k, c - r) - g3(k, c + r)
                         }
+                        var score = 0.0
+                        score += abs(sum.x)
+                        score += abs(sum.y)
+                        score += abs(sum.z)
                         if score > perRadius[ri].score { perRadius[ri] = (score, o, beta) }
                     }
                 }

@@ -122,7 +122,8 @@ public struct PenGripClassifier: Sendable {
             ?? PenTraceContext.pixelDirection(PenTraceContext.defaultImageDirection, imageSize: size)
         let tracer = PenTraceDetector(directionPrior: direction, requireSkinExit: skin)
         let priorEstimate = prior.map { PenTipEstimate(position: $0, confidence: 1, source: .imageTrace) }
-        let traced = tracer.traceDetailed(frame, hand: hand, prior: priorEstimate, allowFallback: fallback != .off)
+        let traced = tracer.traceDetailed(
+            frame, hand: hand, prior: priorEstimate, allowFallback: fallback != .off, memo: context)
         context?.store(traced, frame, handIndex: handIndex)
         guard let result = traced, let axis = result.estimate.axis else { return nil }
         let p = parameters
