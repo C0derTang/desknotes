@@ -24,10 +24,13 @@ private enum RealLike {
         var frameIndex = 0
         /// Events per frame.
         var events: [[NavigationEvent]] = []
+        /// The hand's role per frame (`.idle` without a hand).
+        var roles: [HandRole] = []
 
         mutating func step(_ hand: HandObservation?) {
             let frame = RealLike.frame(hand.map { [$0] } ?? [], t: Double(frameIndex) / 30)
             let roles = classifier.classify(frame)
+            self.roles.append(roles.first ?? .idle)
             events.append(recognizer.update(frame, roles: roles, mapping: IdentityDeskMapping()))
             frameIndex += 1
         }
@@ -181,6 +184,269 @@ private enum RealLike {
         let zoom = p.zoomProduct
         print("Returning hand \(from)→\(to) after \(absent) frames: zoom product \(zoom)")
         #expect(zoom >= 0.97 && zoom <= 1.03)
+    }
+
+    /// A resting pointing hand at 3 % landmark jitter for 5 s does not move the canvas (hand-relative pan dead zone).
+    @Test(arguments: [UInt64(31), 32, 33, 34, 35, 36, 37, 38, 39, 40])
+    func stillPointingHandDoesNotPan(seed: UInt64) {
+        var noise = SeededRandom(seed: seed)
+        var p = RealLike.Pipeline()
+        let hand = DeskViewGestureHand(pose: .pointResting, knuckles: Vec2(480, 640), rotation: -0.3)
+        for _ in 0..<150 {
+            p.step(hand.observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.03), rng: &noise))
+        }
+        let path = p.pans.reduce(0) { $0 + $1.length }
+        let pointed = p.roles.contains(RealLike.one)
+        print("Still pointing hand seed \(seed): pan path \(path) px")
+        #expect(pointed)
+        #expect(path < 15)
+    }
+
+    /// A deliberate slow pan (200 px in 2 s, 3.3 px per frame) is reproduced within 10 %, without a sticky start.
+    @Test(arguments: [UInt64(41), 42, 43, 44, 45])
+    func slowPanIsReproduced(seed: UInt64) {
+        var noise = SeededRandom(seed: seed)
+        var p = RealLike.Pipeline()
+        let start = Vec2(560, 620)
+        let direction = Vec2(-0.6, -0.8)
+        let travel = 200.0
+        let moving = 60
+        for i in 0..<120 {
+            let progress = Double(min(max(i - 20, 0), moving)) / Double(moving)
+            let hand = DeskViewGestureHand(
+                pose: .pointResting, knuckles: start + direction * (travel * progress), rotation: -0.3)
+            p.step(hand.observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.02), rng: &noise))
+        }
+        let total = p.pans.reduce(Vec2.zero, +)
+        let along = total.dot(direction)
+        let alongError = abs(along - travel) / travel
+        let firstPan = p.events.firstIndex { e in e.contains { if case .pan = $0 { true } else { false } } } ?? -1
+        let onset = firstPan - 20
+        print("Slow pan seed \(seed): along \(along) px of \(travel), first pan \(onset) frames after motion began")
+        #expect(alongError < 0.1)
+        #expect(onset <= 10)
+    }
+
+    /// A resting spread hand at 3 % jitter for 10 s: zoom stays within ±5 % on at least 45 of 50 seeds.
+    @Test func stillSpreadHandDoesNotDriftForTenSeconds() {
+        var within = 0
+        for seed: UInt64 in 61...110 {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            let hand = DeskViewGestureHand(pose: .spread(0.5), knuckles: Vec2(470, 640), rotation: -0.2)
+            for _ in 0..<300 {
+                p.step(
+                    hand.observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.03), rng: &noise))
+            }
+            let zoom = p.zoomProduct
+            print("10 s spread hand seed \(seed): zoom product \(zoom)")
+            if zoom >= 0.95 && zoom <= 1.05 { within += 1 }
+        }
+        print("10 s spread hand: \(within) of 50 seeds within ±5 %")
+        #expect(within >= 45)
+    }
+
+    /// Slow spreads (0.4 → 0.6 over 2 and 3 s) zoom by the true tip-distance ratio: re-locking during the motion
+    /// loses nothing.
+    @Test(arguments: [60, 90])
+    func slowSpreadReproducesTheRatio(frames: Int) {
+        func hand(_ spread: Double) -> DeskViewGestureHand {
+            DeskViewGestureHand(pose: .spread(spread), knuckles: Vec2(470, 640), rotation: -0.2)
+        }
+        let truth =
+            hand(0.6).tip(.index).distance(to: hand(0.6).tip(.middle))
+            / hand(0.4).tip(.index).distance(to: hand(0.4).tip(.middle))
+        for seed: UInt64 in 91...95 {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            for i in 0..<(frames + 60) {
+                let t = Double(min(max(i - 20, 0), frames)) / Double(frames)
+                p.step(
+                    hand(0.4 + 0.2 * t).observation(
+                        imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise))
+            }
+            let zoom = p.zoomProduct
+            let error = abs(zoom / truth - 1)
+            print("Slow spread over \(frames) frames, seed \(seed): zoom \(zoom) vs \(truth)")
+            #expect(error < 0.1)
+        }
+    }
+
+    /// After a spread and a rest long enough to re-lock, a second small spread (+9 % tip distance) still zooms.
+    @Test func secondSpreadAfterARestZooms() {
+        func hand(_ spread: Double) -> DeskViewGestureHand {
+            DeskViewGestureHand(pose: .spread(spread), knuckles: Vec2(470, 640), rotation: -0.2)
+        }
+        func distance(_ spread: Double) -> Double { hand(spread).tip(.index).distance(to: hand(spread).tip(.middle)) }
+        // Spread whose tip distance is 9 % larger than at 0.5.
+        var second = 0.5
+        while distance(second) < distance(0.5) * 1.09 { second += 0.001 }
+        for seed: UInt64 in 96...100 {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            var spreads: [Double] = Array(repeating: 0.4, count: 10)
+            spreads += (1...10).map { 0.4 + 0.01 * Double($0) }
+            spreads += Array(repeating: 0.5, count: 50)
+            let restEnd = spreads.count
+            spreads += (1...6).map { 0.5 + (second - 0.5) * Double($0) / 6 }
+            spreads += Array(repeating: second, count: 30)
+            for spread in spreads {
+                p.step(
+                    hand(spread).observation(
+                        imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise))
+            }
+            let later = p.events[restEnd...].joined().reduce(1.0) { acc, e in
+                if case .zoom(let s, _) = e { return acc * s }
+                return acc
+            }
+            print("Second spread after a rest, seed \(seed): zoom \(later) (target ×1.09)")
+            #expect(later >= 1.06)
+        }
+    }
+
+    /// A hand letting go of the pen and spreading during the pen-grip cooldown does not zoom when the cooldown ends.
+    @Test func spreadDuringPenCooldownDoesNotZoomLater() {
+        var noise = SeededRandom(seed: 101)
+        var recognizer = GestureRecognizer()
+        var events: [NavigationEvent] = []
+        func hand(_ spread: Double) -> DeskViewGestureHand {
+            DeskViewGestureHand(pose: .spread(spread), knuckles: Vec2(470, 640), rotation: -0.2)
+        }
+        for i in 0..<70 {
+            let spread = 0.35 + 0.25 * Double(min(max(i - 10, 0), 10)) / 10
+            let obs = hand(spread).observation(
+                imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise)
+            let role: HandRole = i < 10 ? .penGrip : RealLike.two
+            let frame = RealLike.frame([obs], t: Double(i) / 30)
+            events += recognizer.update(frame, roles: [role], mapping: IdentityDeskMapping())
+        }
+        let zoom = events.reduce(1.0) { acc, e in
+            if case .zoom(let s, _) = e { return acc * s }
+            return acc
+        }
+        print("Spread during pen cooldown: zoom \(zoom)")
+        #expect(zoom >= 0.97 && zoom <= 1.03)
+    }
+
+    /// Very slow pans keep moving once started: no stall longer than 6 frames at 1 px per frame with 2 % jitter, or
+    /// at 0.5 px per frame with 1 % jitter (the same speed-to-jitter ratio; at 2 % jitter, 0.5 px per frame takes
+    /// about 40 frames to tell from a still hand).
+    @Test(arguments: [(1.0, 0.02), (0.5, 0.01)])
+    func verySlowPanDoesNotStall(speed: Double, jitter: Double) {
+        for seed: UInt64 in 111...115 {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            let direction = Vec2(-0.6, -0.8)
+            let moving = 150
+            for i in 0..<(20 + moving) {
+                let travel = speed * Double(max(i - 20, 0))
+                let hand = DeskViewGestureHand(
+                    pose: .pointResting, knuckles: Vec2(560, 640) + direction * travel, rotation: -0.3)
+                p.step(
+                    hand.observation(
+                        imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: jitter), rng: &noise))
+            }
+            let panFrames = p.events.indices.filter { i in
+                i >= 20 && p.events[i].contains { if case .pan = $0 { true } else { false } }
+            }
+            // Stalls after the pan has started moving with the finger (its first 40 frames may wait in the dead zone).
+            let started = panFrames.filter { $0 >= 60 }
+            var longest = 0
+            for (a, b) in zip(started, started.dropFirst()) { longest = max(longest, b - a - 1) }
+            if let last = started.last { longest = max(longest, p.events.count - 1 - last) }
+            print(
+                "Very slow pan \(speed) px/frame seed \(seed): longest stall \(longest) frames, \(started.count) pan frames"
+            )
+            #expect(!started.isEmpty)
+            #expect(longest <= 6)
+        }
+    }
+
+    /// After a real spread, a long still rest at 3 % jitter re-locks the zoom: it no longer drifts.
+    @Test func zoomRelocksDuringALongRest() {
+        var within = 0
+        for seed: UInt64 in 71...80 {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            func hand(_ spread: Double) -> DeskViewGestureHand {
+                DeskViewGestureHand(pose: .spread(spread), knuckles: Vec2(470, 640), rotation: -0.2)
+            }
+            for i in 0..<330 {
+                let t = Double(min(max(i - 10, 0), 20)) / 20
+                let artifacts = DeskViewArtifacts(jitter: i < 30 ? 0.01 : 0.03)
+                p.step(hand(0.4 + 0.2 * t).observation(imageSize: RealLike.size, artifacts: artifacts, rng: &noise))
+            }
+            let atRest = p.events[0..<45].joined().reduce(1.0) { acc, e in
+                if case .zoom(let s, _) = e { return acc * s }
+                return acc
+            }
+            let drift = p.zoomProduct / atRest
+            print("Re-lock seed \(seed): zoom at rest start \(atRest), drift over the rest \(drift)")
+            if drift >= 0.95 && drift <= 1.05 && atRest > 1.2 { within += 1 }
+        }
+        #expect(within >= 9)
+    }
+
+    /// Index and middle tips lost for a while on a hand that stays in view, coming back spread differently: no zoom
+    /// against the old distance.
+    @Test(arguments: [(0.4, 0.6, 10), (0.4, 0.6, 20), (0.6, 0.45, 12)])
+    func tipDropoutDoesNotZoomAgainstStaleDistances(from: Double, to: Double, dropout: Int) {
+        var noise = SeededRandom(seed: 22)
+        var p = RealLike.Pipeline()
+        func hand(_ spread: Double) -> DeskViewGestureHand {
+            DeskViewGestureHand(pose: .spread(spread), knuckles: Vec2(470, 640), rotation: -0.2)
+        }
+        let tips: Set<HandJoint> = [.indexTip, .middleTip]
+        for _ in 0..<30 {
+            p.step(
+                hand(from).observation(
+                    imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise))
+        }
+        for i in 0..<dropout {
+            let spread = from + (to - from) * Double(i + 1) / Double(dropout)
+            let artifacts = DeskViewArtifacts(jitter: 0.01, dropped: tips)
+            p.step(hand(spread).observation(imageSize: RealLike.size, artifacts: artifacts, rng: &noise))
+        }
+        for _ in 0..<60 {
+            p.step(
+                hand(to).observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise))
+        }
+        let zoom = p.zoomProduct
+        print("Tip dropout \(from)→\(to) over \(dropout) frames: zoom product \(zoom)")
+        #expect(zoom >= 0.97 && zoom <= 1.03)
+    }
+
+    /// A quick spread right as the hand turns from pointing to a two-finger pose (the role switch takes a few frames)
+    /// still zooms, and the catch-up is spread over several small steps.
+    @Test(arguments: [UInt64(81), 82, 83, 84, 85])
+    func quickSpreadAtTwoFingerOnsetZooms(seed: UInt64) {
+        var noise = SeededRandom(seed: seed)
+        var p = RealLike.Pipeline()
+        let knuckles = Vec2(470, 640)
+        func spread(_ s: Double) -> DeskViewGestureHand {
+            DeskViewGestureHand(pose: .spread(s), knuckles: knuckles, rotation: -0.2)
+        }
+        var poses: [DeskViewGestureHand] = Array(
+            repeating: DeskViewGestureHand(pose: .pointResting, knuckles: knuckles, rotation: -0.2), count: 20)
+        poses += [0.3, 0.36, 0.42, 0.48, 0.54].map(spread)
+        poses += Array(repeating: spread(0.54), count: 25)
+        for hand in poses {
+            p.step(hand.observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.015), rng: &noise))
+        }
+        let truth =
+            spread(0.54).tip(.index).distance(to: spread(0.54).tip(.middle))
+            / spread(0.3).tip(.index).distance(to: spread(0.3).tip(.middle))
+        let steps = p.events.joined().compactMap { e -> Double? in
+            if case .zoom(let s, _) = e { return s }
+            return nil
+        }
+        let largest = steps.map { max($0, 1 / $0) }.max() ?? 1
+        let zoom = p.zoomProduct
+        print(
+            "Quick onset spread seed \(seed): zoom \(zoom) vs \(truth), largest step \(largest), \(steps.count) steps")
+        let minimum: Double = 1 + (truth - 1) * 0.6
+        #expect(zoom > minimum)
+        #expect(largest < 1.1)
     }
 
     /// Frames too sparse to judge keep a pointing role only for `maxNoEvidenceFrames`, then it turns idle.
