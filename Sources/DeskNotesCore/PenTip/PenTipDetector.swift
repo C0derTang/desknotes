@@ -79,9 +79,18 @@ public struct PenTipDetector: PenTipDetecting {
         var traced = tracer.traceDetailed(frame, hand: hand, prior: priorEstimate)
         if let predicted, traced.map({ !supported($0, predicted: predicted, frame: frame, palm: palm) }) ?? true {
             // No result, or a jump without strong support: retry without the prior and keep the result only if
-            // it is consistent with the motion or well supported by the image.
+            // it is consistent with the motion or well supported by the image — or, with skin-exit tracing, when
+            // both searches found the same tip (the motion history is what was wrong).
+            let guided = traced
             traced = tracer.traceDetailed(frame, hand: hand, prior: nil)
-            if let r = traced, !supported(r, predicted: predicted, frame: frame, palm: palm) { traced = nil }
+            if let r = traced, !supported(r, predicted: predicted, frame: frame, palm: palm) {
+                let agree =
+                    guided.map {
+                        frame.toPixels($0.estimate.position).distance(to: frame.toPixels(r.estimate.position))
+                            <= Self.agreementPalms * palm
+                    } ?? false
+                if !(parameters.requireSkinExit && agree) { traced = nil }
+            }
         }
         if let r = traced {
             var estimate = r.estimate
@@ -95,7 +104,18 @@ public struct PenTipDetector: PenTipDetecting {
                 angleOffsets.append(atan2(guess.cross(dir), guess.dot(dir)))
                 if angleOffsets.count > Self.historyLength { angleOffsets.removeFirst() }
             }
+            lastAxis = estimate.axis
             return estimate
+        }
+        if parameters.requireSkinExit && tracer.usesSkinExit(frame) {
+            // Real frames: landmark geometry is too far off to extrapolate from. Hold the last traced tip for this
+            // frame (when recent) or report no tip; the next frame searches without a prior.
+            let held = history.last.flatMap { t - $0.time <= Self.maxPredictionAge ? $0.position : nil }
+            forgetMotion()
+            guard let held else { return nil }
+            return PenTipEstimate(
+                position: frame.toNormalized(held), confidence: 0.3, source: .gripExtrapolation, axis: lastAxis,
+                handIndex: index)
         }
         return extrapolate(frame, hand: hand, index: index, grip: grip, palm: palm)
     }
@@ -106,6 +126,7 @@ public struct PenTipDetector: PenTipDetecting {
         lengths.removeAll()
         angleOffsets.removeAll()
         markerAreas.removeAll()
+        lastAxis = nil
     }
 
     // MARK: - Temporal state
@@ -116,6 +137,8 @@ public struct PenTipDetector: PenTipDetecting {
     static let maxPredictionAge = 0.25
     /// A tip farther than this from the prediction (palm sizes) needs strong image support.
     static let maxJumpPalms = 0.5
+    /// Guided and unguided traces closer than this (palm sizes) agree.
+    static let agreementPalms = 0.05
     /// With skin-exit tracing, the largest accepted jump from the prediction (palm sizes).
     static let maxSkinJumpPalms = 0.2
     /// Trace confidence counted as strong image support.
@@ -127,6 +150,7 @@ public struct PenTipDetector: PenTipDetecting {
     private var lengths: [Double] = []
     private var angleOffsets: [Double] = []
     private var markerAreas: [Double] = []
+    private var lastAxis: Vec2?
 
     private mutating func record(_ tip: Vec2, at t: TimeInterval) {
         history.append((tip, t))

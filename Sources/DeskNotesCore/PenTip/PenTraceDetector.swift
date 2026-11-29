@@ -84,6 +84,9 @@ public struct PenTraceDetector {
     static let snapTriggerReach = 0.3
     /// Line support at which a clean grip run is accepted without trying snapped origins.
     static let cleanSupport = 0.95
+    /// With a skin-exit requirement and no result supported by `minSupport`, results with at least this support
+    /// compete on reach.
+    static let partialSupport = 0.5
     /// Results with at least this line support compete on reach.
     static let minSupport = 0.8
     /// Half-width of the fans from snapped origins (radians).
@@ -148,6 +151,15 @@ public struct PenTraceDetector {
         }
     }
 
+    /// Whether tracing `frame` applies the skin-exit requirement (it is set and the desk is not skin-colored).
+    func usesSkinExit(_ frame: FrameInput) -> Bool {
+        guard requireSkinExit else { return false }
+        return frame.image.pixels.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return false }
+            return Self.deskIsNeutral(RGBSampler(base: base, width: frame.image.width, height: frame.image.height))
+        }
+    }
+
     /// Whether the desk is near-neutral (paper, a gray desk), where skin tells the fingers apart: at least 15% of a
     /// 16 × 12 grid over the frame has channel spread ≤ 12% of the brightest channel + 8 (the hand covers up to
     /// about half of a real Desk View frame). A tinted desk (wood) is skin-colored and fails.
@@ -161,7 +173,6 @@ public struct PenTraceDetector {
                 if c.max() - c.min() <= 0.12 * c.max() + 8 { neutral += 1 }
             }
         }
-        if DBG.on { print("NEUTRAL \(neutral)") }
         return neutral * 100 >= 15 * 192
     }
 
@@ -238,15 +249,6 @@ public struct PenTraceDetector {
             }
         }
         candidates.sort { $0.isBetter(than: $1) }
-        if DBG.on {
-            print(
-                "  DBG grip \(grip) guess \(atan2(guess.y, guess.x) * 180 / .pi) clean \(gripRunIsClean) palm \(palm)")
-            for c in candidates.prefix(6) {
-                print(
-                    "  DBG cand origin \(c.origin.point) ang \(c.angle * 180 / .pi) start \(c.run.start) end \(c.run.end) reach \(c.reach) wide \(c.run.wideScore)"
-                )
-            }
-        }
         for candidate in candidates.prefix(4) {
             if let result = finish(
                 sampler, frame: frame, candidate: candidate, grip: grip, palm: palm, maxS: maxS, recenterRun: true,
@@ -263,20 +265,16 @@ public struct PenTraceDetector {
         // With a clean grip result, its width also rules out other structures (an older ink line near the grip).
         // Replacements must be clearly pen-wide (an ink stroke is not).
         let minWidth = max(0.7 * (gripWidth ?? 0), 0.04 * palm, 4.5)
-        if DBG.on {
-            for r in results {
-                print(
-                    "  DBG result tip \(frame.toPixels(r.estimate.position)) conf \(r.estimate.confidence) sup \(r.support) w \(r.width) body \(r.bodyEnd)"
-                )
-            }
-        }
         if requireSkinExit {
             // Real pens: the visible part ends at the nib, the farthest well-supported end from the hand.
-            let supported = results.filter { $0.support >= Self.minSupport }
-            if let far = supported.max(by: {
-                reach(frame.toPixels($0.estimate.position)) < reach(frame.toPixels($1.estimate.position))
-            }) {
-                return far
+            // Among well-supported results, else among partly supported ones (a blurred or shadowed barrel).
+            for floor in [Self.minSupport, Self.partialSupport] {
+                let supported = results.filter { $0.support >= floor }
+                if let far = supported.max(by: {
+                    reach(frame.toPixels($0.estimate.position)) < reach(frame.toPixels($1.estimate.position))
+                }) {
+                    return far
+                }
             }
             return best
         }
@@ -569,12 +567,31 @@ public struct PenTraceDetector {
         // Real fingers may hide the pen between the grip landmarks and its visible end: with a skin-exit
         // requirement a run may start farther out (it must still leave skin).
         let startLimit = Int((requireSkin ? Self.skinRunStartLimit : Self.runStartLimit) * palm / Self.rayStep)
+        // Skin exit: the pen leaves the hand, so (with `requireSkin`) a run must start on or just past skin — on
+        // the ray, or behind its origin.
+        let skinReach = Int((Self.skinExitDistance * palm / Self.rayStep).rounded(.up))
+        var behindOrigin = false
+        if requireSkin {
+            var t = Self.rayStep
+            while t <= Self.skinExitDistance * palm && !behindOrigin {
+                let p = grip - dir * t
+                if sampler.contains(p, margin: 1) && PenGeometry.isSkin(sampler.sample(p)) { behindOrigin = true }
+                t += Self.rayStep
+            }
+        }
         var n = 0
         var s = 0.0
         var lastAbove = -1
+        var lastSkin = behindOrigin ? 0 : -1
+        // A ray that has met no skin yet may still cross a finger, but only within the usual start limit.
+        let skinlessLimit = Int(Self.runStartLimit * palm / Self.rayStep)
         while s <= maxS && n < buffer.count {
-            // Past the start limit, nothing more can be gained once no run is in progress.
-            if n > startLimit && (lastAbove < 0 || n - lastAbove > Self.maxGapSamples) { break }
+            let idle = lastAbove < 0 || n - lastAbove > Self.maxGapSamples
+            // Past the start limit, nothing more can be gained once no run is in progress; with a skin-exit
+            // requirement neither once the ray has been clear of skin (and of any run) for longer than a run
+            // may start past skin, nor past `skinlessLimit` without having met skin at all.
+            if idle && n > startLimit { break }
+            if idle && requireSkin && (lastSkin >= 0 ? n - lastSkin > skinReach : n > skinlessLimit) { break }
             let p = grip + dir * s
             guard sampler.contains(p, margin: 2) else { break }
             let c = sampler.sample(p)
@@ -582,6 +599,7 @@ public struct PenTraceDetector {
             if requireSkin && PenGeometry.isSkin(c) {
                 buffer[n] = 0
                 offsets[n] = 4
+                lastSkin = n
                 n += 1
                 s += Self.rayStep
                 continue
@@ -598,22 +616,9 @@ public struct PenTraceDetector {
             n += 1
             s += Self.rayStep
         }
-        // Skin exit: the pen leaves the hand, so (with `requireSkin`) a run must start on or just past skin.
-        let skinReach = Int((Self.skinExitDistance * palm / Self.rayStep).rounded(.up))
-        var behindOrigin: Bool?
         func skinBehind(_ i: Int) -> Bool {
             for k in max(0, i - skinReach)...i where offsets[k] & 4 != 0 { return true }
-            guard i - skinReach < 0 else { return false }
-            if let known = behindOrigin { return known }
-            var found = false
-            var t = Self.rayStep
-            while t <= Self.skinExitDistance * palm && !found {
-                let p = grip - dir * t
-                if sampler.contains(p, margin: 1) && PenGeometry.isSkin(sampler.sample(p)) { found = true }
-                t += Self.rayStep
-            }
-            behindOrigin = found
-            return found
+            return i - skinReach < 0 && behindOrigin
         }
         var best: Run?
         var i = 0
@@ -828,7 +833,6 @@ enum PenGeometry {
         guard !reference.isEmpty else { return tip }
         let level = reference.sorted()[reference.count / 2]
         let threshold = max(10, 0.4 * level)
-        if DBG.on { print("NIB s0 \(s0) level \(level) best \(best) levels \(levels.map { Int($0.dark) })") }
         guard level >= threshold else { return tip }
         var last = -1
         var gap = 0
@@ -1366,5 +1370,3 @@ enum PenGeometry {
         return (line.point(s, lateral: bestLat[latIndex]), s, Double(response[latIndex]), line.point(bodyEndS))
     }
 }
-
-enum DBG { static let on = ProcessInfo.processInfo.environment["DN_DEBUG"] != nil }

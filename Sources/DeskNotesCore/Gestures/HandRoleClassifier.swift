@@ -15,6 +15,8 @@ public struct HandRoleClassifier: HandRoleClassifying {
         public var framesToSwitch: Int = 3
         /// Consecutive frames needed to switch *into* `penGrip` (fast, so writing hands stop navigation at once).
         public var framesToEnterPenGrip: Int = 1
+        /// An image-evidence pen grip is re-checked in the image every this many frames.
+        public var imageGripRecheckInterval: Int = 2
         /// Consecutive frames of image evidence (`PenGripClassifier.imageGrip`) needed before it counts.
         public var framesToConfirmImageGrip: Int = 2
         /// Frames an unmatched track is kept alive, so a hand lost by Vision for a moment keeps its role.
@@ -39,6 +41,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
         var candidateCount: Int
         var missedFrames = 0
         var imageGripFrames = 0
+        var framesSinceCheck = 0
         /// Last frame's image-evidence tip (image space), the search prior for the next frame.
         var evidenceTip: Vec2?
     }
@@ -90,14 +93,31 @@ public struct HandRoleClassifier: HandRoleClassifying {
                 track = Track(anchor: .zero, palmSize: 0, role: seed, candidate: seed, candidateCount: 0)
             }
             track.missedFrames = 0
-            let found = raw == .idle ? penGrip.imageGrip(hand, in: frame, prior: track.evidenceTip) : nil
-            let evidence = found != nil
-            track.evidenceTip = found?.position
-            // Image evidence must hold for `framesToConfirmImageGrip` frames before it makes a hand a pen grip (a
-            // blurred hand edge or shadow can look like a pen for a frame), but keeps an existing pen grip at once.
-            track.imageGripFrames = evidence ? track.imageGripFrames + 1 : 0
-            if evidence && (track.role == .penGrip || track.imageGripFrames >= parameters.framesToConfirmImageGrip) {
-                raw = .penGrip
+            // An established image grip is re-checked every `imageGripRecheckInterval` frames (tracing is the
+            // classifier's main cost); in between, last check's evidence stands.
+            track.framesSinceCheck += 1
+            let recheck =
+                track.role != .penGrip || track.evidenceTip == nil
+                || track.framesSinceCheck >= parameters.imageGripRecheckInterval
+            var found: PenGripClassifier.Evidence?
+            if raw == .idle && recheck {
+                found = penGrip.imageGrip(hand, in: frame, prior: track.evidenceTip)
+                track.evidenceTip = found?.tip.position
+                track.framesSinceCheck = 0
+            } else if raw == .idle, let tip = track.evidenceTip {
+                found = PenGripClassifier.Evidence(
+                    tip: PenTipEstimate(position: tip, confidence: 1, source: .imageTrace), isStrong: false)
+            } else {
+                track.evidenceTip = nil
+            }
+            // Image evidence (hysteresis): becoming a pen grip takes strong evidence on this frame after evidence
+            // on the previous `framesToConfirmImageGrip - 1` frames (a blurred hand edge or shadow can look like a
+            // pen for a frame); an existing pen grip is kept by any evidence.
+            track.imageGripFrames = found == nil ? 0 : track.imageGripFrames + 1
+            if let found {
+                let keeps = track.role == .penGrip
+                let enters = found.isStrong && track.imageGripFrames >= parameters.framesToConfirmImageGrip
+                if keeps || enters { raw = .penGrip }
             }
             if let anchor = anchors[h] { track.anchor = anchor }
             track.palmSize = palms[h] ?? (track.palmSize > 0 ? track.palmSize : parameters.fallbackPalmSize)

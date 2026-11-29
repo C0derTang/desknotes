@@ -7,11 +7,12 @@ import Foundation
 /// - Image grip: real Desk View writing hands often hide the pinch (back of the hand to the camera, fingertip
 ///   landmarks off by a large fraction of the palm, the index finger looking straight from above). When the
 ///   landmarks only loosely suggest a grip — a thumb or index tip present, and the two within
-///   `maxProposalPinchRatio` palm sizes when both are — the pen is
-///   looked for in the image with `PenTraceDetector` (Desk View direction prior and skin-exit requirement): a
-///   pen-wide, well-supported body that leaves the fingers and ends `minPenLength`…`maxPenLength` palm sizes from
-///   the grip, at a tip that is not on skin, standing out from the desk on both sides (`minBodyContrast`),
-///   confirms the grip. `HandRoleClassifier` additionally requires the evidence on consecutive frames.
+///   `maxProposalPinchRatio` palm sizes when both are — the pen is looked for in the image with `PenTraceDetector`
+///   (Desk View direction prior, skin-exit requirement): a traced body that leaves the fingers, ends
+///   `minPenLength`…`maxPenLength` palm sizes from the grip at a tip that is not on skin, and stands out from the
+///   desk on both sides is evidence. `Evidence.isStrong` (higher confidence / support / contrast) is what a hand
+///   needs to *become* a pen grip; weak evidence only keeps an existing one (hysteresis, see
+///   `HandRoleClassifier`, which also requires consecutive frames of evidence).
 public struct PenGripClassifier: Sendable {
     /// Thresholds (hand-relative, see `HandMetrics`).
     public struct Parameters: Sendable {
@@ -23,22 +24,34 @@ public struct PenGripClassifier: Sendable {
         public var minPenIndexExtension: Double = 0.1
         /// Image grip proposal: thumbTip–indexTip distance / palm size must be below this.
         public var maxProposalPinchRatio: Double = 1.2
-        /// Image evidence: minimum trace confidence.
-        public var minEvidenceConfidence: Double = 0.6
-        /// Image evidence: minimum fraction of the grip → tip span supported by a pen-wide bar.
-        public var minEvidenceSupport: Double = 0.75
-        /// Image evidence: minimum median luma contrast of the pen body against the desk on both sides (8-bit),
-        /// measured over `contrastLength` palm sizes behind the tip.
-        public var minBodyContrast: Double = 15
+        /// Strong / weak evidence: minimum trace confidence.
+        public var strongConfidence: Double = 0.6
+        public var weakConfidence: Double = 0.35
+        /// Strong / weak evidence: minimum fraction of the grip → tip span supported by a pen-wide bar.
+        public var strongSupport: Double = 0.75
+        public var weakSupport: Double = 0.55
+        /// Strong / weak evidence: minimum median luma contrast (8-bit) of the pen body against the desk on both
+        /// sides, measured over `contrastLength` palm sizes behind the tip.
+        public var strongContrast: Double = 15
+        public var weakContrast: Double = 10
         public var contrastLength: Double = 0.3
-        /// Image evidence: grip → tip distance range, in palm sizes.
+        /// Evidence: grip → tip distance range, in palm sizes (strong evidence: at most `maxStrongPenLength`).
         public var minPenLength: Double = 0.25
-        public var maxPenLength: Double = 1.4
+        public var maxStrongPenLength: Double = 1.4
+        public var maxPenLength: Double = 1.8
         /// Direction the tip usually points from the grip (pixel space); Desk View writers sit at the bottom.
         public var directionPrior: Vec2? = Vec2(0, -1)
 
         /// Default parameters.
         public init() {}
+    }
+
+    /// Image evidence of a pen held by a hand.
+    public struct Evidence: Sendable, Equatable {
+        /// The traced tip.
+        public var tip: PenTipEstimate
+        /// Whether the evidence is strong enough to make a hand a pen grip (weak evidence only keeps one).
+        public var isStrong: Bool
     }
 
     /// Current parameters.
@@ -72,10 +85,10 @@ public struct PenGripClassifier: Sendable {
         return true
     }
 
-    /// Image evidence: the traced pen held by `hand`, or nil when no convincing pen leaves the fingers.
-    /// `prior` (image space, e.g. last frame's evidence tip) narrows the search; without a result near it the
-    /// whole fan is searched again.
-    public func penEvidence(_ hand: HandObservation, in frame: FrameInput, prior: Vec2? = nil) -> PenTipEstimate? {
+    /// Image evidence of the pen held by `hand`, or nil when no pen-like body leaves the fingers. `prior` (image
+    /// space, e.g. last frame's evidence tip) narrows the search; without a result near it the whole fan is
+    /// searched again.
+    public func penEvidence(_ hand: HandObservation, in frame: FrameInput, prior: Vec2? = nil) -> Evidence? {
         let size = frame.image.size
         guard let scale = PenGeometry.handScale(hand, imageSize: size),
             let grip = PenGeometry.gripPoint(hand, imageSize: size)
@@ -84,29 +97,32 @@ public struct PenGripClassifier: Sendable {
         let priorEstimate = prior.map { PenTipEstimate(position: $0, confidence: 1, source: .imageTrace) }
         var traced = tracer.traceDetailed(frame, hand: hand, prior: priorEstimate)
         if traced == nil && prior != nil { traced = tracer.traceDetailed(frame, hand: hand, prior: nil) }
-        guard let result = traced else { return nil }
+        guard let result = traced, let axis = result.estimate.axis else { return nil }
         let p = parameters
         let tip = frame.toPixels(result.estimate.position)
         let length = tip.distance(to: grip) / scale
-        guard result.estimate.confidence >= p.minEvidenceConfidence, result.support >= p.minEvidenceSupport,
-            length >= p.minPenLength, length <= p.maxPenLength,
-            !PenGeometry.isSkin(PenGeometry.color(frame.image, at: tip)),
-            let axis = result.estimate.axis,
-            PenGeometry.bodyContrast(
-                frame.image, tip: tip, axis: axis, width: result.width, length: p.contrastLength * scale)
-                >= Float(p.minBodyContrast)
+        let confidence = result.estimate.confidence
+        guard confidence >= p.weakConfidence, result.support >= p.weakSupport, length >= p.minPenLength,
+            length <= p.maxPenLength, !PenGeometry.isSkin(PenGeometry.color(frame.image, at: tip))
         else { return nil }
-        return result.estimate
+        let contrast = Double(
+            PenGeometry.bodyContrast(
+                frame.image, tip: tip, axis: axis, width: result.width, length: p.contrastLength * scale))
+        guard contrast >= p.weakContrast else { return nil }
+        let strong =
+            confidence >= p.strongConfidence && result.support >= p.strongSupport && contrast >= p.strongContrast
+            && length <= p.maxStrongPenLength
+        return Evidence(tip: result.estimate, isStrong: strong)
     }
 
-    /// Image grip: a landmark proposal confirmed by image evidence (see `penEvidence`); returns the evidence.
-    public func imageGrip(_ hand: HandObservation, in frame: FrameInput, prior: Vec2? = nil) -> PenTipEstimate? {
+    /// Image grip: a landmark proposal with image evidence (see `penEvidence`).
+    public func imageGrip(_ hand: HandObservation, in frame: FrameInput, prior: Vec2? = nil) -> Evidence? {
         guard proposesGrip(hand, imageSize: frame.image.size) else { return nil }
         return penEvidence(hand, in: frame, prior: prior)
     }
 
-    /// Single-frame decision: landmark grip, or image grip.
+    /// Single-frame decision: landmark grip, or strong image evidence.
     public func isPenGrip(_ hand: HandObservation, in frame: FrameInput) -> Bool {
-        landmarkGrip(hand, imageSize: frame.image.size) || imageGrip(hand, in: frame) != nil
+        landmarkGrip(hand, imageSize: frame.image.size) || imageGrip(hand, in: frame)?.isStrong == true
     }
 }

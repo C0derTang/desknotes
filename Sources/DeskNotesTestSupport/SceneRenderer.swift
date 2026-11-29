@@ -534,7 +534,8 @@ struct HandShapes {
 
     init(landmarks lm: [HandJoint: Vec2], scale: Double) {
         func p(_ j: HandJoint) -> Vec2 { lm[j]! }
-        func bone(_ a: HandJoint, _ b: HandJoint, _ ra: Double, _ rb: Double, shade: Double = 1, finger: Finger? = nil) {
+        func bone(_ a: HandJoint, _ b: HandJoint, _ ra: Double, _ rb: Double, shade: Double = 1, finger: Finger? = nil)
+        {
             capsules.append(Capsule(a: p(a), b: p(b), ra: ra * scale, rb: rb * scale, shade: shade, finger: finger))
         }
         let wrist = p(.wrist)
