@@ -164,9 +164,10 @@ extension InkCapture {
         let fine = fineShift(blocks: blocks, luma: luma).shift
         let fineCost = fine == .zero ? still : alignmentCost(fine, blocks: blocks, luma: luma)
         let explained = min(still, fineCost)
-        let inBasin = isBasin(at: fine, cost: fineCost, blocks: blocks, luma: luma)
         let level = explained / Float(count)
         let sudden = level >= Self.jumpSurge * stillLevel
+        // Whether the fine step lands in a basin matters only on a sudden mismatch.
+        let inBasin = !sudden || isBasin(at: fine, cost: fineCost, blocks: blocks, luma: luma)
         var bestCost = explained
         var candidates: [(d: Vec2, cost: Float)] = []
         if sudden {
