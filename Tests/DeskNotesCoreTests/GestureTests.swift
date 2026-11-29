@@ -49,7 +49,7 @@ private enum Fixture {
 /// Procedural 3D hand: a palm-down skeleton with per-finger flexion, rolled/pitched, then orthographically
 /// projected top-down (like the Desk View), rotated in-plane, scaled to a target palm size and noised.
 private struct SyntheticHand {
-    enum Pose: CaseIterable { case pointOne, pointTwo, penGrip, openPalm, fist }
+    enum Pose: CaseIterable { case pointOne, pointTwo, penGrip, openPalm, flatHand, fist }
 
     /// Flexion (MCP, PIP, DIP) in radians and in-palm splay angle per finger.
     var flex: [Finger: (Double, Double, Double)] = [:]
@@ -105,6 +105,11 @@ private struct SyntheticHand {
             h.flex = [.index: straight(), .middle: straight(), .ring: straight(), .little: straight()]
             h.splay = [.index: -0.25, .middle: -0.05, .ring: 0.1, .little: 0.3]
             h.thumbTip = [rng.uniform(-0.95, -0.75), rng.uniform(0.45, 0.7), 0]
+        case .flatHand:
+            // Fingers extended and held together: from above the tips converge slightly (no V, no leader).
+            h.flex = [.index: straight(), .middle: straight(), .ring: straight(), .little: straight()]
+            h.splay = [.index: 0.06, .middle: 0.0, .ring: -0.04, .little: -0.1]
+            h.thumbTip = [rng.uniform(-0.6, -0.45), rng.uniform(0.5, 0.65), 0]
         case .fist:
             h.flex = [.index: curled(), .middle: curled(), .ring: curled(), .little: curled()]
             h.thumbTip = [rng.uniform(-0.15, 0.05), rng.uniform(0.75, 0.95), 0.18]
@@ -115,9 +120,10 @@ private struct SyntheticHand {
     static func expected(_ pose: Pose) -> HandRole {
         switch pose {
         case .pointOne: .pointing(fingers: [.index])
-        case .pointTwo: .pointing(fingers: [.index, .middle])
+        // A spread open hand counts as two fingers: on real Desk View frames users zoom by spreading the whole hand.
+        case .pointTwo, .openPalm: .pointing(fingers: [.index, .middle])
         case .penGrip: .penGrip
-        case .openPalm, .fist: .idle
+        case .flatHand, .fist: .idle
         }
     }
 
@@ -470,7 +476,9 @@ private struct SyntheticHand {
     }
 
     @Test func panRequiresEngagementFrames() {
-        var g = GestureRecognizer()
+        var params = GestureRecognizer.Parameters()
+        params.engageFrames = 4
+        var g = GestureRecognizer(parameters: params)
         var emitted: [Int] = []
         for i in 0..<10 {
             let hand = Fixture.pointer(tips: [.index: Vec2(300 + Double(i) * 10, 400)])
