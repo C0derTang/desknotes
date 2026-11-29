@@ -449,6 +449,272 @@ private enum RealLike {
         #expect(largest < 1.1)
     }
 
+    /// Seeds per multi-seed statistic: at least 100 in release, fewer in debug (CI) where the run time matters; a share
+    /// limit then allows for the smaller sample (two binomial standard deviations).
+    #if DEBUG
+        private static let manySeeds = 24
+        private static let smallSample = true
+    #else
+        private static let manySeeds = 120
+        private static let smallSample = false
+    #endif
+
+    private static func shareLimit(_ limit: Double, runs: Int) -> Double {
+        guard smallSample else { return limit }
+        let spread = 2 * (limit * (1 - limit) / Double(max(runs, 1))).squareRoot()
+        return limit + spread
+    }
+
+    private static func seeds(from first: UInt64) -> [UInt64] {
+        (0..<UInt64(manySeeds)).map { first + $0 }
+    }
+
+    private static func fraction(_ values: [Double], where test: (Double) -> Bool) -> Double {
+        Double(values.filter(test).count) / Double(max(values.count, 1))
+    }
+
+    private static func percentile(_ values: [Double], _ q: Double) -> Double {
+        let sorted = values.sorted()
+        guard !sorted.isEmpty else { return 0 }
+        return sorted[min(sorted.count - 1, Int(Double(sorted.count) * q))]
+    }
+
+    private static func spreadHand(_ spread: Double) -> DeskViewGestureHand {
+        DeskViewGestureHand(pose: .spread(spread), knuckles: Vec2(470, 640), rotation: -0.2)
+    }
+
+    private static func tipDistance(_ spread: Double) -> Double {
+        spreadHand(spread).tip(.index).distance(to: spreadHand(spread).tip(.middle))
+    }
+
+    private static func zoomProduct(_ events: ArraySlice<[NavigationEvent]>) -> Double {
+        events.joined().reduce(1.0) { acc, e in
+            if case .zoom(let s, _) = e { return acc * s }
+            return acc
+        }
+    }
+
+    /// A resting pointing hand that turns into a still spread (no spread motion) rarely zooms: the share of runs
+    /// (seeds × 2 spreads) leaving ±3 % stays under the limit (a young running average is no settled reference).
+    /// Fresh 500-run evaluation: 0 % at 2 % jitter (development 0.5 %), 0.6 % at 2.5 % (2.8 %), 4.8 % at 3 % (9 %).
+    @Test(arguments: [(0.025, 0.015), (0.03, 0.065)])
+    func pointingHandTurningIntoASpreadDoesNotZoom(jitter: Double, limit: Double) {
+        let knuckles = Vec2(470, 640)
+        let point = DeskViewGestureHand(pose: .pointResting, knuckles: knuckles, rotation: -0.2)
+        var zooms: [Double] = []
+        // 100 seeds in debug too: fewer runs would not tell this apart from development.
+        for seed: UInt64 in 1...100 {
+            for spread in [0.45, 0.6] {
+                var noise = SeededRandom(seed: seed)
+                var p = RealLike.Pipeline()
+                let spreadHand = DeskViewGestureHand(pose: .spread(spread), knuckles: knuckles, rotation: -0.2)
+                for i in 0..<80 {
+                    let hand = i < 20 ? point : spreadHand
+                    let artifacts = DeskViewArtifacts(jitter: jitter)
+                    p.step(hand.observation(imageSize: RealLike.size, artifacts: artifacts, rng: &noise))
+                }
+                zooms.append(p.zoomProduct)
+            }
+        }
+        let outside = Self.fraction(zooms) { $0 < 0.97 || $0 > 1.03 }
+        print("Pointing → spread at \(jitter) jitter: \(outside) of \(zooms.count) runs outside ±3 %")
+        #expect(outside <= limit)
+    }
+
+    /// After a real zoom (spread 0.4 → 0.5), a 10 s still rest drifts no more than on development (a regression guard
+    /// at its level: the share of seeds whose zoom over the rest leaves ±3 %). Fresh 500-seed evaluation: 20.0 % at
+    /// 2.5 % jitter (development 19.8 %), 31.8 % at 3 % (31.6 %); on these seeds development gives 21 % and 28 %.
+    @Test(arguments: [(0.025, 0.23), (0.03, 0.32)])
+    func stillSpreadAfterAZoomDoesNotDrift(jitter: Double, limit: Double) {
+        var drifts: [Double] = []
+        for seed in Self.seeds(from: 201) {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            for i in 0..<330 {
+                let t = Double(min(max(i - 10, 0), 10)) / 10
+                let artifacts = DeskViewArtifacts(jitter: jitter)
+                p.step(
+                    Self.spreadHand(0.4 + 0.1 * t).observation(
+                        imageSize: RealLike.size, artifacts: artifacts, rng: &noise))
+            }
+            drifts.append(Self.zoomProduct(p.events[30...]))
+        }
+        let outside = Self.fraction(drifts) { $0 < 0.97 || $0 > 1.03 }
+        print("Still spread after a zoom at \(jitter) jitter: \(outside) of \(drifts.count) seeds drift beyond ±3 %")
+        #expect(outside <= Self.shareLimit(limit, runs: drifts.count))
+    }
+
+    /// A pan of 150 px (3.3 px per frame) that stops: from 10 frames after the stop (the smoothing lag caught up) the
+    /// canvas creeps on by at most 5 px (median) and 12 px (90th percentile); at most 10 % of seeds creep more than
+    /// 12 px; the pan still covers the travel. Fresh 300-seed evaluation at 3 % jitter: median 0, p90 5 px, 4 % over
+    /// 12 px (development: median 26 px, p90 42 px, 98 % over 12 px).
+    @Test(arguments: [0.02, 0.03])
+    func panStopsWithoutCreeping(jitter: Double) {
+        let direction = Vec2(-0.6, -0.8)
+        let travel = 150.0
+        let stop = 65
+        var creeps: [Double] = []
+        var alongs: [Double] = []
+        for seed in Self.seeds(from: 1001) {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            for i in 0..<(stop + 90) {
+                let progress = Double(min(max(i - 20, 0), stop - 20)) / Double(stop - 20)
+                let hand = DeskViewGestureHand(
+                    pose: .pointResting, knuckles: Vec2(560, 640) + direction * (travel * progress), rotation: -0.3)
+                p.step(
+                    hand.observation(
+                        imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: jitter), rng: &noise))
+            }
+            let late = p.events[(stop + 10)...].joined().compactMap { e -> Double? in
+                if case .pan(let d) = e { return (d * RealLike.size).length }
+                return nil
+            }
+            creeps.append(late.reduce(0, +))
+            alongs.append(p.pans.reduce(Vec2.zero, +).dot(direction))
+        }
+        let median = Self.percentile(creeps, 0.5)
+        let p90 = Self.percentile(creeps, 0.9)
+        let over = Self.fraction(creeps) { $0 > 12 }
+        let shortest = alongs.min() ?? 0
+        print(
+            "Pan stop at \(jitter) jitter: creep median \(median) px, p90 \(p90) px, \(over) over 12 px, shortest \(shortest)"
+        )
+        #expect(median <= 5)
+        #expect(p90 <= 12)
+        #expect(over <= Self.shareLimit(0.1, runs: creeps.count))
+        #expect(shortest >= 0.85 * travel)
+    }
+
+    /// After a spread and a rest long enough to re-lock, a second move: pinching back 0.5 → 0.45 or spreading a
+    /// further +9 % (tip distance). It must not be lost (share of seeds zooming under 1 %), reach half its zoom
+    /// promptly (median frames from the move's start), and reproduce the tip-distance ratio. Fresh 200-seed
+    /// evaluation (development in brackets):
+    /// - pinch back at 1 % jitter: never lost (0 %), half the zoom after 8 frames (never: development loses about
+    ///   twice the leash), 7 % beyond 4 % of the ratio (87 %);
+    /// - pinch back at 2 % jitter: 8.5 % lost (8 %), 15 frames (15), 14 % beyond 4 % (14 %);
+    /// - +9 % spread at 2 % jitter: 2 % lost (2 %), 10 frames (10).
+    @Test(arguments: [
+        (true, 0.01, 0.02, 10, 0.12), (true, 0.02, 0.15, 17, 0.25), (false, 0.02, 0.06, 12, 1.0),
+        (false, 0.01, 0.02, 10, 1.0),
+    ])
+    func secondMoveAfterARestZooms(
+        pinchBack: Bool, jitter: Double, lostLimit: Double, latencyLimit: Int, offLimit: Double
+    ) {
+        var second = 0.5
+        while Self.tipDistance(second) < Self.tipDistance(0.5) * 1.09 { second += 0.001 }
+        let target = pinchBack ? 0.45 : second
+        let truth = log(Self.tipDistance(target) / Self.tipDistance(0.5))
+        var lost: [Double] = []
+        var latencies: [Double] = []
+        var errors: [Double] = []
+        var zooms: [Double] = []
+        for seed in Self.seeds(from: 2001) {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            var spreads: [Double] = Array(repeating: 0.4, count: 10)
+            spreads += (1...10).map { 0.4 + 0.01 * Double($0) }
+            spreads += Array(repeating: 0.5, count: 50)
+            let restEnd = spreads.count
+            spreads += (1...6).map { 0.5 + (target - 0.5) * Double($0) / 6 }
+            spreads += Array(repeating: target, count: 40)
+            for spread in spreads {
+                let artifacts = DeskViewArtifacts(jitter: jitter)
+                p.step(Self.spreadHand(spread).observation(imageSize: RealLike.size, artifacts: artifacts, rng: &noise))
+            }
+            var logZoom = 0.0
+            var half = 99
+            for frame in restEnd..<p.events.count {
+                for e in p.events[frame] {
+                    if case .zoom(let s, _) = e { logZoom += log(s) }
+                }
+                if half == 99, logZoom / truth >= 0.5 { half = frame - restEnd }
+            }
+            let floor: Double = log(1.01)
+            lost.append(abs(logZoom) < floor ? 1 : 0)
+            latencies.append(Double(half))
+            errors.append(abs(exp(logZoom - truth) - 1))
+            zooms.append(exp(logZoom))
+        }
+        let lostShare = Self.fraction(lost) { $0 > 0 }
+        let latency = Self.percentile(latencies, 0.5)
+        let offShare = Self.fraction(errors) { $0 > 0.04 }
+        let median = Self.percentile(zooms, 0.5)
+        print(
+            "Second move (\(pinchBack ? "pinch back" : "+9 % spread")) at \(jitter) jitter: \(lostShare) lost, "
+                + "half zoom after \(latency) frames, \(offShare) beyond 4 %, median ×\(median)")
+        #expect(lostShare <= Self.shareLimit(lostLimit, runs: lost.count))
+        #expect(latency <= Double(latencyLimit))
+        #expect(offShare <= Self.shareLimit(offLimit, runs: errors.count))
+        if !pinchBack, jitter < 0.015 {
+            #expect(median >= 1.07 && median <= 1.12)
+        }
+    }
+
+    /// Fingers parting late in the 15-frame pen-grip cooldown (a quick 0.35 → 0.6 spread finishing 12, 14 or 16 frames
+    /// after the pen grip) do not zoom once it ends, while the same spread finishing 26 frames after it, with the hand
+    /// settled, still zooms.
+    @Test(arguments: [(8, false), (10, false), (12, false), (22, true)])
+    func fingersPartingLateInPenCooldownDoNotZoom(start: Int, zooms: Bool) {
+        var smallest = Double.infinity
+        var largest = 0.0
+        for seed in Self.seeds(from: 3001).prefix(20) {
+            var noise = SeededRandom(seed: seed)
+            var recognizer = GestureRecognizer()
+            var zoom = 1.0
+            for i in 0..<80 {
+                let step = Double(min(max(i - 10 - start, 0), 3)) / 3
+                let obs = Self.spreadHand(0.35 + 0.25 * step).observation(
+                    imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise)
+                let role: HandRole = i < 10 ? .penGrip : RealLike.two
+                let frame = RealLike.frame([obs], t: Double(i) / 30)
+                for e in recognizer.update(frame, roles: [role], mapping: IdentityDeskMapping()) {
+                    if case .zoom(let s, _) = e { zoom *= s }
+                }
+            }
+            smallest = min(smallest, zoom)
+            largest = max(largest, zoom)
+        }
+        print("Spread at cooldown frames \(start + 1)–\(start + 3): zoom ×\(smallest)…×\(largest)")
+        if zooms {
+            #expect(smallest >= 1.4)
+        } else {
+            #expect(smallest >= 0.97)
+            #expect(largest <= 1.03)
+        }
+    }
+
+    /// The fingertip jitter jumps from 0.5 % to 3 % across a 3-frame hand dropout or pen grip; the still pointing hand
+    /// that follows drifts more than 15 px in at most 6 % / 14 % of seeds (the kept estimate stands for at least the
+    /// cap until it is re-measured). Fresh 300-seed evaluation: 2 % / 8 % (development 1.7 % / 7.3 %).
+    @Test(arguments: [(false, 0.06), (true, 0.14)])
+    func jitterJumpAcrossADropoutDoesNotPan(penGrip: Bool, limit: Double) {
+        let hand = DeskViewGestureHand(pose: .pointResting, knuckles: Vec2(480, 640), rotation: -0.3)
+        var paths: [Double] = []
+        for seed in Self.seeds(from: 4001) {
+            var noise = SeededRandom(seed: seed)
+            var classifier = HandRoleClassifier()
+            var recognizer = GestureRecognizer()
+            var path = 0.0
+            for i in 0..<213 {
+                let jitter = i < 60 ? 0.005 : 0.03
+                let obs = hand.observation(
+                    imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: jitter), rng: &noise)
+                let gap = i >= 60 && i < 63
+                let frame = RealLike.frame(gap && !penGrip ? [] : [obs], t: Double(i) / 30)
+                let classified = classifier.classify(frame)
+                let roles: [HandRole] = gap && penGrip ? [.penGrip] : classified
+                for e in recognizer.update(frame, roles: roles, mapping: IdentityDeskMapping()) {
+                    if case .pan(let d) = e, i >= 63 { path += (d * RealLike.size).length }
+                }
+            }
+            paths.append(path)
+        }
+        let over = Self.fraction(paths) { $0 > 15 }
+        print("Jitter jump across a \(penGrip ? "pen grip" : "dropout"): \(over) of \(paths.count) seeds drift > 15 px")
+        #expect(over <= Self.shareLimit(limit, runs: paths.count))
+    }
+
     /// Frames too sparse to judge keep a pointing role only for `maxNoEvidenceFrames`, then it turns idle.
     @Test func pointingWithoutEvidenceExpires() {
         var rng = SeededRandom(seed: 5)
@@ -497,8 +763,49 @@ private enum RealLike {
     /// A resting-finger pan of 240 px with Vision dropouts (10 % of frames without a hand), thumb/index label swaps
     /// (8 %), scrambled index tips (6 %: the tip label lands on the index PIP) and missing resting fingertips (15 %).
     @Test func panSurvivesDropoutsAndScrambledFrames() {
-        var rng = SeededRandom(seed: 7)
-        var noise = SeededRandom(seed: 8)
+        let run = Self.runDropoutPan(artifactSeed: 7, noiseSeed: 8)
+        print(
+            "Real-like pan: along \(run.along) px of 240, across \(run.across) px, largest event \(run.largest) px, "
+                + "coverage \(run.coverage)")
+        #expect(abs(run.along - 240) / 240 < 0.1)
+        #expect(run.across < 12)
+        #expect(run.largest < 30)
+        #expect(run.coverage >= 0.9)
+        #expect(!run.endedEarly)
+    }
+
+    /// The same pan over many seeds: mean coverage at least 0.895, 10th percentile at least 0.85, and at least 95 % of
+    /// seeds within 10 % of the travel. Fresh 300-seed evaluation: mean 0.905, p10 0.883, 26 % below 0.9 (development
+    /// 0.878, 0.85, 68 %).
+    @Test func dropoutPanCoverageOverSeeds() {
+        var coverages: [Double] = []
+        var errors: [Double] = []
+        for seed in Self.seeds(from: 5001) {
+            let run = Self.runDropoutPan(artifactSeed: seed, noiseSeed: seed + 100_000)
+            coverages.append(run.coverage)
+            errors.append(abs(run.along - 240) / 240)
+            #expect(!run.endedEarly, "seed \(seed) ended its pan early")
+        }
+        let accurate = Self.fraction(errors) { $0 < 0.1 }
+        let mean = coverages.reduce(0, +) / Double(coverages.count)
+        let p10 = Self.percentile(coverages, 0.1)
+        print("Dropout pan coverage over \(coverages.count) seeds: mean \(mean), p10 \(p10)")
+        #expect(mean >= 0.895)
+        #expect(p10 >= 0.85)
+        #expect(accurate >= 1 - Self.shareLimit(0.05, runs: errors.count))
+    }
+
+    private struct DropoutPan {
+        var along: Double
+        var across: Double
+        var largest: Double
+        var coverage: Double
+        var endedEarly: Bool
+    }
+
+    private static func runDropoutPan(artifactSeed: UInt64, noiseSeed: UInt64) -> DropoutPan {
+        var rng = SeededRandom(seed: artifactSeed)
+        var noise = SeededRandom(seed: noiseSeed)
         var p = RealLike.Pipeline()
         let start = Vec2(560, 640)
         let direction = Vec2(-0.6, -0.8)
@@ -524,22 +831,13 @@ private enum RealLike {
             p.step(obs)
         }
         let total = p.pans.reduce(Vec2.zero, +)
-        let largest = p.pans.map(\.length).max() ?? 0
         let active = p.active
         let covered = movingFrames.filter { active[$0] }.count
-        let coverage = Double(covered) / Double(movingFrames.count)
-        let along = total.dot(direction)
-        let alongError = abs(along - travel) / travel
-        let across = abs(total.cross(direction))
-        let endedEarly = p.events[0..<(10 + moving)].contains { $0.contains(.ended) }
-        print(
-            "Real-like pan: along \(along) px of \(travel), across \(across) px, largest event \(largest) px, "
-                + "coverage \(coverage)")
-        #expect(alongError < 0.1)
-        #expect(across < 12)
-        #expect(largest < 30)
-        #expect(coverage >= 0.9)
-        #expect(!endedEarly)
+        return DropoutPan(
+            along: total.dot(direction), across: abs(total.cross(direction)),
+            largest: p.pans.map(\.length).max() ?? 0,
+            coverage: Double(covered) / Double(movingFrames.count),
+            endedEarly: p.events[0..<(10 + moving)].contains { $0.contains(.ended) })
     }
 
     @Test func singleScrambledFrameDoesNotJump() {
