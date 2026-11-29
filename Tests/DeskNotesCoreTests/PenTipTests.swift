@@ -182,7 +182,7 @@ enum PenScenes {
         if family == .offAxisGrip {
             hand = offAxis(rendered.hands[0], axis: Vec2(cos(axisAngle), sin(axisAngle)), palm: palm, rng: &rng)
         }
-        let frame = FrameInput(timestamp: 0, image: rendered.image, hands: [hand])
+        let frame = FrameInput(timestamp: 0, image: rendered.image, luma: rendered.luma, hands: [hand])
         return Scene(
             frame: frame, trueTip: rendered.trueTip! * size, palm: palm, penColor: colorClass, desk: deskClass,
             trueAxis: Vec2(cos(axisAngle), sin(axisAngle)), height: height)
@@ -328,11 +328,21 @@ struct TipStats: CustomStringConvertible {
 @Suite struct PenTipTests {
     static let marker: SyntheticColor = (230, 40, 60)
 
+    /// Scene count of an accuracy sweep: `release` in release builds, half of it in debug builds (the CI gate), where
+    /// every scene costs about 0.1 s; the release sweep holds the same thresholds over all of them.
+    static func sweep(_ release: Int) -> Int {
+        #if DEBUG
+            return release / 2
+        #else
+            return release
+        #endif
+    }
+
     // MARK: - Image trace accuracy
 
     @Test func traceAccuracyOnStandardScenes() {
         let tracer = PenTraceDetector()
-        let stats = TipStats.measure("trace/standard", count: 240, family: .standard) {
+        let stats = TipStats.measure("trace/standard", count: Self.sweep(240), family: .standard) {
             tracer.trace($0.frame, hand: $0.frame.hands[0], prior: nil)
         }
         let median = stats.median
@@ -346,7 +356,7 @@ struct TipStats: CustomStringConvertible {
     /// Grip landmarks off the pen axis / missing a fingertip, held to the acceptance thresholds.
     @Test func traceAccuracyWithOffAxisGrip() {
         let tracer = PenTraceDetector()
-        let stats = TipStats.measure("trace/offAxisGrip", count: 200, family: .offAxisGrip) {
+        let stats = TipStats.measure("trace/offAxisGrip", count: Self.sweep(200), family: .offAxisGrip) {
             tracer.trace($0.frame, hand: $0.frame.hands[0], prior: nil)
         }
         let median = stats.median
@@ -389,7 +399,7 @@ struct TipStats: CustomStringConvertible {
     @Test func traceAccuracyWhileHovering() {
         let tracer = PenTraceDetector()
         var byHeight: [Int: TipStats] = [:]
-        let stats = TipStats.measure("trace/hover", count: 120, family: .hover) { scene in
+        let stats = TipStats.measure("trace/hover", count: Self.sweep(120), family: .hover) { scene in
             let estimate = tracer.trace(scene.frame, hand: scene.frame.hands[0], prior: nil)
             let bin = min(Int((scene.height - 1) / 3.5), 3)
             let label = ["1-4.5mm", "4.5-8mm", "8-11.5mm", "11.5-15mm"][bin]
@@ -459,7 +469,7 @@ struct TipStats: CustomStringConvertible {
         spec.pen = pen
         spec.hands = [SyntheticHand.penGripPlacement(for: pen, scale: 330, imageSize: size)]
         let rendered = SceneRenderer.render(spec)
-        let frame = FrameInput(timestamp: 0, image: rendered.image, hands: rendered.hands)
+        let frame = rendered.frame(at: 0)
         var detector = PenTipDetector()
         let estimate = detector.detect(frame, handIndex: 0)
         let path = detector.lastPath
@@ -476,7 +486,7 @@ struct TipStats: CustomStringConvertible {
         var woodSpec = spec
         woodSpec.desk = .wood(seed: 2)
         let woodRendered = SceneRenderer.render(woodSpec)
-        _ = wood.detect(FrameInput(timestamp: 0, image: woodRendered.image, hands: woodRendered.hands), handIndex: 0)
+        _ = wood.detect(woodRendered.frame(at: 0), handIndex: 0)
         let woodPath = wood.lastPath
         #expect(woodPath == .plain)
     }
@@ -501,7 +511,8 @@ struct TipStats: CustomStringConvertible {
             let truth = rendered.trueTip! * size
             let palm = HandMetrics.palmSize(rendered.hands[0], imageSize: size)!
             let hand = PenScenes.jittered(rendered.hands[0], palm: palm, rng: &rng)
-            let frame = FrameInput(timestamp: scenarioFrame.timestamp, image: rendered.image, hands: [hand])
+            let frame = FrameInput(
+                timestamp: scenarioFrame.timestamp, image: rendered.image, luma: rendered.luma, hands: [hand])
             all.total += 1
             if scenarioFrame.penTouching { touching.total += 1 }
             guard let estimate = detector.detect(frame, handIndex: 0) else { continue }
@@ -540,7 +551,8 @@ struct TipStats: CustomStringConvertible {
 
     @Test func colorMarkerAccuracy() {
         let locator = ColorMarkerDetector(color: Self.marker, tolerance: 0.12)
-        let stats = TipStats.measure("marker/standard", count: 200, family: .standard, marker: Self.marker) {
+        let stats = TipStats.measure("marker/standard", count: Self.sweep(200), family: .standard, marker: Self.marker)
+        {
             locator.locate($0.frame, hand: $0.frame.hands[0], prior: nil)
         }
         let median = stats.median
@@ -668,7 +680,7 @@ struct TipStats: CustomStringConvertible {
             }
             let spec = SceneSpec(desk: desk, hands: hands, seed: UInt64(i))
             let rendered = SceneRenderer.render(spec)
-            let frame = FrameInput(timestamp: Double(i) / 30, image: rendered.image, hands: rendered.hands)
+            let frame = rendered.frame(at: Double(i) / 30)
             if detector.detect(frame, handIndex: nil) != nil { hallucinated += 1 }
         }
         #expect(hallucinated == 0)
@@ -684,7 +696,7 @@ struct TipStats: CustomStringConvertible {
             let hand = SyntheticHand.penGripPlacement(for: pen, scale: 330, imageSize: size)
             let spec = SceneSpec(desk: i % 2 == 0 ? .wood(seed: 4) : .paper, hands: [hand], seed: UInt64(i))
             let rendered = SceneRenderer.render(spec)
-            let frame = FrameInput(timestamp: 0, image: rendered.image, hands: rendered.hands)
+            let frame = rendered.frame(at: 0)
             var detector = PenTipDetector()
             let estimate = detector.detect(frame, handIndex: 0)
             if estimate?.source == .imageTrace { traced += 1 }
@@ -703,13 +715,13 @@ struct TipStats: CustomStringConvertible {
         var detector = PenTipDetector()
         for i in 0..<5 {
             let rendered = SceneRenderer.render(SceneSpec(pen: pen, hands: [hand], seed: UInt64(i)))
-            let frame = FrameInput(timestamp: Double(i) / 30, image: rendered.image, hands: rendered.hands)
+            let frame = rendered.frame(at: Double(i) / 30)
             let source = detector.detect(frame, handIndex: 0)?.source
             #expect(source == .imageTrace)
         }
         // The pen disappears (e.g. occluded); the hand stays.
         let rendered = SceneRenderer.render(SceneSpec(hands: [hand], seed: 9))
-        let frame = FrameInput(timestamp: 5.0 / 30, image: rendered.image, hands: rendered.hands)
+        let frame = rendered.frame(at: 5.0 / 30)
         let estimate = detector.detect(frame, handIndex: 0)
         let source = estimate?.source
         let confidence = estimate?.confidence ?? 1
@@ -745,7 +757,7 @@ struct TipStats: CustomStringConvertible {
                 var spec = scripted.spec
                 spec.pen?.tipMarkerColor = marker
                 let rendered = SceneRenderer.render(spec)
-                return FrameInput(timestamp: scripted.timestamp, image: rendered.image, hands: rendered.hands)
+                return rendered.frame(at: scripted.timestamp)
             }
         }
         let plainFrames = render(marker: nil)

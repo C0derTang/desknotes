@@ -181,7 +181,7 @@ public enum RealLikeScenes {
             skinColor: variant.skin, extraSkin: extraSkin)
         let rendered = SceneRenderer.render(spec)
         let hand = errors.apply(rendered.hands[0], palm: palm, rng: &frameRng)
-        let input = FrameInput(timestamp: Double(frame) / 30, image: rendered.image, hands: [hand])
+        let input = FrameInput(timestamp: Double(frame) / 30, image: rendered.image, luma: rendered.luma, hands: [hand])
         return Scene(
             frame: input, trueTip: pen.map { _ in rendered.trueTip! * size }, palm: palm,
             touching: rendered.penTouching, spec: spec)

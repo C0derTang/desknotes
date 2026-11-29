@@ -229,7 +229,7 @@ enum ContactHarness {
                 }
                 return h
             }
-            let input = FrameInput(timestamp: f.timestamp, image: rendered.image, hands: hands)
+            let input = rendered.frame(at: f.timestamp, hands: hands)
             var tip: PenTipEstimate?
             // Occasional isolated dropouts (consecutive ones release by design; see `consecutiveDropoutsRelease`).
             let drop = !droppedLast && rng.nextUnit() < condition.dropoutRate
@@ -421,7 +421,8 @@ enum ContactHarness {
     static let reportsEnabled = ProcessInfo.processInfo.environment["CONTACT_EVAL"] != nil
 
     /// The scripted acceptance scenarios: 30 in release builds (or with `CONTACT_EVAL=1`), the first 10 in debug
-    /// builds to keep the CI gate fast. `CONTACT_SEED_OFFSET` evaluates other seeds locally.
+    /// builds to keep the CI gate fast (most tests take fewer, see `scenarioSeeds(debug:)`). `CONTACT_SEED_OFFSET` evaluates
+    /// other seeds locally.
     static let seeds: [UInt64] = {
         let offset = UInt64(ProcessInfo.processInfo.environment["CONTACT_SEED_OFFSET"] ?? "0") ?? 0
         #if DEBUG
@@ -431,6 +432,17 @@ enum ContactHarness {
         #endif
         return (1...count).map { UInt64($0) + offset }
     }()
+
+    /// A test's scenarios: all of `seeds` in release builds (and with `CONTACT_EVAL=1`), the first `debugCount` in
+    /// debug builds, where each scenario costs seconds of CI time (the release sweep holds the same expectations over
+    /// all 30).
+    static func scenarioSeeds(debug debugCount: Int) -> [UInt64] {
+        #if DEBUG
+            return Array(seeds.prefix(reportsEnabled ? 30 : debugCount))
+        #else
+            return seeds
+        #endif
+    }
 
     static func evaluate(_ condition: ContactHarness.Condition, seeds: [UInt64] = seeds, tag: String)
         -> ContactHarness.Metrics
@@ -445,7 +457,7 @@ enum ContactHarness {
     // MARK: - Scripted writing scenarios
 
     @Test func visibleShadowScenariosMeetAcceptance() {
-        let m = Self.evaluate(.init(shadowStrength: 0.4), tag: "shadow0.4")
+        let m = Self.evaluate(.init(shadowStrength: 0.4), seeds: Self.scenarioSeeds(debug: 4), tag: "shadow0.4")
         let f1: Double = m.f1
         let segments: Double = m.segmentAccuracy
         let down: Double = m.meanDownLatency
@@ -463,11 +475,7 @@ enum ContactHarness {
 
     /// Real Desk View light is dim with weak shadows: still usable (slightly looser than at 0.4).
     @Test func weakShadowScenariosAreUsable() {
-        #if DEBUG
-            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 6))
-        #else
-            let seeds = Self.seeds
-        #endif
+        let seeds = Self.scenarioSeeds(debug: 2)
         let m = Self.evaluate(.init(shadowStrength: 0.15), seeds: seeds, tag: "shadow0.15")
         let f1: Double = m.f1
         let segments: Double = m.segmentAccuracy
@@ -486,11 +494,7 @@ enum ContactHarness {
     @Test func detectorLikeTipErrorsDoNotWriteInTheAir() {
         var condition = ContactHarness.Condition(shadowStrength: 0.4)
         condition.tipModel = .detectorLike
-        #if DEBUG
-            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 3))
-        #else
-            let seeds = Self.seeds
-        #endif
+        let seeds = Self.scenarioSeeds(debug: 2)
         let m = Self.evaluate(condition, seeds: seeds, tag: "detectorLike0.4")
         let f1: Double = m.f1
         let up: Double = m.meanUpLatency
@@ -505,7 +509,7 @@ enum ContactHarness {
         var drift = ContactHarness.Condition(shadowStrength: 0.4)
         drift.ambientRamp = true
         #if DEBUG
-            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 8 : 2))
+            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 8 : 1))
             // Seed 7 (crossing ink): a stroke written over old ink whose trail reads clean, then ink uncovered at the lift.
             let crossingSeeds: [UInt64] = Self.reportsEnabled ? seeds : [1, 2, 7]
         #else
@@ -539,11 +543,7 @@ enum ContactHarness {
     @Test func ruledSlidingPaperScenariosAreUsable() {
         var condition = ContactHarness.Condition(shadowStrength: 0.4)
         condition.realPaper = true
-        #if DEBUG
-            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 2))
-        #else
-            let seeds = Self.seeds
-        #endif
+        let seeds = Self.scenarioSeeds(debug: 1)
         let m = Self.evaluate(condition, seeds: seeds, tag: "realPaper0.4")
         let f1: Double = m.f1
         let up: Double = m.meanUpLatency
@@ -829,7 +829,7 @@ enum ContactHarness {
                         PenTipEstimate(
                             position: $0, confidence: 0.9, source: .imageTrace, axis: f.spec.pen?.axis, handIndex: 0)
                     }
-                    let input = FrameInput(timestamp: f.timestamp, image: r.image, hands: r.hands)
+                    let input = r.frame(at: f.timestamp)
                     states.append(estimator.update(input, tip: tip).isDown)
                 }
                 if touches {
@@ -860,7 +860,7 @@ enum ContactHarness {
             let tip = r.trueTip.map {
                 PenTipEstimate(position: $0, confidence: 0.9, source: .imageTrace, axis: f.spec.pen?.axis, handIndex: 0)
             }
-            return (FrameInput(timestamp: f.timestamp, image: r.image, hands: r.hands), tip)
+            return (r.frame(at: f.timestamp), tip)
         }
     }
 

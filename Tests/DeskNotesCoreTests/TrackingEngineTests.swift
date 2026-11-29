@@ -495,7 +495,7 @@ private func checkInkInvariants(_ events: [InkEvent]) -> Bool {
             desk: .paper, pen: pen, hands: [SyntheticHand.penGripPlacement(for: pen, scale: 330, imageSize: size)],
             seed: 1)
         let rendered = SceneRenderer.render(spec)
-        let frame = FrameInput(timestamp: 0, image: rendered.image, hands: rendered.hands)
+        let frame = rendered.frame(at: 0)
         let context = PenTraceContext()
         var engine = TrackingEngine(
             roles: HandRoleClassifier(context: context), tip: PenTipDetector(context: context),

@@ -7,6 +7,10 @@ import Foundation
 /// (optionally motion-blurred) → index finger again when `penUnderIndexFinger` → optical Gaussian blur → ambient +
 /// sensor noise. All geometry is in pixel space with pixel centers at integer + 0.5. Identical specs give
 /// bit-identical output.
+///
+/// Speed (tests render thousands of frames in unoptimized debug builds): desks that recur are cached (`DeskCache`),
+/// together with their blurred versions, so the blur only recomputes pixels near what was drawn over the desk; the
+/// result is bit-identical to blurring the whole frame (`SceneRendererGoldenTests`).
 public enum SceneRenderer {
     /// Renders `spec` and returns the image with its ground truth.
     public static func render(_ spec: SceneSpec) -> RenderedScene {
@@ -14,7 +18,7 @@ public enum SceneRenderer {
         let height = max(1, spec.size.height)
         let imageSize = Vec2(Double(width), Double(height))
         let canvas = FloatCanvas(width: width, height: height)
-        DeskPainter.paint(spec.desk, offset: spec.deskOffset, into: canvas)
+        let desk = DeskCache.shared.paint(spec.desk, offset: spec.deskOffset, into: canvas)
 
         // Ink lies on the desk surface, so shadows and hands cover it.
         let mask = CoverageLayer(width: width, height: height, withShade: false)
@@ -111,11 +115,16 @@ public enum SceneRenderer {
         }
 
         // Optics: soft focus before sensor noise.
-        if spec.blurSigma > 0 { canvas.gaussianBlur(sigma: spec.blurSigma) }
+        if spec.blurSigma > 0 {
+            let blurredDesk = desk.flatMap { DeskCache.shared.blurred($0, sigma: spec.blurSigma) }
+            withExtendedLifetime(blurredDesk) {
+                canvas.gaussianBlur(sigma: spec.blurSigma, blurredDesk: blurredDesk?.pointer)
+            }
+        }
 
-        let image = canvas.quantize(ambient: light.ambient, noiseSigma: spec.noiseSigma, seed: spec.seed)
+        let (image, luma) = canvas.quantize(ambient: light.ambient, noiseSigma: spec.noiseSigma, seed: spec.seed)
         return RenderedScene(
-            image: image,
+            image: image, luma: luma,
             hands: spec.hands.map { SyntheticHand.observation($0, imageSize: imageSize) },
             trueTip: spec.pen?.tip,
             trueTipShadow: trueTipShadow,
@@ -135,22 +144,72 @@ public enum SceneRenderer {
 // MARK: - Buffers
 
 /// RGB float working image (channel values in 0...255 before ambient).
+///
+/// Bulk fills and copies use `memset`/`memcpy`: the generic `initialize(repeating:)`/`update(from:)` run element by
+/// element in unoptimized builds.
 final class FloatCanvas {
     let width: Int
     let height: Int
     let rgb: UnsafeMutablePointer<Float>
+    /// Per row, the inclusive x range that may differ from the painted desk (`dirtyLo > dirtyHi` = untouched).
+    let dirtyLo: UnsafeMutablePointer<Int>
+    let dirtyHi: UnsafeMutablePointer<Int>
 
     init(width: Int, height: Int) {
         self.width = width
         self.height = height
         rgb = .allocate(capacity: width * height * 3)
-        rgb.initialize(repeating: 0, count: width * height * 3)
+        memset(rgb, 0, width * height * 3 * MemoryLayout<Float>.stride)
+        dirtyLo = .allocate(capacity: height)
+        dirtyHi = .allocate(capacity: height)
+        var y = 0
+        while y < height {
+            dirtyLo[y] = Int.max
+            dirtyHi[y] = -1
+            y += 1
+        }
     }
 
-    deinit { rgb.deallocate() }
+    deinit {
+        rgb.deallocate()
+        dirtyLo.deallocate()
+        dirtyHi.deallocate()
+    }
 
-    /// Separable Gaussian blur (kernel truncated at ±2σ, renormalized, edges clamped).
-    func gaussianBlur(sigma: Double) {
+    /// Marks columns `x0...x1` of row `y` as drawn over (clamped to the image).
+    func markDirty(row y: Int, _ x0: Int, _ x1: Int) {
+        guard y >= 0, y < height else { return }
+        let a = max(x0, 0)
+        let b = min(x1, width - 1)
+        guard a <= b else { return }
+        if a < dirtyLo[y] { dirtyLo[y] = a }
+        if b > dirtyHi[y] { dirtyHi[y] = b }
+    }
+
+    /// Marks every row clean (the canvas now equals the desk it is compared with).
+    func clearDirty() {
+        var y = 0
+        while y < height {
+            dirtyLo[y] = Int.max
+            dirtyHi[y] = -1
+            y += 1
+        }
+    }
+
+    /// Marks the inclusive pixel rectangle as drawn over (clamped to the image).
+    func markDirty(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) {
+        var y = max(y0, 0)
+        let last = min(y1, height - 1)
+        while y <= last {
+            markDirty(row: y, x0, x1)
+            y += 1
+        }
+    }
+
+    /// Separable Gaussian blur (kernel truncated at ±2σ, renormalized, edges clamped). With `blurredDesk` (the same
+    /// blur of the bare desk this canvas was painted on), only pixels within the kernel reach of drawn-over pixels are
+    /// computed; every other pixel's kernel window sees bare desk only, so its value is copied — bit-identical.
+    func gaussianBlur(sigma: Double, blurredDesk: UnsafePointer<Float>? = nil) {
         let radius = min(8, max(1, Int((2 * sigma).rounded(.up))))
         let taps = 2 * radius + 1
         let weights = UnsafeMutablePointer<Float>.allocate(capacity: taps)
@@ -173,6 +232,10 @@ final class FloatCanvas {
             weights[t] /= Float(total)
             t += 1
         }
+        if let blurredDesk {
+            partialBlur(blurredDesk: blurredDesk, tmp: tmp, weights: weights, radius: radius)
+            return
+        }
         Self.blurPass(
             from: rgb, to: tmp, count: width, lines: height, step: 3, lineStride: width * 3,
             weights: weights, radius: radius)
@@ -181,10 +244,231 @@ final class FloatCanvas {
             weights: weights, radius: radius)
     }
 
+    /// `gaussianBlur` over the rows and columns within the kernel reach of the dirty spans; the rest is `blurredDesk`.
+    /// Horizontal pass into `tmp` on rows `y'` over the hull of the output spans of rows `y' ± radius` (everything the
+    /// vertical pass reads), then the vertical pass on the output spans, row by row, with the per-pixel arithmetic of
+    /// `blurPass`.
+    private func partialBlur(
+        blurredDesk: UnsafePointer<Float>, tmp: UnsafeMutablePointer<Float>, weights: UnsafeMutablePointer<Float>,
+        radius: Int
+    ) {
+        let w = width
+        let h = height
+        // Output spans: pixels whose (2r+1)² window touches a dirty pixel.
+        let outLo = UnsafeMutablePointer<Int>.allocate(capacity: h)
+        let outHi = UnsafeMutablePointer<Int>.allocate(capacity: h)
+        let tmpLo = UnsafeMutablePointer<Int>.allocate(capacity: h)
+        let tmpHi = UnsafeMutablePointer<Int>.allocate(capacity: h)
+        defer {
+            outLo.deallocate()
+            outHi.deallocate()
+            tmpLo.deallocate()
+            tmpHi.deallocate()
+        }
+        Self.dilateRows(lo: dirtyLo, hi: dirtyHi, into: outLo, outHi, rows: h, radius: radius, pad: radius, width: w)
+        Self.dilateRows(lo: outLo, hi: outHi, into: tmpLo, tmpHi, rows: h, radius: radius, pad: 0, width: w)
+        var y = 0
+        while y < h {
+            if tmpLo[y] <= tmpHi[y] {
+                Self.blurRange(
+                    from: rgb + y * w * 3, to: tmp + y * w * 3, count: w, step: 3, first: tmpLo[y], last: tmpHi[y],
+                    weights: weights, radius: radius)
+            }
+            y += 1
+        }
+        memcpy(rgb, blurredDesk, w * h * 3 * MemoryLayout<Float>.stride)
+        let step = w * 3
+        let s2 = 2 * step
+        let fast = radius == 2
+        let w0 = weights[0]
+        let w1 = weights[1]
+        let w2 = weights[2]
+        let lastRow = h - 1
+        y = 0
+        while y < h {
+            let x0 = outLo[y]
+            let x1 = outHi[y]
+            if x0 > x1 {
+                y += 1
+                continue
+            }
+            let interior = fast && y >= 2 && y <= lastRow - 2
+            let unrolled = (radius == 3 || radius == 4) && y >= radius && y <= lastRow - radius
+            var x = x0
+            while x <= x1 {
+                let o = rgb + (y * w + x) * 3
+                if unrolled {
+                    Self.taps(tmp + (y * w + x) * 3, step: step, radius: radius, weights: weights, into: o)
+                } else if interior {
+                    let c = tmp + (y * w + x) * 3
+                    let m1 = c - step
+                    let m2 = c - s2
+                    let p1 = c + step
+                    let p2 = c + s2
+                    o[0] = c[0] * w2 + (m1[0] + p1[0]) * w1 + (m2[0] + p2[0]) * w0
+                    o[1] = c[1] * w2 + (m1[1] + p1[1]) * w1 + (m2[1] + p2[1]) * w0
+                    o[2] = c[2] * w2 + (m1[2] + p1[2]) * w1 + (m2[2] + p2[2]) * w0
+                } else {
+                    let s = tmp + x * 3
+                    var r: Float = 0
+                    var g: Float = 0
+                    var b: Float = 0
+                    var k = -radius
+                    while k <= radius {
+                        var j = y + k
+                        j = j < 0 ? 0 : (j > lastRow ? lastRow : j)
+                        let i = j * step
+                        let wt = weights[k + radius]
+                        r += s[i] * wt
+                        g += s[i + 1] * wt
+                        b += s[i + 2] * wt
+                        k += 1
+                    }
+                    o[0] = r
+                    o[1] = g
+                    o[2] = b
+                }
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    /// The tap loop of `blurRange` for one pixel at `c` away from the edges, unrolled for radius 3 and 4 (σ 1.25–2,
+    /// the real-like scenes' blur): the same products summed in the same order, about 3× faster unoptimized.
+    private static func taps(
+        _ c: UnsafeMutablePointer<Float>, step: Int, radius: Int, weights: UnsafeMutablePointer<Float>,
+        into o: UnsafeMutablePointer<Float>
+    ) {
+        let w0 = weights[0]
+        let w1 = weights[1]
+        let w2 = weights[2]
+        let w3 = weights[3]
+        let w4 = weights[4]
+        let w5 = weights[5]
+        let w6 = weights[6]
+        var r: Float = 0
+        var g: Float = 0
+        var b: Float = 0
+        if radius == 3 {
+            let a = c - 3 * step
+            let e = c - 2 * step
+            let f = c - step
+            let h = c + step
+            let k = c + 2 * step
+            let l = c + 3 * step
+            r += a[0] * w0
+            r += e[0] * w1
+            r += f[0] * w2
+            r += c[0] * w3
+            r += h[0] * w4
+            r += k[0] * w5
+            r += l[0] * w6
+            g += a[1] * w0
+            g += e[1] * w1
+            g += f[1] * w2
+            g += c[1] * w3
+            g += h[1] * w4
+            g += k[1] * w5
+            g += l[1] * w6
+            b += a[2] * w0
+            b += e[2] * w1
+            b += f[2] * w2
+            b += c[2] * w3
+            b += h[2] * w4
+            b += k[2] * w5
+            b += l[2] * w6
+        } else {
+            let w7 = weights[7]
+            let w8 = weights[8]
+            let a = c - 4 * step
+            let e = c - 3 * step
+            let f = c - 2 * step
+            let h = c - step
+            let k = c + step
+            let l = c + 2 * step
+            let m = c + 3 * step
+            let n = c + 4 * step
+            r += a[0] * w0
+            r += e[0] * w1
+            r += f[0] * w2
+            r += h[0] * w3
+            r += c[0] * w4
+            r += k[0] * w5
+            r += l[0] * w6
+            r += m[0] * w7
+            r += n[0] * w8
+            g += a[1] * w0
+            g += e[1] * w1
+            g += f[1] * w2
+            g += h[1] * w3
+            g += c[1] * w4
+            g += k[1] * w5
+            g += l[1] * w6
+            g += m[1] * w7
+            g += n[1] * w8
+            b += a[2] * w0
+            b += e[2] * w1
+            b += f[2] * w2
+            b += h[2] * w3
+            b += c[2] * w4
+            b += k[2] * w5
+            b += l[2] * w6
+            b += m[2] * w7
+            b += n[2] * w8
+        }
+        o[0] = r
+        o[1] = g
+        o[2] = b
+    }
+
+    /// For each row, the hull of the spans of rows within `radius`, widened by `pad` and clamped to the width.
+    private static func dilateRows(
+        lo: UnsafeMutablePointer<Int>, hi: UnsafeMutablePointer<Int>, into outLo: UnsafeMutablePointer<Int>,
+        _ outHi: UnsafeMutablePointer<Int>, rows: Int, radius: Int, pad: Int, width: Int
+    ) {
+        var y = 0
+        while y < rows {
+            var a = Int.max
+            var b = -1
+            var k = max(0, y - radius)
+            let end = min(rows - 1, y + radius)
+            while k <= end {
+                if lo[k] <= hi[k] {
+                    if lo[k] < a { a = lo[k] }
+                    if hi[k] > b { b = hi[k] }
+                }
+                k += 1
+            }
+            if a <= b {
+                outLo[y] = max(0, a - pad)
+                outHi[y] = min(width - 1, b + pad)
+            } else {
+                outLo[y] = Int.max
+                outHi[y] = -1
+            }
+            y += 1
+        }
+    }
+
     /// 1D convolution of interleaved RGB along `lines` lines of `count` pixels (`step` floats apart).
     private static func blurPass(
         from src: UnsafeMutablePointer<Float>, to dst: UnsafeMutablePointer<Float>, count: Int, lines: Int,
         step: Int, lineStride: Int, weights: UnsafeMutablePointer<Float>, radius: Int
+    ) {
+        var line = 0
+        while line < lines {
+            blurRange(
+                from: src + line * lineStride, to: dst + line * lineStride, count: count, step: step, first: 0,
+                last: count - 1, weights: weights, radius: radius)
+            line += 1
+        }
+    }
+
+    /// Pixels `first...last` of one line of `blurPass`.
+    private static func blurRange(
+        from s: UnsafeMutablePointer<Float>, to d: UnsafeMutablePointer<Float>, count: Int, step: Int, first: Int,
+        last lastIndex: Int, weights: UnsafeMutablePointer<Float>, radius: Int
     ) {
         let last = count - 1
         // Unrolled 5-tap interior path for the common sigma ≈ 1 kernel (the -Onone tap loop is the hot spot).
@@ -193,51 +477,53 @@ final class FloatCanvas {
         let w1 = weights[1]
         let w2 = weights[2]
         let s2 = 2 * step
-        var line = 0
-        while line < lines {
-            let s = src + line * lineStride
-            let d = dst + line * lineStride
-            var i = 0
-            while i < count {
-                if fast && i >= 2 && i <= last - 2 {
-                    let c = s + i * step
-                    let m1 = c - step
-                    let m2 = c - s2
-                    let p1 = c + step
-                    let p2 = c + s2
-                    let o = d + i * step
-                    o[0] = c[0] * w2 + (m1[0] + p1[0]) * w1 + (m2[0] + p2[0]) * w0
-                    o[1] = c[1] * w2 + (m1[1] + p1[1]) * w1 + (m2[1] + p2[1]) * w0
-                    o[2] = c[2] * w2 + (m1[2] + p1[2]) * w1 + (m2[2] + p2[2]) * w0
-                    i += 1
-                    continue
-                }
-                var r: Float = 0
-                var g: Float = 0
-                var b: Float = 0
-                var k = -radius
-                while k <= radius {
-                    var j = i + k
-                    j = j < 0 ? 0 : (j > last ? last : j)
-                    let o = j * step
-                    let wt = weights[k + radius]
-                    r += s[o] * wt
-                    g += s[o + 1] * wt
-                    b += s[o + 2] * wt
-                    k += 1
-                }
-                let o = i * step
-                d[o] = r
-                d[o + 1] = g
-                d[o + 2] = b
+        let unrolled = radius == 3 || radius == 4
+        var i = first
+        while i <= lastIndex {
+            if unrolled && i >= radius && i <= last - radius {
+                taps(s + i * step, step: step, radius: radius, weights: weights, into: d + i * step)
                 i += 1
+                continue
             }
-            line += 1
+            if fast && i >= 2 && i <= last - 2 {
+                let c = s + i * step
+                let m1 = c - step
+                let m2 = c - s2
+                let p1 = c + step
+                let p2 = c + s2
+                let o = d + i * step
+                o[0] = c[0] * w2 + (m1[0] + p1[0]) * w1 + (m2[0] + p2[0]) * w0
+                o[1] = c[1] * w2 + (m1[1] + p1[1]) * w1 + (m2[1] + p2[1]) * w0
+                o[2] = c[2] * w2 + (m1[2] + p1[2]) * w1 + (m2[2] + p2[2]) * w0
+                i += 1
+                continue
+            }
+            var r: Float = 0
+            var g: Float = 0
+            var b: Float = 0
+            var k = -radius
+            while k <= radius {
+                var j = i + k
+                j = j < 0 ? 0 : (j > last ? last : j)
+                let o = j * step
+                let wt = weights[k + radius]
+                r += s[o] * wt
+                g += s[o + 1] * wt
+                b += s[o + 2] * wt
+                k += 1
+            }
+            let o = i * step
+            d[o] = r
+            d[o + 1] = g
+            d[o + 2] = b
+            i += 1
         }
     }
 
-    /// Applies ambient light and seeded gaussian sensor noise, then converts to BGRA bytes.
-    func quantize(ambient: Double, noiseSigma: Double, seed: UInt64) -> BGRAImage {
+    /// Applies ambient light and seeded gaussian sensor noise, then converts to BGRA bytes and (in the same pass, as
+    /// `BGRAImage.luma()` computes it) Rec. 601 luma. Pointer-walking loop with masking shifts: the unoptimized
+    /// per-index arithmetic and checked shifts used to dominate debug test runs.
+    func quantize(ambient: Double, noiseSigma: Double, seed: UInt64) -> (BGRAImage, LumaImage) {
         let count = width * height
         let gauss = UnsafeMutablePointer<Float>.allocate(capacity: 4096)
         defer { gauss.deallocate() }
@@ -245,71 +531,101 @@ final class FloatCanvas {
         for i in 0..<4096 { gauss[i] = noiseSigma > 0 ? Float(rng.nextGaussian() * noiseSigma) : 0 }
         let amb = Float(max(ambient, 0))
         let noisy = noiseSigma > 0
-        var state = SeededRandom.mix(seed &+ 0x1234_5678_9ABC_DEF1)
-        let src = rgb
-        let out = UnsafeMutablePointer<UInt8>.allocate(capacity: count * 4)
-        defer { out.deallocate() }
-        var i = 0
-        while i < count {
-            var r = src[i * 3] * amb
-            var g = src[i * 3 + 1] * amb
-            var b = src[i * 3 + 2] * amb
-            if noisy {
-                state &+= 0x9E37_79B9_7F4A_7C15
-                var z = state
-                z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
-                z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
-                z ^= z >> 31
-                r += gauss[Int(z & 4095)]
-                g += gauss[Int((z >> 16) & 4095)]
-                b += gauss[Int((z >> 32) & 4095)]
+        let firstState = SeededRandom.mix(seed &+ 0x1234_5678_9ABC_DEF1)
+        let table = UnsafePointer(gauss)
+        var lumaPixels: [UInt8] = []
+        let pixels = [UInt8](unsafeUninitializedCapacity: count * 4) { bgra, written in
+            lumaPixels = [UInt8](unsafeUninitializedCapacity: count) { lumaBuffer, lumaWritten in
+                var state = firstState
+                var s = UnsafePointer(rgb)
+                let end = s + count * 3
+                var o = bgra.baseAddress!
+                var l = lumaBuffer.baseAddress!
+                while s < end {
+                    var r = s[0] * amb
+                    var g = s[1] * amb
+                    var b = s[2] * amb
+                    if noisy {
+                        state &+= 0x9E37_79B9_7F4A_7C15
+                        var z = state
+                        z = (z ^ (z &>> 30)) &* 0xBF58_476D_1CE4_E5B9
+                        z = (z ^ (z &>> 27)) &* 0x94D0_49BB_1331_11EB
+                        z ^= z &>> 31
+                        r += table[Int(truncatingIfNeeded: z & 4095)]
+                        g += table[Int(truncatingIfNeeded: (z &>> 16) & 4095)]
+                        b += table[Int(truncatingIfNeeded: (z &>> 32) & 4095)]
+                    }
+                    r += 0.5
+                    g += 0.5
+                    b += 0.5
+                    r = r < 0 ? 0 : (r > 255 ? 255 : r)
+                    g = g < 0 ? 0 : (g > 255 ? 255 : g)
+                    b = b < 0 ? 0 : (b > 255 ? 255 : b)
+                    let rb = UInt8(r)
+                    let gb = UInt8(g)
+                    let bb = UInt8(b)
+                    o[0] = bb
+                    o[1] = gb
+                    o[2] = rb
+                    o[3] = 255
+                    let y = (Int(rb) &* 77 &+ Int(gb) &* 150 &+ Int(bb) &* 29) &>> 8
+                    l[0] = UInt8(truncatingIfNeeded: y)
+                    s += 3
+                    o += 4
+                    l += 1
+                }
+                lumaWritten = count
             }
-            r += 0.5
-            g += 0.5
-            b += 0.5
-            r = r < 0 ? 0 : (r > 255 ? 255 : r)
-            g = g < 0 ? 0 : (g > 255 ? 255 : g)
-            b = b < 0 ? 0 : (b > 255 ? 255 : b)
-            out[i * 4] = UInt8(b)
-            out[i * 4 + 1] = UInt8(g)
-            out[i * 4 + 2] = UInt8(r)
-            out[i * 4 + 3] = 255
-            i += 1
+            written = count * 4
         }
-        let pixels = Array(UnsafeBufferPointer(start: out, count: count * 4))
-        return BGRAImage(width: width, height: height, pixels: pixels)
+        return (
+            BGRAImage(width: width, height: height, pixels: pixels),
+            LumaImage(width: width, height: height, pixels: lumaPixels)
+        )
     }
 }
 
 /// Union-of-shapes coverage mask (max-combined, so overlaps never double-darken), with an optional shade
-/// channel and a dirty rectangle so blending only touches pixels that were drawn.
+/// channel and per-row dirty spans so blending only touches the rows and columns that were drawn (and reports them to
+/// the canvas as drawn over).
 final class CoverageLayer {
     let width: Int
     let height: Int
     let cov: UnsafeMutablePointer<Float>
     let shade: UnsafeMutablePointer<Float>?
-    private var minX = Int.max
     private var minY = Int.max
-    private var maxX = -1
     private var maxY = -1
+    /// Per row, the hull of the drawn shapes' boxes (`rowLo > rowHi` = nothing drawn).
+    private let rowLo: UnsafeMutablePointer<Int>
+    private let rowHi: UnsafeMutablePointer<Int>
 
     init(width: Int, height: Int, withShade: Bool) {
         self.width = width
         self.height = height
         cov = .allocate(capacity: width * height)
-        cov.initialize(repeating: 0, count: width * height)
+        memset(cov, 0, width * height * MemoryLayout<Float>.stride)
         if withShade {
             let s = UnsafeMutablePointer<Float>.allocate(capacity: width * height)
-            s.initialize(repeating: 0, count: width * height)
+            memset(s, 0, width * height * MemoryLayout<Float>.stride)
             shade = s
         } else {
             shade = nil
+        }
+        rowLo = .allocate(capacity: height)
+        rowHi = .allocate(capacity: height)
+        var y = 0
+        while y < height {
+            rowLo[y] = Int.max
+            rowHi[y] = -1
+            y += 1
         }
     }
 
     deinit {
         cov.deallocate()
         shade?.deallocate()
+        rowLo.deallocate()
+        rowHi.deallocate()
     }
 
     private func clip(_ x0: Double, _ y0: Double, _ x1: Double, _ y1: Double) -> (Int, Int, Int, Int)? {
@@ -319,10 +635,14 @@ final class CoverageLayer {
         let ix1 = min(width - 1, Int(min(x1, Double(width)).rounded(.up)))
         let iy1 = min(height - 1, Int(min(y1, Double(height)).rounded(.up)))
         guard ix0 <= ix1, iy0 <= iy1 else { return nil }
-        minX = min(minX, ix0)
         minY = min(minY, iy0)
-        maxX = max(maxX, ix1)
         maxY = max(maxY, iy1)
+        var y = iy0
+        while y <= iy1 {
+            if ix0 < rowLo[y] { rowLo[y] = ix0 }
+            if ix1 > rowHi[y] { rowHi[y] = ix1 }
+            y += 1
+        }
         return (ix0, iy0, ix1, iy1)
     }
 
@@ -345,12 +665,25 @@ final class CoverageLayer {
         let w = width
         let c = cov
         let s = shade
+        // Coverage is 0 wherever the distance to the segment is at least `outer` (r + soft never exceeds it), so each
+        // row only visits the columns inside the capsule of radius `outer` (plus a pixel).
+        let outer = max(ra, rb) + max(softA, softB)
+        let bounded = min(softA, softB) > 0 && outer.isFinite
         var y = y0 - 1
         while y < y1 {
             y += 1
             let py = Double(y) + 0.5 - ay
-            var x = x0 - 1
-            while x < x1 {
+            var first = x0
+            var last = x1
+            if bounded {
+                guard let (lo, hi) = Self.capsuleRow(py: py, dx: dx, dy: dy, segment: inv > 0, radius: outer) else {
+                    continue
+                }
+                first = max(x0, Int((ax + lo - 0.5).rounded(.down)) - 1)
+                last = min(x1, Int((ax + hi - 0.5).rounded(.up)) + 1)
+            }
+            var x = first - 1
+            while x < last {
                 x += 1
                 let px = Double(x) + 0.5 - ax
                 var t = (px * dx + py * dy) * inv
@@ -372,6 +705,56 @@ final class CoverageLayer {
                 }
             }
         }
+    }
+
+    /// The `px` interval (relative to the segment start) of row `py` within `radius` of the segment from the origin to
+    /// (`dx`, `dy`) (of the origin alone when not `segment`): the hull of the two end disks and the band between them.
+    static func capsuleRow(py: Double, dx: Double, dy: Double, segment: Bool, radius: Double) -> (Double, Double)? {
+        var lo = Double.infinity
+        var hi = -Double.infinity
+        let r2 = radius * radius
+        let ha = r2 - py * py
+        if ha > 0 {
+            let e = ha.squareRoot()
+            lo = -e
+            hi = e
+        }
+        guard segment else { return lo <= hi ? (lo, hi) : nil }
+        let qy = py - dy
+        let hb = r2 - qy * qy
+        if hb > 0 {
+            let e = hb.squareRoot()
+            lo = min(lo, dx - e)
+            hi = max(hi, dx + e)
+        }
+        // Band: |px·dy − py·dx| < radius·len and 0 ≤ px·dx + py·dy ≤ len².
+        let len2 = dx * dx + dy * dy
+        let reach = radius * len2.squareRoot()
+        var bandLo = -Double.infinity
+        var bandHi = Double.infinity
+        let cross = py * dx
+        if abs(dy) > 1e-12 {
+            let u = (cross - reach) / dy
+            let v = (cross + reach) / dy
+            bandLo = min(u, v)
+            bandHi = max(u, v)
+        } else if abs(cross) >= reach {
+            bandLo = .infinity
+        }
+        let along = py * dy
+        if abs(dx) > 1e-12 {
+            let u = -along / dx
+            let v = (len2 - along) / dx
+            bandLo = max(bandLo, min(u, v))
+            bandHi = min(bandHi, max(u, v))
+        } else if along < 0 || along > len2 {
+            bandLo = .infinity
+        }
+        if bandLo <= bandHi {
+            lo = min(lo, bandLo)
+            hi = max(hi, bandHi)
+        }
+        return lo <= hi ? (lo, hi) : nil
     }
 
     /// Convex polygon (any winding) with an anti-aliased edge of half-width `soft`.
@@ -410,8 +793,29 @@ final class CoverageLayer {
             while y < y1 {
                 y += 1
                 let py = Double(y) + 0.5
-                var x = x0 - 1
-                while x < x1 {
+                // Coverage needs every edge distance below `soft`: n.x·px < soft − n.y·py − c bounds px per edge.
+                var lo = -Double.infinity
+                var hi = Double.infinity
+                if soft > 0 {
+                    var k = 0
+                    while k < edgeCount {
+                        let e = eb[k]
+                        k += 1
+                        let bound = soft - e.ny * py - e.c
+                        if e.nx > 1e-9 {
+                            hi = min(hi, bound / e.nx)
+                        } else if e.nx < -1e-9 {
+                            lo = max(lo, bound / e.nx)
+                        } else if bound < -1e-6 {
+                            hi = -Double.infinity
+                        }
+                    }
+                }
+                guard lo <= hi else { continue }
+                let first = lo.isFinite ? max(x0, Int((lo - 0.5).rounded(.down)) - 1) : x0
+                let last = hi.isFinite ? min(x1, Int((hi - 0.5).rounded(.up)) + 1) : x1
+                var x = first - 1
+                while x < last {
                     x += 1
                     let px = Double(x) + 0.5
                     var sd = -Double.infinity
@@ -465,13 +869,15 @@ final class CoverageLayer {
 
     /// Alpha-blends `color` (times shade, when present) over the canvas by coverage.
     func blend(into canvas: FloatCanvas, color: (Float, Float, Float), alpha: Float) {
-        guard maxX >= minX, maxY >= minY else { return }
+        guard maxY >= minY else { return }
         let rgb = canvas.rgb
         var y = minY - 1
         while y < maxY {
             y += 1
-            var x = minX - 1
-            while x < maxX {
+            guard rowLo[y] <= rowHi[y] else { continue }
+            canvas.markDirty(row: y, rowLo[y], rowHi[y])
+            var x = rowLo[y] - 1
+            while x < rowHi[y] {
                 x += 1
                 let i = y * width + x
                 let a = cov[i] * alpha
@@ -487,13 +893,15 @@ final class CoverageLayer {
 
     /// Multiplies the canvas by `1 - strength * coverage`.
     func darken(_ canvas: FloatCanvas, strength: Float) {
-        guard maxX >= minX, maxY >= minY else { return }
+        guard maxY >= minY else { return }
         let rgb = canvas.rgb
         var y = minY - 1
         while y < maxY {
             y += 1
-            var x = minX - 1
-            while x < maxX {
+            guard rowLo[y] <= rowHi[y] else { continue }
+            canvas.markDirty(row: y, rowLo[y], rowHi[y])
+            var x = rowLo[y] - 1
+            while x < rowHi[y] {
                 x += 1
                 let i = y * width + x
                 let v = cov[i]
@@ -509,17 +917,19 @@ final class CoverageLayer {
 
     /// Resets the drawn region to zero coverage.
     func clear() {
-        guard maxX >= minX, maxY >= minY else { return }
+        guard maxY >= minY else { return }
         var y = minY - 1
         while y < maxY {
             y += 1
-            let row = y * width
-            (cov + row + minX).update(repeating: 0, count: maxX - minX + 1)
-            shade.map { ($0 + row + minX).update(repeating: 0, count: maxX - minX + 1) }
+            guard rowLo[y] <= rowHi[y] else { continue }
+            let start = y * width + rowLo[y]
+            let bytes = (rowHi[y] - rowLo[y] + 1) * MemoryLayout<Float>.stride
+            memset(cov + start, 0, bytes)
+            if let shade { memset(shade + start, 0, bytes) }
+            rowLo[y] = .max
+            rowHi[y] = -1
         }
-        minX = .max
         minY = .max
-        maxX = -1
         maxY = -1
     }
 }
@@ -627,6 +1037,7 @@ enum PenPainter {
         let x1 = min(canvas.width - 1, Int((max(g.tip.x, g.end.x, start.tip.x, start.end.x) + reach).rounded(.up)))
         let y1 = min(canvas.height - 1, Int((max(g.tip.y, g.end.y, start.tip.y, start.end.y) + reach).rounded(.up)))
         guard x0 <= x1, y0 <= y1 else { return }
+        canvas.markDirty(x0, y0, x1, y1)
         let rowLen = (x1 - x0 + 1) * 3
         let rows = y1 - y0 + 1
         let base = UnsafeMutablePointer<Float>.allocate(capacity: rowLen * rows)
@@ -635,11 +1046,12 @@ enum PenPainter {
             base.deallocate()
             acc.deallocate()
         }
-        acc.initialize(repeating: 0, count: rowLen * rows)
+        let rowBytes = rowLen * MemoryLayout<Float>.stride
+        memset(acc, 0, rowBytes * rows)
         let rgb = canvas.rgb
         var r = 0
         while r < rows {
-            (base + r * rowLen).update(from: rgb + ((y0 + r) * canvas.width + x0) * 3, count: rowLen)
+            memcpy(base + r * rowLen, rgb + ((y0 + r) * canvas.width + x0) * 3, rowBytes)
             r += 1
         }
         var step = 0
@@ -657,7 +1069,7 @@ enum PenPainter {
                     a[i] += row[i]
                     i += 1
                 }
-                row.update(from: base + r * rowLen, count: rowLen)
+                memcpy(row, base + r * rowLen, rowBytes)
                 r += 1
             }
             step += 1
@@ -686,6 +1098,7 @@ enum PenPainter {
         let x1 = min(w - 1, Int((max(g.tip.x, g.end.x) + reach).rounded(.up)))
         let y1 = min(h - 1, Int((max(g.tip.y, g.end.y) + reach).rounded(.up)))
         guard x0 <= x1, y0 <= y1 else { return }
+        canvas.markDirty(x0, y0, x1, y1)
         let ax = g.axis.x
         let ay = g.axis.y
         let len = g.length
@@ -752,20 +1165,195 @@ enum PenPainter {
 
 // MARK: - Desk
 
+/// Float RGB buffer owned by the desk cache (immutable once stored).
+final class FloatBuffer: @unchecked Sendable {
+    let pointer: UnsafeMutablePointer<Float>
+    let count: Int
+
+    init(copying source: UnsafePointer<Float>, count: Int) {
+        self.count = count
+        pointer = .allocate(capacity: count)
+        memcpy(pointer, source, count * MemoryLayout<Float>.stride)
+    }
+
+    deinit { pointer.deallocate() }
+}
+
+/// Painted desks, and each one's blurred version per blur sigma, keyed by texture, frame size and (for the textures
+/// that slide) page offset. A scripted scenario renders the same desk every frame, so the desk is painted once and the
+/// blur only recomputes what was drawn over it. A desk, and a blurred version for a given sigma, is stored on its
+/// second request (one-off desks and blurs, like the per-scene random wood and blur of the pen-tip sweeps, are never
+/// copied); least recently used desks are evicted. Entries are
+/// immutable except `blurred`, which is guarded by the cache lock; cached and freshly painted desks are the same
+/// pixels, so caching never changes a rendered frame.
+final class DeskCache: @unchecked Sendable {
+    static let shared = DeskCache()
+    /// Desks kept (each about 8 MB at 960×720, plus 8 MB per blurred version).
+    static let capacity = 16
+    /// Desk keys remembered for the second-request rule.
+    static let seenCapacity = 512
+
+    struct Key: Hashable {
+        var kind: UInt8
+        var a: UInt64 = 0
+        var b: UInt64 = 0
+        var width: Int
+        var height: Int
+        var offsetX: UInt64 = 0
+        var offsetY: UInt64 = 0
+
+        /// A painter-internal layer (kinds 6+) that depends on the frame size only.
+        init(base kind: UInt8, width: Int, height: Int) {
+            self.kind = kind
+            self.width = width
+            self.height = height
+        }
+
+        init(_ texture: DeskTexture, offset: Vec2, width: Int, height: Int) {
+            self.width = width
+            self.height = height
+            var slides = false
+            switch texture {
+            case .plain(let gray):
+                kind = 0
+                a = UInt64(gray)
+            case .paper:
+                kind = 1
+            case .ruledPaper(let spacing):
+                kind = 2
+                a = spacing.bitPattern
+                slides = true
+            case .wood(let seed):
+                kind = 3
+                a = seed
+            case .linedPaper(let seed, let marginX):
+                kind = marginX == nil ? 4 : 5
+                a = seed
+                b = marginX?.bitPattern ?? 0
+                slides = true
+            }
+            if slides {
+                offsetX = offset.x.bitPattern
+                offsetY = offset.y.bitPattern
+            }
+        }
+    }
+
+    final class Entry: @unchecked Sendable {
+        let key: Key
+        let desk: FloatBuffer
+        /// Blurred desk by sigma bit pattern, oldest first (guarded by the cache lock).
+        var blurred: [(sigma: UInt64, buffer: FloatBuffer)] = []
+        /// Sigmas requested once (a blurred desk is stored on the second request, like a desk).
+        var requested: Set<UInt64> = []
+
+        init(key: Key, desk: FloatBuffer) {
+            self.key = key
+            self.desk = desk
+        }
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: Entry] = [:]
+    private var order: [Key] = []
+    private var seen: Set<Key> = []
+    private var seenOrder: [Key] = []
+
+    /// Paints `texture` into a fresh `canvas` (copied from the cache when stored). Returns the cached desk the canvas
+    /// now equals except on its dirty spans (the desk itself, or the page under sliding rules), or nil.
+    func paint(_ texture: DeskTexture, offset: Vec2, into canvas: FloatCanvas) -> Entry? {
+        let key = Key(texture, offset: offset, width: canvas.width, height: canvas.height)
+        return paint(key, into: canvas) { DeskPainter.paint(texture, offset: offset, into: $0) }
+    }
+
+    /// Fills a fresh `canvas` with the layer `key`. When it is not cached, `painter` paints it and returns the cached
+    /// layer it painted over (marking the canvas dirty wherever it differs from it), or nil.
+    func paint(_ key: Key, into canvas: FloatCanvas, painter: (FloatCanvas) -> Entry?) -> Entry? {
+        let count = canvas.width * canvas.height * 3
+        lock.lock()
+        if let entry = entries[key] {
+            if let i = order.firstIndex(of: key) {
+                order.remove(at: i)
+                order.append(key)
+            }
+            lock.unlock()
+            memcpy(canvas.rgb, entry.desk.pointer, count * MemoryLayout<Float>.stride)
+            return entry
+        }
+        let store = seen.contains(key)
+        if !store {
+            seen.insert(key)
+            seenOrder.append(key)
+            if seenOrder.count > Self.seenCapacity { seen.remove(seenOrder.removeFirst()) }
+        }
+        lock.unlock()
+        let base = painter(canvas)
+        guard store else { return base }
+        let entry = Entry(key: key, desk: FloatBuffer(copying: canvas.rgb, count: count))
+        canvas.clearDirty()
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = entries[key] { return existing }
+        entries[key] = entry
+        order.append(key)
+        if order.count > Self.capacity { entries[order.removeFirst()] = nil }
+        return entry
+    }
+
+    /// Blurred versions kept per desk.
+    static let sigmasPerDesk = 3
+
+    /// `entry`'s desk blurred like a frame (`FloatCanvas.gaussianBlur(sigma:)`); nil the first time `sigma` is
+    /// requested (scenes with a one-off blur blur the whole frame instead of blurring the desk as well).
+    func blurred(_ entry: Entry, sigma: Double) -> FloatBuffer? {
+        let k = sigma.bitPattern
+        lock.lock()
+        if let b = entry.blurred.first(where: { $0.sigma == k }) {
+            lock.unlock()
+            return b.buffer
+        }
+        guard entry.requested.contains(k) else {
+            entry.requested.insert(k)
+            lock.unlock()
+            return nil
+        }
+        lock.unlock()
+        let canvas = FloatCanvas(width: entry.key.width, height: entry.key.height)
+        memcpy(canvas.rgb, entry.desk.pointer, entry.desk.count * MemoryLayout<Float>.stride)
+        canvas.gaussianBlur(sigma: sigma)
+        let b = FloatBuffer(copying: canvas.rgb, count: entry.desk.count)
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = entry.blurred.first(where: { $0.sigma == k }) { return existing.buffer }
+        entry.blurred.append((k, b))
+        if entry.blurred.count > Self.sigmasPerDesk { entry.blurred.removeFirst() }
+        return b
+    }
+}
+
 enum DeskPainter {
-    static func paint(_ texture: DeskTexture, offset: Vec2 = .zero, into canvas: FloatCanvas) {
+    /// Paints `texture` into a fresh `canvas`; returns the cached page the sliding textures paint their rules over
+    /// (the canvas is marked dirty where the rules differ from it), nil for the others.
+    @discardableResult
+    static func paint(_ texture: DeskTexture, offset: Vec2 = .zero, into canvas: FloatCanvas) -> DeskCache.Entry? {
         switch texture {
         case .plain(let gray):
-            canvas.rgb.update(repeating: Float(gray), count: canvas.width * canvas.height * 3)
+            var value = Float(gray)
+            memset_pattern4(canvas.rgb, &value, canvas.width * canvas.height * 3 * MemoryLayout<Float>.stride)
+            return nil
         case .paper:
             paintPaper(canvas)
+            return nil
         case .ruledPaper(let spacing):
-            paintPaper(canvas)
+            // The page under the rules does not slide: reuse it.
+            let page = DeskCache.shared.paint(.paper, offset: .zero, into: canvas)
             paintRules(canvas, spacing: spacing, offset: offset)
+            return page
         case .wood(let seed):
             paintWood(canvas, seed: seed)
+            return nil
         case .linedPaper(let seed, let marginX):
-            paintLinedPaper(canvas, seed: seed, marginX: marginX, offset: offset)
+            return paintLinedPaper(canvas, seed: seed, marginX: marginX, offset: offset)
         }
     }
 
@@ -800,12 +1388,23 @@ enum DeskPainter {
         let rgb = canvas.rgb
         let step = max(spacing, 4)
         let marginX = 90 + offset.x
-        for y in 0..<h {
+        // Away from a rule only the margin columns change (every other factor is exactly 1).
+        var marginFirst = 0
+        var marginLast = w - 1
+        if marginX.isFinite && abs(marginX) < 1e9 {
+            marginFirst = max(0, Int((marginX - 2).rounded(.down)))
+            marginLast = min(w - 1, Int((marginX + 1).rounded(.up)))
+        }
+        var y = 0
+        while y < h {
             let py = Double(y) + 0.5 - offset.y
             let k = (py / step).rounded()
             let ruleDistance = abs(py - k * step)
             let rule = Float(max(0, 1 - max(ruleDistance - 0.25, 0) / 1))
-            for x in 0..<w {
+            var x = rule > 0 ? 0 : marginFirst
+            let last = rule > 0 ? w - 1 : marginLast
+            canvas.markDirty(row: y, x, last)
+            while x <= last {
                 let marginDistance = abs(Double(x) + 0.5 - marginX)
                 let margin = Float(max(0, 1 - max(marginDistance - 0.25, 0) / 1))
                 let j = (y * w + x) * 3
@@ -813,14 +1412,29 @@ enum DeskPainter {
                 rgb[j] *= ruleShade * (1 - 0.05 * margin)
                 rgb[j + 1] *= ruleShade * (1 - 0.3 * margin)
                 rgb[j + 2] *= (1 - 0.06 * rule) * (1 - 0.3 * margin)
+                x += 1
             }
+            y += 1
         }
     }
 
     /// Lined notebook paper: pinkish-gray base with a soft vignette, faint gray-blue ruled lines (~3.6 px, 7 % darker)
     /// every 24–27 px tilted by up to ±2°, and a red margin line (at `marginX`, else 140–200 px from the left edge).
     /// Rules and margin are shifted by `offset` (the page sliding).
-    private static func paintLinedPaper(_ canvas: FloatCanvas, seed: UInt64, marginX: Double?, offset: Vec2) {
+    /// Rules and margin of `paintLinedPaper` (the per-seed layout, shifted by the page offset).
+    private struct LinedLayout {
+        var pitch: Double
+        var phase: Double
+        var margin: Double
+        var slope: Double
+        var offset: Vec2
+        var cx: Double
+        var cy: Double
+    }
+
+    private static func paintLinedPaper(_ canvas: FloatCanvas, seed: UInt64, marginX: Double?, offset: Vec2)
+        -> DeskCache.Entry?
+    {
         var rng = SeededRandom(seed: SeededRandom.mix(seed &+ 0x51A3))
         let pitch = 24 + rng.nextUnit() * 3
         let tilt = (rng.nextUnit() * 2 - 1) * 2 * Double.pi / 180
@@ -829,42 +1443,114 @@ enum DeskPainter {
         let margin = (marginX ?? defaultMargin) + offset.x
         let w = canvas.width
         let h = canvas.height
-        let cx = Double(w) / 2
-        let cy = Double(h) / 2
-        let slope = tan(tilt)
-        let rgb = canvas.rgb
-        for y in 0..<h {
-            let ny = (Double(y) + 0.5 - cy) / cy
-            for x in 0..<w {
-                let px = Double(x) + 0.5
-                let nx = (px - cx) / cx
-                let f = Float(1 - 0.08 * (nx * nx + ny * ny))
-                var r: Float = 212 * f
-                var g: Float = 202 * f
-                var b: Float = 205 * f
-                // Distance to the nearest ruled line (lines run along x, tilted).
-                let v = Double(y) + 0.5 - offset.y - slope * (px - offset.x - cx) - phase
+        let layout = LinedLayout(
+            pitch: pitch, phase: phase, margin: margin, slope: tan(tilt), offset: offset, cx: Double(w) / 2,
+            cy: Double(h) / 2)
+        guard offset.x.isFinite, offset.y.isFinite, margin.isFinite, abs(margin) < 1e9 else {
+            var y = 0
+            while y < h {
+                paintLinedSpan(canvas, y: y, x0: 0, x1: w - 1, layout)
+                y += 1
+            }
+            return nil
+        }
+        // The vignetted page (the same for every seed and offset), then only the 16-px chunks a ruled line or the
+        // margin can reach: elsewhere a pixel is exactly the page (line and margin weights are 0).
+        let page = DeskCache.shared.paint(DeskCache.Key(base: 6, width: w, height: h), into: canvas) {
+            paintLinedBase($0)
+            return nil
+        }
+        let chunk = 16
+        // Within a chunk the line coordinate moves by at most |slope| per pixel from the chunk center (≤ 8 px away).
+        let reach = abs(layout.slope) * Double(chunk) + 1e-6
+        var y = 0
+        while y < h {
+            var xa = 0
+            while xa < w {
+                let xb = min(xa + chunk - 1, w - 1)
+                let center = (Double(xa) + Double(xb)) / 2 + 0.5
+                let v = Double(y) + 0.5 - offset.y - layout.slope * (center - offset.x - layout.cx) - phase
                 var d = v.truncatingRemainder(dividingBy: pitch)
                 if d < 0 { d += pitch }
                 d = min(d, pitch - d)
-                let line = Float(max(0, min(1, 1.8 - d)))
-                if line > 0 {
-                    let k = 1 - 0.07 * line
-                    r *= k * 0.97
-                    g *= k
-                    b *= k * 1.02
-                }
-                let m = Float(max(0, min(1, 1.3 - abs(px - margin))))
-                if m > 0 {
-                    r += (200 * f - r) * m
-                    g += (120 * f - g) * m
-                    b += (125 * f - b) * m
-                }
-                let j = (y * w + x) * 3
-                rgb[j] = r
-                rgb[j + 1] = g
-                rgb[j + 2] = b
+                let nearLine = d - reach < 1.8 + 1e-6
+                let nearMargin = margin > Double(xa) - 3 && margin < Double(xb) + 4
+                if nearLine || nearMargin { paintLinedSpan(canvas, y: y, x0: xa, x1: xb, layout) }
+                xa += chunk
             }
+            y += 1
+        }
+        return page
+    }
+
+    /// The lined page without rules or margin.
+    private static func paintLinedBase(_ canvas: FloatCanvas) {
+        let w = canvas.width
+        let h = canvas.height
+        let cx = Double(w) / 2
+        let cy = Double(h) / 2
+        let rgb = canvas.rgb
+        var y = 0
+        while y < h {
+            let ny = (Double(y) + 0.5 - cy) / cy
+            var x = 0
+            while x < w {
+                let px = Double(x) + 0.5
+                let nx = (px - cx) / cx
+                let f = Float(1 - 0.08 * (nx * nx + ny * ny))
+                let j = (y * w + x) * 3
+                rgb[j] = 212 * f
+                rgb[j + 1] = 202 * f
+                rgb[j + 2] = 205 * f
+                x += 1
+            }
+            y += 1
+        }
+    }
+
+    /// Lined-paper pixels `x0...x1` of row `y`, rules and margin included.
+    private static func paintLinedSpan(_ canvas: FloatCanvas, y: Int, x0: Int, x1: Int, _ layout: LinedLayout) {
+        let w = canvas.width
+        let rgb = canvas.rgb
+        let cx = layout.cx
+        let offset = layout.offset
+        let slope = layout.slope
+        let pitch = layout.pitch
+        let phase = layout.phase
+        let margin = layout.margin
+        let ny = (Double(y) + 0.5 - layout.cy) / layout.cy
+        canvas.markDirty(row: y, x0, x1)
+        var x = x0
+        while x <= x1 {
+            let px = Double(x) + 0.5
+            let nx = (px - cx) / cx
+            let f = Float(1 - 0.08 * (nx * nx + ny * ny))
+            var r: Float = 212 * f
+            var g: Float = 202 * f
+            var b: Float = 205 * f
+            // Distance to the nearest ruled line (lines run along x, tilted).
+            let v = Double(y) + 0.5 - offset.y - slope * (px - offset.x - cx) - phase
+            var d = v.truncatingRemainder(dividingBy: pitch)
+            if d < 0 { d += pitch }
+            d = min(d, pitch - d)
+            let line = Float(max(0, min(1, 1.8 - d)))
+            if line > 0 {
+                let k = 1 - 0.07 * line
+                r *= k * 0.97
+                g *= k
+                b *= k * 1.02
+            }
+            let m = Float(max(0, min(1, 1.3 - abs(px - margin))))
+            if m > 0 {
+                r += (200 * f - r) * m
+                g += (120 * f - g) * m
+                b += (125 * f - b) * m
+            }
+            let j = (y * w + x) * 3
+            rgb[j] = r
+            rgb[j + 1] = g
+            rgb[j + 2] = b
+            x += 1
         }
     }
 
