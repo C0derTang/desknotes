@@ -491,15 +491,17 @@ enum ContactHarness {
         var drift = ContactHarness.Condition(shadowStrength: 0.4)
         drift.ambientRamp = true
         #if DEBUG
+            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 8 : 2))
             // Seed 7 (crossing ink): a stroke written over old ink whose trail reads clean, then ink uncovered at the lift.
-            let seeds: [UInt64] = Self.reportsEnabled ? Array(Self.seeds.prefix(8)) : [1, 2, 7]
+            let crossingSeeds: [UInt64] = Self.reportsEnabled ? seeds : [1, 2, 7]
         #else
             let seeds = Array(Self.seeds.prefix(8))
+            let crossingSeeds = seeds
         #endif
         let d = Self.evaluate(drift, seeds: seeds, tag: "ambientRamp0.4")
         var crossing = ContactHarness.Condition(shadowStrength: 0.4)
         crossing.layout = .crossingInk
-        let c = Self.evaluate(crossing, seeds: seeds, tag: "crossingInk0.4")
+        let c = Self.evaluate(crossing, seeds: crossingSeeds, tag: "crossingInk0.4")
         let driftF1: Double = d.f1
         let crossingSegments: Double = c.segmentAccuracy
         #expect(driftF1 >= 0.88)
@@ -514,7 +516,7 @@ enum ContactHarness {
         var condition = ContactHarness.Condition(shadowStrength: 0.4)
         condition.realPaper = true
         #if DEBUG
-            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 3))
+            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 2))
         #else
             let seeds = Self.seeds
         #endif
@@ -532,7 +534,12 @@ enum ContactHarness {
     @Test func inkOnsetSeesWritingButNotSlidingRules() {
         var condition = ContactHarness.Condition(shadowStrength: 0.4)
         condition.realPaper = true
-        let results = ContactHarness.runAll([1, 2, 3], condition: condition)
+        #if DEBUG
+            let seeds: [UInt64] = Self.reportsEnabled ? [1, 2, 3] : [1]
+        #else
+            let seeds: [UInt64] = [1, 2, 3]
+        #endif
+        let results = ContactHarness.runAll(seeds, condition: condition)
         var writing: [Double] = []
         var hovering: [Double] = []
         for r in results {
@@ -557,7 +564,7 @@ enum ContactHarness {
         var muted = trusted
         muted.initialShadowAgreement = 0.2
         #if DEBUG
-            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 3))
+            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 1))
         #else
             let seeds = Self.seeds
         #endif

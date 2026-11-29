@@ -143,29 +143,31 @@ struct InkOnsetSignal: Sendable {
         let y0 = max(cy - r, rect.y0)
         let y1 = min(cy + r, rect.y1 - 1)
         var observed = 0
-        if x0 <= x1, y0 <= y1 {
+        if x0 <= x1, y0 <= y1, mask.rect == rect {
+            // Plain and covered pixels (the vast majority) are classified from the mask bits directly; only line
+            // pixels go through `judge`.
+            let rw = rect.width
             for y in y0...y1 {
                 let dy = Double(y) + 0.5 - tip.y
+                let maskRow = (y - rect.y0) * rw - rect.x0
                 for x in x0...x1 {
                     let dx = Double(x) + 0.5 - tip.x
                     let d2 = dx * dx + dy * dy
                     guard d2 <= outer2, d2 >= inner2 else { continue }
+                    let bits = mask.bits[maskRow + x]
+                    guard bits & RegionMask.body == 0 else { continue }
+                    observed += 1
                     let i = y * width + x
-                    let look = judge(x: x, y: y, roi: roi, background: background, mask: mask, frame: frame)
-                    switch look {
-                    case .covered: continue
-                    case .plain:
+                    guard bits & RegionMask.inkCore != 0 else {
                         // Plain desk again (the page moved, or the ink is gone): a later line here is new ink again.
                         cleanStamp[i] = now
                         counted[i] = false
-                    case .oldLine: break
-                    case .newInk:
-                        if !counted[i], now - cleanStamp[i] <= Self.maxHiddenFrames, pending.count < Self.maxPending {
-                            pending.append(Int32(i))
-                        }
-                    case .unjudgeable: break
+                        continue
                     }
-                    observed += 1
+                    guard !counted[i], now - cleanStamp[i] <= Self.maxHiddenFrames, pending.count < Self.maxPending,
+                        judge(x: x, y: y, roi: roi, background: background, mask: mask, frame: frame) == .newInk
+                    else { continue }
+                    pending.append(Int32(i))
                 }
             }
         }
