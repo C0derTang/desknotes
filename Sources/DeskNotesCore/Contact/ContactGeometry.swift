@@ -169,24 +169,28 @@ struct RegionMask: Sendable {
         let keep = 1 - contrast
         roi.values.withUnsafeBufferPointer { v in
             bits.withUnsafeMutableBufferPointer { out in
+                // Straight-line per pixel (every neighbour loaded, the tests combined as bit masks, wrapping index
+                // arithmetic on indices that stay inside the ROI) so the loops vectorize; the same pixels are marked.
+                @inline(__always) func below(_ c: Float, _ a: Float) -> UInt8 { c < a ? 1 : 0 }
+                let kw = k &* w
                 for y in k..<(h - k) {
+                    let row = y &* w
                     for x in k..<(w - k) {
-                        let i = y * w + x
+                        let i = row &+ x
                         let c = v[i] / keep
-                        if (c < v[i - k] && c < v[i + k]) || (c < v[i - k * w] && c < v[i + k * w])
-                            || (c < v[i - k * w - k] && c < v[i + k * w + k])
-                            || (c < v[i - k * w + k] && c < v[i + k * w - k])
-                        {
-                            out[i] |= Self.ink
-                        }
+                        let horizontal = below(c, v[i &- k]) & below(c, v[i &+ k])
+                        let vertical = below(c, v[i &- kw]) & below(c, v[i &+ kw])
+                        let diagonal = below(c, v[i &- kw &- k]) & below(c, v[i &+ kw &+ k])
+                        let antiDiagonal = below(c, v[i &- kw &+ k]) & below(c, v[i &+ kw &- k])
+                        out[i] |= (horizontal | vertical | diagonal | antiDiagonal) &* Self.ink
                     }
                 }
                 // Grow by one pixel: the blurred edges of a line are dark too but fail the both-sides test.
                 for y in 1..<(h - 1) {
+                    let row = y &* w
                     for x in 1..<(w - 1) {
-                        let i = y * w + x
-                        guard out[i] & Self.ink != 0, out[i] & Self.inkCore == 0 else { continue }
-                        out[i] |= Self.inkCore
+                        let i = row &+ x
+                        out[i] |= out[i] & Self.ink != 0 ? Self.inkCore : 0
                     }
                 }
                 for y in 1..<(h - 1) {
@@ -250,16 +254,19 @@ struct SmoothedROI: Sendable {
         let iw = luma.width
         let ih = luma.height
         guard count > 0 else { return }
+        // Wrapping index arithmetic (every index lies inside the image / the ROI buffers) so the loops vectorize.
+        let x0 = rect.x0
         luma.pixels.withUnsafeBufferPointer { src in
             rowSums.withUnsafeMutableBufferPointer { rs in
                 for r in 0..<rows {
-                    let y = min(max(rect.y0 + r - 1, 0), ih - 1)
-                    let row = y * iw
+                    let y = min(max(rect.y0 &+ r &- 1, 0), ih &- 1)
+                    let row = y &* iw
+                    let out = r &* w
                     for i in 0..<w {
-                        let x = rect.x0 + i
-                        let xl = max(x - 1, 0)
-                        let xr = min(x + 1, iw - 1)
-                        rs[r * w + i] = Float(src[row + xl]) + Float(src[row + x]) + Float(src[row + xr])
+                        let x = x0 &+ i
+                        let xl = max(x &- 1, 0)
+                        let xr = min(x &+ 1, iw &- 1)
+                        rs[out &+ i] = Float(src[row &+ xl]) + Float(src[row &+ x]) + Float(src[row &+ xr])
                     }
                 }
             }
@@ -268,8 +275,11 @@ struct SmoothedROI: Sendable {
             values.withUnsafeMutableBufferPointer { out in
                 let ninth: Float = 1.0 / 9.0
                 for r in 0..<h {
+                    let a = r &* w
+                    let b = a &+ w
+                    let c = b &+ w
                     for i in 0..<w {
-                        out[r * w + i] = (rs[r * w + i] + rs[(r + 1) * w + i] + rs[(r + 2) * w + i]) * ninth
+                        out[a &+ i] = (rs[a &+ i] + rs[b &+ i] + rs[c &+ i]) * ninth
                     }
                 }
             }

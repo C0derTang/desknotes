@@ -74,17 +74,23 @@ struct BackgroundModel: Sendable {
             mask.bits.withUnsafeBufferPointer { bits in
                 stamps.withUnsafeMutableBufferPointer { st in
                     values.withUnsafeMutableBufferPointer { dst in
+                        // Straight-line per pixel (a blocked pixel keeps its value and stamp), with wrapping index
+                        // arithmetic on indices inside the ROI and the image, so the loop vectorizes.
                         for ly in 0..<rect.height {
-                            let row = (rect.y0 + ly) * fullWidth + rect.x0
+                            let row = (rect.y0 &+ ly) &* fullWidth &+ rect.x0
+                            let local = ly &* rw
                             for lx in 0..<rw {
-                                let li = ly * rw + lx
-                                if bits[li] & blockingBits != 0 { continue }
+                                let li = local &+ lx
+                                let gi = row &+ lx
+                                let blocked = bits[li] & blockingBits != 0
                                 let s = src[li]
-                                let old = dst[row + lx]
+                                let old = dst[gi]
+                                let stamp = st[gi]
                                 // Unknown or stale: restart from the current value instead of blending.
-                                let restart = old < 0 || now - st[row + lx] > maxAge
-                                dst[row + lx] = restart ? s : old + (s - old) * rate
-                                st[row + lx] = now
+                                let restart = old < 0 || now &- stamp > maxAge
+                                let blended = restart ? s : old + (s - old) * rate
+                                dst[gi] = blocked ? old : blended
+                                st[gi] = blocked ? stamp : now
                             }
                         }
                     }
