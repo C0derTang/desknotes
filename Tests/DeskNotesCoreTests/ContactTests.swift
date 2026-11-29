@@ -624,9 +624,11 @@ enum ContactHarness {
         #endif
         let m = Self.evaluate(condition, seeds: seeds, tag: "overshoot16")
         let recall: Double = m.recall
-        // Release, 10 seeds: recall 0.75 (0.66 judging ink around the estimate), no missed stroke (was 1). The two
+        // Release, 10 seeds: recall 0.68 (0.62 judging ink around the estimate), no missed stroke (1 without the probe).
+        // Rejected tips that are not judged on ink break a streak toward going down (two decisive frames must be
+        // adjacent), which costs recall here but keeps rejected frames from bridging a touch-down in the air. The two
         // false segments are 3-frame re-triggers just after a lift, as many as without the probe at the body start.
-        #expect(recall >= 0.72)
+        #expect(recall >= 0.65)
         #expect(m.missedStrokes == 0)
         #expect(m.falseSegments <= 2)
     }

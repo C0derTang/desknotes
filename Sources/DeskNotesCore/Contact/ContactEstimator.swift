@@ -76,7 +76,8 @@ public struct ContactEstimator: ContactEstimating {
     ]
 
     /// Keys present in `ContactEstimate.signals` on every frame with a usable tip (without a tip: `tipConfidence` = -1,
-    /// `statePrior` and `tipRejected` only; a rejected tip adds the ink-onset keys and `shadowAgreement`, and, when judged on
+    /// `statePrior` and `tipRejected` only; a rejected tip adds the ink-onset keys, `shadowAgreement` and
+    /// `tipAxialShift` (px from the estimate back to where the pen body begins, 0 if not found), and, when judged on
     /// ink, `logit` and `refractory`).
     ///
     /// Weighted features in [-1, 1] (positive = touching; `statePrior` is 0/1): `inkOnset`, `shadowGap`,
@@ -252,10 +253,12 @@ public struct ContactEstimator: ContactEstimating {
         let along = PenLineRefiner.refineAlongAxis(pen, image: frame.image)
         if along.implausible {
             // The pen body begins well behind the estimate (it overshot the nib onto the shadow or the desk ahead):
-            // fresh ink is looked for where the body begins, i.e. around the nib, not around the estimate.
+            // fresh ink is looked for where the body begins, i.e. around the nib, not around the estimate. The shift is
+            // applied along the estimate's own axis: the line refinement around a tip that is off the pen is not
+            // trusted (moving the probe across onto the refined line splits real strokes on the recording).
             var probe = initial
             if along.shift > 0 { probe.tip = initial.tip + axis * along.shift }
-            return rejectedTip(frame, pen: probe, palm: palm, reason: 2)
+            return rejectedTip(frame, pen: probe, palm: palm, reason: 2, axialShift: along.shift)
         }
         pen = along.pen
         // A tip estimate that is not at the end of the pen body (it slid onto the shadow's tip or into the desk ahead)
@@ -397,7 +400,7 @@ public struct ContactEstimator: ContactEstimating {
     /// after all) is fused on its own with the state prior; otherwise — including a clean trail, which a jumping estimate
     /// fakes — the frame counts as a rejected tip (`missingTip`). The background model is not updated: the pen may lie elsewhere.
     private mutating func rejectedTip(
-        _ frame: FrameInput, pen: PenObservation, palm: Double, reason: Double
+        _ frame: FrameInput, pen: PenObservation, palm: Double, reason: Double, axialShift: Double = 0
     ) -> ContactEstimate {
         prepareROI(frame, pen: pen, palm: palm, compact: true)
         let reading = onset.update(
@@ -438,13 +441,14 @@ public struct ContactEstimator: ContactEstimating {
         estimate.signals["inkRecent"] = reading.recent
         estimate.signals["inkTravel"] = reading.travelSinceInk
         estimate.signals["inkObserved"] = Double(reading.observed)
+        estimate.signals["tipAxialShift"] = axialShift
         return estimate
     }
 
     /// A frame without a usable tip: neutral for an ongoing debounce streak, and `framesToUp` consecutive missing tips
-    /// release. Rejected tips (on something else than the pen) hold the state for `framesToUp` frames and then count
-    /// as missing, so a tip stuck on the shadow releases after `2 × framesToUp` frames instead of holding a stroke
-    /// open in the air.
+    /// release. Rejected tips (on something else than the pen) hold a down state for `framesToUp` frames and then
+    /// count as missing, so a tip stuck on the shadow releases after `2 × framesToUp` frames instead of holding a
+    /// stroke open in the air; while up they count as missing at once, breaking a streak toward going down.
     /// `reason` is reported as `tipRejected` for rejected tips.
     private mutating func missingTip(_ frame: FrameInput, rejected: Bool, reason: Double = 1) -> ContactEstimate {
         let p = parameters
@@ -453,8 +457,10 @@ public struct ContactEstimator: ContactEstimating {
         rejectedRun += 1
         let wasDown = hysteresis.isDown
         var down = hysteresis.isDown
-        // The first `framesToUp` rejections hold the state; after that they count as missing tips.
-        if !rejected || rejectedRun > max(p.framesToUp, 1) {
+        // While down, the first `framesToUp` rejections hold the state; after that they count as missing tips. While
+        // up they always do (a missing frame interrupts a streak toward going down): two decisive frames separated by
+        // rejected ones must not start a stroke.
+        if !rejected || rejectedRun > max(p.framesToUp, 1) || !hysteresis.isDown {
             down = hysteresis.update(
                 nil, down: p.downThreshold, up: p.upThreshold, framesToDown: p.framesToDown, framesToUp: p.framesToUp,
                 minDown: p.minDownFrames)
