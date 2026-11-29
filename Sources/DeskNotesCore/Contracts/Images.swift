@@ -69,11 +69,21 @@ public struct BGRAImage: Sendable, Equatable {
 
     /// Rec. 601 luma conversion.
     public func luma() -> LumaImage {
-        var out = [UInt8](repeating: 0, count: width * height)
-        pixels.withUnsafeBufferPointer { src in
-            for i in 0..<(width * height) {
-                let b = Int(src[i * 4]), g = Int(src[i * 4 + 1]), r = Int(src[i * 4 + 2])
-                out[i] = UInt8((r * 77 + g * 150 + b * 29) >> 8)
+        let count = width * height
+        var out = [UInt8](repeating: 0, count: count)
+        pixels.withUnsafeBufferPointer { srcBuffer in
+            out.withUnsafeMutableBufferPointer { dstBuffer in
+                guard let src = srcBuffer.baseAddress, let dst = dstBuffer.baseAddress else { return }
+                // Unchecked arithmetic is exact here: the weighted sum is at most 255 * 256.
+                var s = src
+                for i in 0..<count {
+                    let b = Int(s[0])
+                    let g = Int(s[1])
+                    let r = Int(s[2])
+                    let sum: Int = r &* 77 &+ g &* 150 &+ b &* 29
+                    dst[i] = UInt8(truncatingIfNeeded: sum &>> 8)
+                    s += 4
+                }
             }
         }
         return LumaImage(width: width, height: height, pixels: out)
