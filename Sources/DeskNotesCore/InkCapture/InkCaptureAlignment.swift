@@ -63,6 +63,7 @@ extension InkCapture {
     /// explains (1 − cost ratio).
     struct JumpCandidate {
         var frame: Int32
+        var time: Double
         var target: Vec2
         var gain: Float
     }
@@ -97,8 +98,15 @@ extension InkCapture {
     static let seedSpacing = 6.0
     static let candidateSpread: Float = 3
 
+    /// Frame counts (`jumpWindow`, `doubtWindow`, `calmFrames`) are frames at 30 fps: each counts as `referenceStep`
+    /// seconds of `FrameInput.timestamp`, so a slower camera waits as long (one frame's step is at most `maxFrameStep`).
+    static let referenceStep = 1.0 / 30
+    static let maxFrameStep = 0.2
+
     /// A jump is applied once `jumpVotes` frames within the last `jumpWindow` found targets within `jumpAgreement`
     /// raster pixels of each other, with a total gain at least `dominance` times that of the best cluster elsewhere.
+    /// A candidate whose cost is flat along x (rules run across the page and fix only y: such a shift matches them and
+    /// little else) does not vote, and its frame is not judged.
     static let jumpVotes = 3
     static let jumpWindow = 8
     /// ... or within the last `doubtWindow` while in doubt (see `align`): a knock seen mostly on repeating rules yields
@@ -117,6 +125,9 @@ extension InkCapture {
 
     /// In-basin frames that clear a doubt about the registration (see `align`). Their basin is the adaptive one
     /// (`basinShare` of the usual excess), but never asked to be more than twice as sharp as the fixed `basinRatio`.
+    /// A doubt no frame has supported (no shift `alignHysteresis` cheaper than the frame's own) lets the smoothed drift
+    /// be judged against the current level rather than the one from before it (on a still page the hand and its shadow
+    /// raise the cost, which no shift explains).
     static let calmFrames = 10
     static let calmExcess = 2 * Double(basinRatio - 1)
 
@@ -153,13 +164,18 @@ extension InkCapture {
         let c = configuration
         frameShift = .zero
         frameSure = true
-        doubting = false
+        let t = frame.timestamp
+        frameStep = alignTime.map { min(max(t - $0, 0), Self.maxFrameStep) } ?? Self.referenceStep
+        alignTime = t
         guard c.alignSearch > 0 else { return (false, true) }
         gatherAlignPoints(
             tiles: tiles, frame: frame, mapping: mapping, nearOccluders: nearOccluders, pen: pen,
             freshRadius: freshRadius)
         let count = alignPoints.globalCount
+        // Too few points to check the registration (a hand over most of the page): the frame keeps the last
+        // frame's verdict on the smoothed drift (whether it was in doubt, and whether the drift fit).
         guard count >= max(c.minAlignPoints, 1) else { return (false, true) }
+        doubting = false
         let blocks = alignPoints.globalBlocks
         let luma = frame.luma
         let still = alignmentCost(.zero, blocks: blocks, luma: luma)
@@ -183,26 +199,30 @@ extension InkCapture {
         // and would keep a calm, still page in doubt.)
         let calmBasin = excess >= min(Self.basinShare * usual, Self.calmExcess)
         if doubtLevel != nil, calmBasin {
-            calmSeen += 1
-            if calmSeen >= Self.calmFrames { doubtLevel = nil }
+            calmTime += frameStep
+            if calmTime >= Double(Self.calmFrames) * Self.referenceStep - 1e-6 { doubtLevel = nil }
         }
         if sudden, !inBasin, doubtLevel == nil {
             doubtLevel = stillLevel
-            calmSeen = 0
+            doubtSupported = false
+            calmTime = 0
         }
         halvesCost = .infinity
+        flatDropped = false
         var bestCost = explained
         var candidates: [(d: Vec2, cost: Float)] = []
         if sudden {
             let found = jumpCandidates(blocks: blocks, luma: luma, still: still, explained: explained, count: count)
             candidates = found.candidates
             bestCost = min(bestCost, found.best)
+            if doubtLevel != nil, bestCost <= (1 - c.alignHysteresis) * explained { doubtSupported = true }
         }
         // The recent level follows the best alignment's cost, slowly while a sudden mismatch off any basin is
         // unexplained (a knock not yet found must not become the norm).
-        let slow = sudden && candidates.isEmpty && !inBasin
+        let slow = sudden && candidates.isEmpty && !flatDropped && !inBasin
         let rate = slow ? Self.stillLevelRate / Self.unexplainedSlowdown : Self.stillLevelRate
         stillLevel += (bestCost / Float(count) - stillLevel) * rate
+        if flatDropped, candidates.isEmpty { return (false, false) }
         if !candidates.isEmpty {
             let jumped = vote(candidates, blocks: blocks, luma: luma, explained: explained)
             if jumped { doubtLevel = nil }
@@ -220,7 +240,9 @@ extension InkCapture {
             let limit = Self.jumpSurge * base * Float(count)
             let enough = (1 - c.alignHysteresis) * still
             doubting = true
-            smoothFits = explained <= limit && calmBasin
+            let current = Self.jumpSurge * max(base, stillLevel) * Float(count)
+            let unsupported = !doubtSupported && !sudden && explained <= current
+            smoothFits = (explained <= limit || unsupported) && calmBasin
             ownFits = fineCost <= limit || fineCost <= enough
             halvesFit = halvesCost <= limit || halvesCost <= enough
             if frameShift != .zero, frameSure ? ownFits : (halves && halvesFit) { doubtLevel = nil }
@@ -243,13 +265,16 @@ extension InkCapture {
         return (priorDrift + (x < splitX ? halfLeft : halfRight), true)
     }
 
-    /// Whether drift change `d` (costing `cost`) sits in a basin (see `basinRatio`).
-    private mutating func isBasin(at d: Vec2, cost: Float, blocks: [Int], luma: LumaImage) -> Bool {
-        curvature(at: d, cost: cost, blocks: blocks, luma: luma) >= Self.basinRatio
-    }
-
     /// How much more shifting drift change `d` (costing `cost`) by `basinStep` costs (the larger of x and y).
     private mutating func curvature(at d: Vec2, cost: Float, blocks: [Int], luma: LumaImage) -> Float {
+        let k = axisCurvature(at: d, cost: cost, blocks: blocks, luma: luma)
+        return max(k.x, k.y)
+    }
+
+    /// How much more shifting drift change `d` (costing `cost`) by `basinStep` along x, and along y, costs.
+    private mutating func axisCurvature(
+        at d: Vec2, cost: Float, blocks: [Int], luma: LumaImage
+    ) -> (x: Float, y: Float) {
         let s = Self.basinStep
         let x =
             (alignmentCost(d + Vec2(s, 0), blocks: blocks, luma: luma)
@@ -257,7 +282,8 @@ extension InkCapture {
         let y =
             (alignmentCost(d + Vec2(0, s), blocks: blocks, luma: luma)
                 + alignmentCost(d - Vec2(0, s), blocks: blocks, luma: luma)) / 2
-        return max(x, y) / max(cost, 1e-9)
+        let c = max(cost, 1e-9)
+        return (x / c, y / c)
     }
 
     /// This frame's jump candidates (see `align`) and the cheapest cost found.
@@ -300,7 +326,13 @@ extension InkCapture {
         // nothing fits: moving it changes little).
         candidates.removeAll { $0.cost > Self.candidateSpread * bestCost }
         var kept: [(d: Vec2, cost: Float)] = []
-        for candidate in candidates where isBasin(at: candidate.d, cost: candidate.cost, blocks: blocks, luma: luma) {
+        for candidate in candidates {
+            let k = axisCurvature(at: candidate.d, cost: candidate.cost, blocks: blocks, luma: luma)
+            guard max(k.x, k.y) >= Self.basinRatio else { continue }
+            if k.x < Self.basinRatio {
+                flatDropped = true
+                continue
+            }
             kept.append(candidate)
         }
         return (kept, bestCost)
@@ -312,8 +344,10 @@ extension InkCapture {
         _ candidates: [(d: Vec2, cost: Float)], blocks: [Int], luma: LumaImage, explained: Float
     ) -> Bool {
         let now = frameNumber
-        let window = Int32(doubtLevel == nil ? Self.jumpWindow : Self.doubtWindow)
-        recentJumps.removeAll { now - $0.frame > window }
+        let nowTime = alignTime ?? 0
+        let frames = doubtLevel == nil ? Self.jumpWindow : Self.doubtWindow
+        let window = Double(frames) * Self.referenceStep + 1e-6
+        recentJumps.removeAll { nowTime - $0.time > window }
         for candidate in candidates {
             var delta = candidate.d
             for _ in 0..<max(configuration.alignIterations, 0) {
@@ -322,7 +356,7 @@ extension InkCapture {
                 if step.length < 0.01 { break }
             }
             let gain = 1 - candidate.cost / max(explained, 1e-9)
-            recentJumps.append(JumpCandidate(frame: now, target: pageDrift + delta, gain: gain))
+            recentJumps.append(JumpCandidate(frame: now, time: nowTime, target: pageDrift + delta, gain: gain))
         }
         // Clusters of agreeing targets (one per frame), scored by their total gain.
         var winner: (members: Int, score: Float, center: Vec2)?

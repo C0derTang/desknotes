@@ -18,13 +18,19 @@ import Testing
             var returnAfter: Int?
             var wobble = Vec2.zero
             var slide = Vec2.zero
+            /// Every `stride`-th frame only (2: a 15 fps camera), at the frames' own timestamps.
+            var stride = 1
 
             var description: String { "\(name) seed \(seed)" }
 
             func scene(writes: Bool) -> InkCaptureScenario.Scene {
-                InkCaptureScenario.scene(
+                var s = InkCaptureScenario.scene(
                     seed: seed, slide: slide, nudge: nudge, nudgeFrames: nudgeFrames, nudgeAt: nudgeAt,
                     returnAfter: returnAfter, wobble: wobble, writes: writes)
+                if stride > 1 {
+                    s.frames = Swift.stride(from: 0, to: s.frames.count, by: stride).map { s.frames[$0] }
+                }
+                return s
             }
         }
 
@@ -118,12 +124,30 @@ import Testing
             #expect(hover.falseOnOldInk <= hover.truePixels / 50)
         }
 
-        /// Hover-only knocks inside the search on fresh seeds (DESKNOTES_INK_SWEEP=1 only: about 2 minutes): at least
-        /// 90 % stay within the hover bound (under 1 % of the word's area captured).
+        /// A 15 fps camera (every other frame): the writing runs of a still page and a (4, 3) knock lose at most 0.02 IoU
+        /// against the same scene at 30 fps (frame-count windows are counted in time).
+        @Test(arguments: [Probe(name: "still", seed: 180), Probe(name: "(4, 3) knock", seed: 181, nudge: Vec2(4, 3))])
+        func holdsAt15fps(_ probe: Probe) {
+            var slow = probe
+            slow.stride = 2
+            let full = Self.run(probe, writes: true).score
+            let half = Self.run(slow, writes: true).score
+            print(
+                String(
+                    format: "[ink probe] %@ at 15 fps: writing IoU %.3f (30 fps %.3f), false %d", probe.description,
+                    half.iou, full.iou, half.falsePixels))
+            let floor = full.iou - 0.02
+            #expect(half.iou >= floor)
+            #expect(half.falseShare < 0.05)
+        }
+
+        /// Hover-only knocks inside the search on seeds picked before they were run and never tuned on
+        /// (DESKNOTES_INK_SWEEP=1 only: about 3 minutes). Measured 54 of 60 within the hover bound (under 1 % of the
+        /// word's area captured; `development`: 0 of 60); gated at 90 %.
         @Test func hoverKnocks() {
             guard ProcessInfo.processInfo.environment["DESKNOTES_INK_SWEEP"] == "1" else { return }
             let knocks: [(nudge: Vec2, seeds: ClosedRange<UInt64>)] = [
-                (Vec2(-15, -13), 70...79), (Vec2(-12, -10), 80...89), (Vec2(14, 12), 90...99),
+                (Vec2(-15, -13), 200...219), (Vec2(-12, -10), 220...239), (Vec2(14, 12), 240...259),
             ]
             var cases = 0
             var passed = 0

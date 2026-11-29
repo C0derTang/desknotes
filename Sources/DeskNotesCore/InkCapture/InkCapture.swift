@@ -254,10 +254,11 @@ public struct InkCapture: Sendable {
     var halfRight = Vec2.zero
     /// Recent frames' cost curvature excess (see `basinShare`).
     var recentCurvature: [Double] = []
-    /// A doubt about the registration (see `align`): the cost level from before it, in-basin frames seen since, the
-    /// two halves' cost at their own steps, and which registrations fit this frame.
+    /// A doubt about the registration (see `align`): the cost level from before it, whether a frame supported it,
+    /// in-basin time seen since, the two halves' cost at their own steps, and which registrations fit this frame.
     var doubtLevel: Float?
-    var calmSeen = 0
+    var doubtSupported = false
+    var calmTime = 0.0
     var halvesCost: Float = .infinity
     var doubting = false
     var smoothFits = true
@@ -265,6 +266,11 @@ public struct InkCapture: Sendable {
     var halvesFit = true
     /// Recent alignment cost per point of the best alignment found (see `align`).
     var stillLevel: Float = 0.001
+    /// The last aligned frame's timestamp and its step from the one before (see `referenceStep`).
+    var alignTime: Double?
+    var frameStep = 1.0 / 30
+    /// Whether this frame dropped a candidate flat along x (see `jumpVotes`).
+    var flatDropped = false
     /// Recent frames' jump candidates.
     var recentJumps: [JumpCandidate] = []
     /// Readings do not count toward new ink until after this frame (the page just moved).
