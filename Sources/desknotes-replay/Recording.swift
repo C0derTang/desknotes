@@ -9,7 +9,9 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
     var stages = makeStages(options)
     if options.oracleTips, let labels { stages.tip = OracleTipDetector(labels: labels, detector: stages.tip) }
     let oracle = options.oracleTips ? labels.map(OracleTipTrack.init) : nil
-    var engine = makeEngine(stages)
+    let exporting = options.exportCanvas != nil || options.exportCanvasDir != nil
+    var engine = makeEngine(stages, mapping: exporting ? try loadCalibrationMapping(dir) : IdentityDeskMapping())
+    var canvas = CanvasReplay()
     var dump = SignalDump()
     var acc = RunAccumulator()
     var tips: [Vec2?] = []
@@ -30,6 +32,11 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
         joints.add(frame.hands)
         let out = engine.process(frame)
         acc.add(timestamp: frame.timestamp, output: out)
+        canvas.add(out)
+        if let every = options.exportCanvasEvery, let snapDir = options.exportCanvasDir, (index + 1) % every == 0 {
+            let name = String(format: "%06d.png", index + 1)
+            try CanvasReplay.write(canvas.snapshot, to: URL(fileURLWithPath: snapDir).appendingPathComponent(name).path)
+        }
         tips.append(out.tip.map { frame.toPixels($0.position) })
         if options.signalsOut != nil {
             dump.add(time: frame.timestamp, output: out, tip: tips.last!, oracle: oracle)
@@ -40,6 +47,8 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
             try writeOverlay(frame: frame, output: out, to: url)
         }
     }
+    canvas.finish()
+    if let path = options.exportCanvas { try CanvasReplay.write(canvas.document, to: path) }
     var m = acc.metrics().merging(joints.metrics()) { a, _ in a }
     let frames = acc.frames
     let timestamps = acc.timestamps
@@ -75,6 +84,13 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
         timingRows(timings) + visionRows,
         columns: [("mean_ms", "mean ms", 3), ("p95_ms", "p95 ms", 3), ("max_ms", "max ms", 3)])
     print("")
+}
+
+/// The recording's `calibration.json` mapping (identity when the recording has none).
+func loadCalibrationMapping(_ dir: URL) throws -> any DeskMapping {
+    let url = dir.appendingPathComponent("calibration.json")
+    guard FileManager.default.fileExists(atPath: url.path) else { return IdentityDeskMapping() }
+    return try Calibration.decoded(from: Data(contentsOf: url)).makeMapping()
 }
 
 /// Per-joint Vision confidence over frames with a hand (the most confident hand of each frame).

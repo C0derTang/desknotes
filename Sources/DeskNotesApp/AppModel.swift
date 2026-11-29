@@ -411,36 +411,21 @@ final class AppModel: ObservableObject {
     func applyInk(_ event: InkEvent, viewSize: CGSize) {
         releaseStaleOwnership()
         switch event {
-        case .began(let desk, let time):
+        case .began:
             guard activeSource == nil else { return }
             activeSource = .tracker
-            document.beginStroke(
-                at: canvasPoint(desk: desk, viewSize: viewSize), time: time, color: penColor, width: penWidth)
-        case .moved(let desk, let time):
+        case .moved, .ended:
             guard activeSource == .tracker else { return }
-            document.extendStroke(to: canvasPoint(desk: desk, viewSize: viewSize), time: time)
-        case .ended:
-            guard activeSource == .tracker else { return }
-            activeSource = nil
-            document.endStroke()
+            if case .ended = event { activeSource = nil }
         }
+        document.apply(
+            event, viewport: viewport, viewSize: Vec2(Double(viewSize.width), Double(viewSize.height)),
+            color: penColor, width: penWidth)
     }
 
     /// Applies a gesture event from the tracking pipeline.
     func applyNavigation(_ event: NavigationEvent, viewSize: CGSize) {
-        let size = Vec2(Double(viewSize.width), Double(viewSize.height))
-        switch event {
-        case .pan(let delta):
-            viewport.pan(byView: delta * size)
-        case .zoom(let scale, let anchor):
-            viewport.zoom(by: scale, anchorView: anchor * size)
-        case .ended:
-            break
-        }
-    }
-
-    private func canvasPoint(desk: Vec2, viewSize: CGSize) -> Vec2 {
-        viewport.toCanvas(desk * Vec2(Double(viewSize.width), Double(viewSize.height)))
+        viewport.apply(event, viewSize: Vec2(Double(viewSize.width), Double(viewSize.height)))
     }
 
     // MARK: Mouse / trackpad input
