@@ -24,10 +24,10 @@ extension InkCapture {
         init() {}
 
         /// The occluders of `frame`; `penTip`, `grip` in pixel space, `axis`/`length` the last seen pen axis (tip →
-        /// grip) for a pen whose grip is not known.
+        /// grip) for a pen whose grip is not known; the nib and pen widen by `spread` (an uncertain tip).
         init(
             _ frame: FrameInput, palm: Double, penTip: Vec2?, grip: Vec2?, axis: Vec2?, length: Double?,
-            configuration c: Configuration
+            spread: Double = 1, configuration c: Configuration
         ) {
             let size = frame.image.size
             let margin = c.handMargin * palm
@@ -55,8 +55,8 @@ extension InkCapture {
                 polygons.append(Polygon(edges: edges, margin: margin, lo: lo - grow, hi: hi + grow))
             }
             guard let tip = penTip else { return }
-            capsules.append(Capsule(a: tip, b: tip, radius: max(c.tipExclusion * palm, c.minTipExclusion)))
-            let body = c.penRadius * palm
+            capsules.append(Capsule(a: tip, b: tip, radius: max(c.tipExclusion * spread * palm, c.minTipExclusion)))
+            let body = c.penRadius * spread * palm
             if let grip, grip.distance(to: tip) > 1 {
                 capsules.append(Capsule(a: tip, b: grip + (grip - tip) * c.penTail, radius: body))
             } else if let axis, let length {
