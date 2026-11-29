@@ -10,6 +10,7 @@ enum StageFactory {
         config.penDownMode = settings.penDownMode
         // A debounced estimator reports down `framesToDown - 1` frames after the touch (see `backdateFrames`).
         config.backdateFrames = max(settings.contact.framesToDown - 1, 0)
+        config.inkCapture = settings.captureInk ? InkCapture.Configuration() : nil
         // One pen-tracing context for both pen stages: the grip check's trace of a frame is reused for the tip, and
         // both trace with the same direction prior (pens point away from the writer: desk-space up in the image).
         let pen = PenTraceContext()

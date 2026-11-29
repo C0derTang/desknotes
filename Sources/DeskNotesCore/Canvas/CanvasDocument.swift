@@ -1,14 +1,26 @@
 import Foundation
 
-/// The drawing: committed strokes, at most one in-progress stroke, and undo/redo history.
+/// The drawing: committed strokes, at most one in-progress stroke, captured ink, and undo/redo history.
+///
+/// Captured ink (`capturedInk`) is owned either by the tracked stroke it was credited to — it is shown, undone and
+/// redone together with that stroke, so one undo step removes a stroke and its ink — or by the page (`strokeID` nil),
+/// which only `clear()` removes (as part of the same undoable step).
 public struct CanvasDocument: Sendable, Codable, Equatable {
     private enum Change: Sendable, Codable, Equatable {
         case added(Stroke)
-        case cleared([Stroke])
+        case cleared([Stroke], pageInk: [CapturedInkPatch])
     }
 
     public private(set) var strokes: [Stroke]
     public private(set) var activeStroke: Stroke?
+    /// Every captured-ink patch still reachable through the history (see `visibleCapturedInk` for what is shown).
+    public private(set) var capturedInk: [CapturedInkPatch]
+    /// Changes whenever the committed strokes or the visible captured ink change (render caches key on it).
+    public private(set) var revision: Int
+    /// Changes whenever captured ink is removed, hidden or shown again, or strokes are removed (undo, redo, clear,
+    /// cancel). While it stays the same, strokes and captured ink only grow: new strokes are appended, and new ink is
+    /// appended to `capturedInk` or to the pixels of one of its patches, so caches can update incrementally.
+    public private(set) var capturedInkEpoch: Int
     private var undoStack: [Change]
     private var redoStack: [Change]
 
@@ -16,6 +28,9 @@ public struct CanvasDocument: Sendable, Codable, Equatable {
     public init() {
         strokes = []
         activeStroke = nil
+        capturedInk = []
+        revision = 0
+        capturedInkEpoch = 0
         undoStack = []
         redoStack = []
     }
@@ -42,44 +57,129 @@ public struct CanvasDocument: Sendable, Codable, Equatable {
         activeStroke = nil
         strokes.append(s)
         undoStack.append(.added(s))
-        redoStack.removeAll()
+        dropRedo()
+        revision += 1
     }
 
-    /// Discards the active stroke without committing it.
+    /// Discards the active stroke (and any ink credited to it) without committing it.
     public mutating func cancelStroke() {
+        guard activeStroke != nil else { return }
         activeStroke = nil
+        pruneUnreachableInk()
+        revision += 1
+        capturedInkEpoch += 1
     }
 
     public var canUndo: Bool { !undoStack.isEmpty }
     public var canRedo: Bool { !redoStack.isEmpty }
 
-    /// Reverts the most recent committed change (a stroke, or a whole `clear()`).
+    /// Reverts the most recent committed change (a stroke with its captured ink, or a whole `clear()`).
     public mutating func undo() {
         guard let change = undoStack.popLast() else { return }
         switch change {
         case .added: strokes.removeLast()
-        case .cleared(let old): strokes = old
+        case .cleared(let old, let pageInk):
+            strokes = old
+            capturedInk += pageInk
         }
         redoStack.append(change)
+        revision += 1
+        capturedInkEpoch += 1
     }
 
     /// Re-applies the most recently undone change.
     public mutating func redo() {
         guard let change = redoStack.popLast() else { return }
         switch change {
-        case .added(let s): strokes.append(s)
-        case .cleared: strokes = []
+        case .added(let s):
+            strokes.append(s)
+            undoStack.append(change)
+        case .cleared:
+            // Page ink captured since the undo is cleared again too, so record what is removed now.
+            undoStack.append(.cleared(strokes, pageInk: takePageInk()))
+            strokes = []
         }
-        undoStack.append(change)
+        revision += 1
+        capturedInkEpoch += 1
     }
 
-    /// Removes all strokes (and any active stroke) as one undoable step; no-op if there are no strokes.
+    /// Removes all strokes, captured ink (and any active stroke) as one undoable step; no-op if there is nothing.
     public mutating func clear() {
-        activeStroke = nil
-        guard !strokes.isEmpty else { return }
-        undoStack.append(.cleared(strokes))
-        redoStack.removeAll()
+        if activeStroke != nil {
+            activeStroke = nil
+            pruneUnreachableInk()
+            revision += 1
+            capturedInkEpoch += 1
+        }
+        guard !strokes.isEmpty || capturedInk.contains(where: { $0.strokeID == nil }) else { return }
+        undoStack.append(.cleared(strokes, pageInk: takePageInk()))
         strokes = []
+        dropRedo()
+        revision += 1
+        capturedInkEpoch += 1
+    }
+
+    // MARK: Captured ink
+
+    /// Adds captured ink. Ink credited to a stroke that can no longer come back (discarded, or undone and then
+    /// replaced) is dropped; ink sharing a placement and owner with an existing patch is merged into it.
+    public mutating func addCapturedInk(_ patch: CapturedInkPatch) {
+        guard !patch.pixels.isEmpty, patch.pixels.count == patch.alpha.count else { return }
+        if let owner = patch.strokeID, owner != activeStroke?.id, !strokes.contains(where: { $0.id == owner }),
+            !reachableStrokeIDs().contains(owner)
+        {
+            return
+        }
+        if let k = capturedInk.lastIndex(where: { $0.canMerge(with: patch) }) {
+            capturedInk[k].pixels += patch.pixels
+            capturedInk[k].alpha += patch.alpha
+        } else {
+            capturedInk.append(patch)
+        }
+        revision += 1
+    }
+
+    /// Captured ink currently shown: page ink, and ink credited to a stroke on the canvas (committed or active).
+    public var visibleCapturedInk: [CapturedInkPatch] {
+        guard !capturedInk.isEmpty else { return [] }
+        var shown = Set(strokes.map(\.id))
+        if let id = activeStroke?.id { shown.insert(id) }
+        return capturedInk.filter { patch in patch.strokeID.map { shown.contains($0) } ?? true }
+    }
+
+    /// Removes and returns the page ink.
+    private mutating func takePageInk() -> [CapturedInkPatch] {
+        let page = capturedInk.filter { $0.strokeID == nil }
+        capturedInk.removeAll { $0.strokeID == nil }
+        return page
+    }
+
+    /// Clears the redo stack and forgets ink of strokes that can no longer come back.
+    private mutating func dropRedo() {
+        guard !redoStack.isEmpty else { return }
+        redoStack.removeAll()
+        pruneUnreachableInk()
+    }
+
+    private mutating func pruneUnreachableInk() {
+        guard capturedInk.contains(where: { $0.strokeID != nil }) else { return }
+        let reachable = reachableStrokeIDs()
+        let before = capturedInk.count
+        capturedInk.removeAll { patch in patch.strokeID.map { !reachable.contains($0) } ?? false }
+        if capturedInk.count != before { capturedInkEpoch += 1 }
+    }
+
+    /// Strokes on the canvas, in progress, or restorable by undo / redo.
+    private func reachableStrokeIDs() -> Set<UUID> {
+        var ids = Set(strokes.map(\.id))
+        if let id = activeStroke?.id { ids.insert(id) }
+        for change in undoStack + redoStack {
+            switch change {
+            case .added(let s): ids.insert(s.id)
+            case .cleared(let old, _): for s in old { ids.insert(s.id) }
+            }
+        }
+        return ids
     }
 
     /// Serializes the document (including history) as JSON.
