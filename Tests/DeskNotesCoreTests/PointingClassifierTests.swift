@@ -449,6 +449,139 @@ private enum RealLike {
         #expect(largest < 1.1)
     }
 
+    /// A resting pointing hand that turns into a still spread (no spread motion) does not zoom: over 50 seeds × 2
+    /// spreads, at most 1 run at 2.5 % jitter and 4 at 3 % leave ±3 % (a young running average is no settled
+    /// reference).
+    @Test(arguments: [(0.025, 1), (0.03, 4)])
+    func pointingHandTurningIntoASpreadDoesNotZoom(jitter: Double, allowed: Int) {
+        let knuckles = Vec2(470, 640)
+        let point = DeskViewGestureHand(pose: .pointResting, knuckles: knuckles, rotation: -0.2)
+        var outside = 0
+        var worst = 1.0
+        for seed: UInt64 in 1...50 {
+            for spread in [0.45, 0.6] {
+                var noise = SeededRandom(seed: seed)
+                var p = RealLike.Pipeline()
+                let spreadHand = DeskViewGestureHand(pose: .spread(spread), knuckles: knuckles, rotation: -0.2)
+                for i in 0..<80 {
+                    let hand = i < 20 ? point : spreadHand
+                    let artifacts = DeskViewArtifacts(jitter: jitter)
+                    p.step(hand.observation(imageSize: RealLike.size, artifacts: artifacts, rng: &noise))
+                }
+                let zoom = p.zoomProduct
+                if zoom < 0.97 || zoom > 1.03 { outside += 1 }
+                if abs(log(zoom)) > abs(log(worst)) { worst = zoom }
+            }
+        }
+        print("Pointing → spread at \(jitter) jitter: \(outside) of 100 runs outside ±3 %, worst ×\(worst)")
+        #expect(outside <= allowed)
+    }
+
+    /// A pan of 150 px (3.3 px per frame) that stops: from 10 frames after the stop (the smoothing lag caught up) the
+    /// canvas creeps on by at most 5 px (median of 20 seeds) and 12 px (worst) at 2 % and 3 % jitter, and the pan
+    /// still covers the travel.
+    @Test(arguments: [0.02, 0.03])
+    func panStopsWithoutCreeping(jitter: Double) {
+        let direction = Vec2(-0.6, -0.8)
+        let travel = 150.0
+        let stop = 65
+        var creeps: [Double] = []
+        var alongs: [Double] = []
+        for seed: UInt64 in 121...140 {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            for i in 0..<(stop + 90) {
+                let progress = Double(min(max(i - 20, 0), stop - 20)) / Double(stop - 20)
+                let hand = DeskViewGestureHand(
+                    pose: .pointResting, knuckles: Vec2(560, 640) + direction * (travel * progress), rotation: -0.3)
+                p.step(
+                    hand.observation(
+                        imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: jitter), rng: &noise))
+            }
+            let late = p.events[(stop + 10)...].joined().compactMap { e -> Double? in
+                if case .pan(let d) = e { return (d * RealLike.size).length }
+                return nil
+            }
+            creeps.append(late.reduce(0, +))
+            alongs.append(p.pans.reduce(Vec2.zero, +).dot(direction))
+        }
+        let median = creeps.sorted()[creeps.count / 2]
+        let worst = creeps.max() ?? 0
+        let shortest = alongs.min() ?? 0
+        print("Pan stop at \(jitter) jitter: creep median \(median) px, worst \(worst) px, shortest pan \(shortest) px")
+        #expect(median <= 5)
+        #expect(worst <= 12)
+        #expect(shortest >= 0.85 * travel)
+    }
+
+    /// After a spread and a rest long enough to re-lock, pinching back (0.5 → 0.45) zooms by the tip-distance ratio
+    /// within 4 % on 20 seeds.
+    @Test func pinchingBackAfterARestReproducesTheRatio() {
+        func hand(_ spread: Double) -> DeskViewGestureHand {
+            DeskViewGestureHand(pose: .spread(spread), knuckles: Vec2(470, 640), rotation: -0.2)
+        }
+        func distance(_ spread: Double) -> Double { hand(spread).tip(.index).distance(to: hand(spread).tip(.middle)) }
+        let truth = distance(0.45) / distance(0.5)
+        var worst = 0.0
+        for seed: UInt64 in 141...160 {
+            var noise = SeededRandom(seed: seed)
+            var p = RealLike.Pipeline()
+            var spreads: [Double] = Array(repeating: 0.4, count: 10)
+            spreads += (1...10).map { 0.4 + 0.01 * Double($0) }
+            spreads += Array(repeating: 0.5, count: 50)
+            let restEnd = spreads.count
+            spreads += (1...6).map { 0.5 - 0.05 * Double($0) / 6 }
+            spreads += Array(repeating: 0.45, count: 30)
+            for spread in spreads {
+                let artifacts = DeskViewArtifacts(jitter: 0.01)
+                p.step(hand(spread).observation(imageSize: RealLike.size, artifacts: artifacts, rng: &noise))
+            }
+            let back = p.events[restEnd...].joined().reduce(1.0) { acc, e in
+                if case .zoom(let s, _) = e { return acc * s }
+                return acc
+            }
+            worst = max(worst, abs(back / truth - 1))
+        }
+        print("Pinch back after a rest: worst error \(worst) of ×\(truth)")
+        #expect(worst < 0.04)
+    }
+
+    /// Fingers parting late in the 15-frame pen-grip cooldown (a quick 0.35 → 0.6 spread finishing 12, 14 or 16 frames
+    /// after the pen grip) do not zoom once it ends (10 seeds each), while the same spread finishing 26 frames after
+    /// it, with the hand settled, still zooms.
+    @Test(arguments: [(8, false), (10, false), (12, false), (22, true)])
+    func fingersPartingLateInPenCooldownDoNotZoom(start: Int, zooms: Bool) {
+        func hand(_ spread: Double) -> DeskViewGestureHand {
+            DeskViewGestureHand(pose: .spread(spread), knuckles: Vec2(470, 640), rotation: -0.2)
+        }
+        var smallest = Double.infinity
+        var largest = 0.0
+        for seed: UInt64 in 161...170 {
+            var noise = SeededRandom(seed: seed)
+            var recognizer = GestureRecognizer()
+            var zoom = 1.0
+            for i in 0..<80 {
+                let step = Double(min(max(i - 10 - start, 0), 3)) / 3
+                let obs = hand(0.35 + 0.25 * step).observation(
+                    imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0.01), rng: &noise)
+                let role: HandRole = i < 10 ? .penGrip : RealLike.two
+                let frame = RealLike.frame([obs], t: Double(i) / 30)
+                for e in recognizer.update(frame, roles: [role], mapping: IdentityDeskMapping()) {
+                    if case .zoom(let s, _) = e { zoom *= s }
+                }
+            }
+            smallest = min(smallest, zoom)
+            largest = max(largest, zoom)
+        }
+        print("Spread at cooldown frames \(start + 1)–\(start + 3): zoom ×\(smallest)…×\(largest)")
+        if zooms {
+            #expect(smallest >= 1.4)
+        } else {
+            #expect(smallest >= 0.97)
+            #expect(largest <= 1.03)
+        }
+    }
+
     /// Frames too sparse to judge keep a pointing role only for `maxNoEvidenceFrames`, then it turns idle.
     @Test func pointingWithoutEvidenceExpires() {
         var rng = SeededRandom(seed: 5)
@@ -497,8 +630,45 @@ private enum RealLike {
     /// A resting-finger pan of 240 px with Vision dropouts (10 % of frames without a hand), thumb/index label swaps
     /// (8 %), scrambled index tips (6 %: the tip label lands on the index PIP) and missing resting fingertips (15 %).
     @Test func panSurvivesDropoutsAndScrambledFrames() {
-        var rng = SeededRandom(seed: 7)
-        var noise = SeededRandom(seed: 8)
+        let run = Self.runDropoutPan(artifactSeed: 7, noiseSeed: 8)
+        print(
+            "Real-like pan: along \(run.along) px of 240, across \(run.across) px, largest event \(run.largest) px, "
+                + "coverage \(run.coverage)")
+        #expect(abs(run.along - 240) / 240 < 0.1)
+        #expect(run.across < 12)
+        #expect(run.largest < 30)
+        #expect(run.coverage >= 0.9)
+        #expect(!run.endedEarly)
+    }
+
+    /// The same pan over 10 seeds: every one covers at least 90 % of its moving frames, 91 % on average (the
+    /// fingertip jitter estimate outlives the dropouts and skips label jumps, so the rest radius stays tight).
+    @Test func dropoutPanCoverageOverSeeds() {
+        var coverages: [Double] = []
+        for seed: UInt64 in stride(from: 7, through: 97, by: 10) {
+            let run = Self.runDropoutPan(artifactSeed: seed, noiseSeed: seed + 1)
+            coverages.append(run.coverage)
+            #expect(abs(run.along - 240) / 240 < 0.1)
+            #expect(!run.endedEarly)
+        }
+        let mean = coverages.reduce(0, +) / Double(coverages.count)
+        let lowest = coverages.min() ?? 0
+        print("Dropout pan coverage over 10 seeds: mean \(mean), lowest \(lowest)")
+        #expect(lowest >= 0.9)
+        #expect(mean >= 0.91)
+    }
+
+    private struct DropoutPan {
+        var along: Double
+        var across: Double
+        var largest: Double
+        var coverage: Double
+        var endedEarly: Bool
+    }
+
+    private static func runDropoutPan(artifactSeed: UInt64, noiseSeed: UInt64) -> DropoutPan {
+        var rng = SeededRandom(seed: artifactSeed)
+        var noise = SeededRandom(seed: noiseSeed)
         var p = RealLike.Pipeline()
         let start = Vec2(560, 640)
         let direction = Vec2(-0.6, -0.8)
@@ -524,22 +694,13 @@ private enum RealLike {
             p.step(obs)
         }
         let total = p.pans.reduce(Vec2.zero, +)
-        let largest = p.pans.map(\.length).max() ?? 0
         let active = p.active
         let covered = movingFrames.filter { active[$0] }.count
-        let coverage = Double(covered) / Double(movingFrames.count)
-        let along = total.dot(direction)
-        let alongError = abs(along - travel) / travel
-        let across = abs(total.cross(direction))
-        let endedEarly = p.events[0..<(10 + moving)].contains { $0.contains(.ended) }
-        print(
-            "Real-like pan: along \(along) px of \(travel), across \(across) px, largest event \(largest) px, "
-                + "coverage \(coverage)")
-        #expect(alongError < 0.1)
-        #expect(across < 12)
-        #expect(largest < 30)
-        #expect(coverage >= 0.9)
-        #expect(!endedEarly)
+        return DropoutPan(
+            along: total.dot(direction), across: abs(total.cross(direction)),
+            largest: p.pans.map(\.length).max() ?? 0,
+            coverage: Double(covered) / Double(movingFrames.count),
+            endedEarly: p.events[0..<(10 + moving)].contains { $0.contains(.ended) })
     }
 
     @Test func singleScrambledFrameDoesNotJump() {
