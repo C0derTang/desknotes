@@ -189,7 +189,7 @@ public struct TrackingEngine {
             let pen = InkCapturePen(
                 tip: tipDesk == nil ? nil : tip?.position, axis: tip?.axis, handIndex: tip?.handIndex ?? penIndex,
                 down: strokeActive, probability: estimate.probability,
-                strokeOrdinal: strokeActive ? strokeCount - 1 : nil)
+                strokeOrdinal: strokeActive ? strokeCount - 1 : nil, estimated: tip?.source == .gripExtrapolation)
             output.capturedInk = capture?.update(frame, mapping: mapping, pen: pen)
             split("capture", &output.timings)
         } else if capture != nil {

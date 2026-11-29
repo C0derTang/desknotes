@@ -14,11 +14,14 @@ public struct InkCapturePen: Sendable, Equatable {
     public var probability: Double
     /// Ordinal of the active tracked stroke (engine numbering), when inking.
     public var strokeOrdinal: Int?
+    /// `tip` is not image evidence (held over from an earlier frame or extrapolated from the hand): ink capture
+    /// treats the tip as missing and re-estimates it from the grip.
+    public var estimated: Bool
 
     /// Creates a pen reading.
     public init(
         tip: Vec2?, axis: Vec2? = nil, handIndex: Int? = nil, down: Bool, probability: Double = 0,
-        strokeOrdinal: Int? = nil
+        strokeOrdinal: Int? = nil, estimated: Bool = false
     ) {
         self.tip = tip
         self.axis = axis
@@ -26,6 +29,7 @@ public struct InkCapturePen: Sendable, Equatable {
         self.down = down
         self.probability = probability
         self.strokeOrdinal = strokeOrdinal
+        self.estimated = estimated
     }
 }
 
@@ -45,9 +49,11 @@ public struct InkCapturePen: Sendable, Equatable {
 /// - the last frame it was seen *clean*: blank paper or a faint rule, i.e. no thin dark line in the ratio image *and*
 ///   none in the frame (so old ink is never clean, even when a half-covered first look made it the reference), and
 ///   not much brighter than the darkest reference nearby (so neither is the edge of an old line seen a pixel off);
-/// - the last frame the pen *visited* it: was within `visitRadius` of the tip track (the tip estimate, else the grip
-///   and the last seen pen axis) — by default at any contact probability (`lenientProbability`): pen-down detection
-///   is too unreliable to gate on, while ink appearing where the pen never was is never writing.
+/// - the last frame the pen *visited* it: was within `visitRadius` of the tip track (the tip estimate, else — tip
+///   missing, held or extrapolated — the grip and the last seen pen axis) — by default at any contact probability
+///   (`lenientProbability`): pen-down detection is too unreliable to gate on, while ink appearing where the pen never
+///   was is never writing. The corridor is narrow while tips are seen and widens with the time since the last seen
+///   tip (`maxSpread`, with the nib and pen exclusions and the confirmation distance), as the estimate drifts.
 ///
 /// Each frame, pixels are judged on the ratio image *q* = current / darkest reference within `slack` pixels. New ink is
 /// a thin dark line in *q* (a ridge of contrast ≥ `minRidge`, at most `newRatio` of the reference), or the blurred
@@ -65,7 +71,9 @@ public struct InkCapturePen: Sendable, Equatable {
 ///
 /// Work is per square tile (`tileSize` raster pixels): every frame, the tiles touching the visit corridor around the
 /// pen; a budget of tiles the pen visited recently (`retainFrames`), round-robin, so ink revealed when the hand moves
-/// off is found; and a budget of tiles over the whole page, round-robin, to keep the reference fresh. Storage (about
+/// off is found; and a budget of tiles over the whole page, round-robin, to keep the reference fresh. Tiles with
+/// undecided new ink are also read every few frames (`pendingInterval`): readings near the pen do not count, so
+/// without them fresh ink would wait for the round-robin and a stray clean reading in between would undo it. Storage (about
 /// 21 bytes per raster pixel) is allocated once; per frame only those tiles are sampled (bilinear, through the desk
 /// mapping). Pure and deterministic.
 public struct InkCapture: Sendable {
@@ -124,8 +132,12 @@ public struct InkCapture: Sendable {
         public var penTail = 0.6
         /// Hand exclusion: joint hull grown by this (× palm).
         public var handMargin = 0.1
-        /// A missing tip is re-estimated from the grip and the last seen pen axis for this many frames.
-        public var tipMemoryFrames = 30
+        /// A missing (or estimated) tip is re-estimated from the grip and the last seen pen axis for this many frames.
+        public var tipMemoryFrames = 150
+        /// Without a seen tip, the visit corridor, the nib and pen exclusions and the confirmation distance widen
+        /// linearly to `maxSpread` times their size over `spreadFrames` frames (the estimate drifts off the pen).
+        public var maxSpread = 2.0
+        public var spreadFrames = 30
         /// Page drift tracking (`alignSearch` 0 disables it), on every frame before its tiles are judged: an integer
         /// search within ±`alignSearch` raster pixels of the last drift (coarse to fine, steps of 4, 2, 1), kept as a
         /// jump when at least 2 pixels and its robust cost is at least `alignHysteresis` (relative) and `minJumpGain`
@@ -157,6 +169,12 @@ public struct InkCapture: Sendable {
         public var retainedTilesPerFrame = 10
         public var refreshTilesPerFrame = 4
         public var initialRefreshTilesPerFrame = 96
+        /// Tiles that showed new ink on an undecided pixel within `pendingFrames` are read again every
+        /// `pendingInterval` frames (at most `pendingTilesPerFrame` of them per frame), so fresh ink is confirmed soon
+        /// after the pen leaves it, while the readings still span a few frames.
+        public var pendingFrames = 45
+        public var pendingTilesPerFrame = 16
+        public var pendingInterval = 3
 
         /// Default configuration.
         public init() {}
@@ -199,6 +217,11 @@ public struct InkCapture: Sendable {
     var frameNumber: Int32 = 0
     var pixels: [PixelState] = []
     var tileVisit: [Int32] = []
+    /// Last frame each tile showed new ink on an undecided pixel.
+    var tilePending: [Int32] = []
+    /// Last frame each tile was read as a pending tile.
+    var tilePendingRead: [Int32] = []
+    private var pendingCursor = 0
     /// Page drift, page → desk raster pixels.
     var pageDrift = Vec2.zero
     /// Recent alignment cost per point at no change (see `align`).
@@ -223,6 +246,7 @@ public struct InkCapture: Sendable {
     private var lastAxis: Vec2?
     private var lastLength: Double?
     private var lastAxisFrame: Int32 = InkCapture.unknown
+    private var lastSeenTipFrame: Int32 = InkCapture.unknown
     private var lastVisit: (point: Vec2, frame: Int32)?
     // Per-tile scratch buffers.
     var current: [Float] = []
@@ -262,31 +286,19 @@ public struct InkCapture: Sendable {
         let palm = palmSize(frame, pen: pen)
         let penHand = pen.handIndex.flatMap { $0 < frame.hands.count ? frame.hands[$0] : nil }
         let grip = penHand.flatMap { Self.gripPoint($0, imageSize: imageSize) }
-        let tipPx = pen.tip.map { $0 * imageSize }
-        if let tipPx, let grip, grip.distance(to: tipPx) > 1 {
-            lastAxis = (grip - tipPx).normalized
-            lastLength = grip.distance(to: tipPx)
-            lastAxisFrame = now
-        } else if tipPx != nil, let axis = pen.axis {
-            lastAxis = axis.normalized
-            lastLength = lastLength ?? 0.6 * palm
-            lastAxisFrame = now
-        }
-        // Where the pen is: the tip estimate, else re-estimated from the grip and the last axis.
-        var penTip = tipPx
-        if penTip == nil, let grip, let axis = lastAxis, let length = lastLength,
-            now - lastAxisFrame <= Int32(c.tipMemoryFrames)
-        {
-            penTip = grip - axis * length
-        }
+        let estimate = penEstimate(pen, grip: grip, palm: palm, imageSize: imageSize, now: now)
+        let penTip = estimate.tip
+        let spread = estimate.spread
         let occluders = Occluders(
-            frame, palm: palm, penTip: penTip, grip: grip, axis: lastAxis, length: lastLength, configuration: c)
+            frame, palm: palm, penTip: penTip, grip: grip, axis: lastAxis, length: lastLength, spread: spread,
+            configuration: c)
         let scale = rasterScale(at: penTip ?? imageSize / 2, mapping: mapping, imageSize: imageSize)
         let penDesk = penTip.map { rasterPoint($0, mapping: mapping, imageSize: imageSize) }
-        let confirmRadius = max(c.confirmDistance * palm, c.minConfirmDistance) * scale
+        let confirmRadius = max(c.confirmDistance * spread * palm, c.minConfirmDistance) * scale
+        let visitRadius = max(c.visitRadius * spread * palm, c.minVisitRadius) * scale
 
         // Tiles (chosen around the pen on the page as of the last frame), then this frame's page drift.
-        let tilesToProcess = chooseTiles(pen: penDesk.map { $0 - pageDrift }, palm: palm, scale: scale, now: now)
+        let tilesToProcess = chooseTiles(pen: penDesk.map { $0 - pageDrift }, radius: visitRadius, now: now)
         let moved = align(
             tiles: tilesToProcess, frame: frame, mapping: mapping,
             nearOccluders: occluders.grown(by: c.alignClearance * palm), pen: penDesk.map { $0 - pageDrift },
@@ -297,7 +309,7 @@ public struct InkCapture: Sendable {
 
         // Visits.
         if pen.down || pen.probability >= c.lenientProbability, let p = penPage {
-            let r = max(c.visitRadius * palm, c.minVisitRadius) * scale
+            let r = visitRadius
             var from = p
             if let last = lastVisit, now - last.frame <= Int32(c.maxVisitGapFrames),
                 last.point.distance(to: p) <= c.maxVisitJump * palm * scale
@@ -316,7 +328,11 @@ public struct InkCapture: Sendable {
         let context = TileContext(
             frame: frame, mapping: mapping, occluders: occluders, now: now, pen: penPage, confirmRadius: confirmRadius,
             judging: now > unsettledUntil && pendingJumpFrame != now)
+        let pending = pendingTiles(excluding: tilesToProcess, now: now)
         for t in tilesToProcess where processTile(t, context, credits: &credits) { tiles.append(tileContents(t)) }
+        var pendingContext = context
+        pendingContext.keepStructure = true
+        for t in pending where processTile(t, pendingContext, credits: &credits) { tiles.append(tileContents(t)) }
         guard !tiles.isEmpty || !credits.isEmpty else { return nil }
         return CapturedInkUpdate(
             rasterWidth: rasterW, rasterHeight: rasterH, tiles: tiles, strokeCredits: credits)
@@ -347,6 +363,8 @@ public struct InkCapture: Sendable {
         tileRows = (rasterH + c.tileSize - 1) / c.tileSize
         let tiles = tileColumns * tileRows
         tileVisit = [Int32](repeating: Self.unknown, count: tiles)
+        tilePending = [Int32](repeating: Self.unknown, count: tiles)
+        tilePendingRead = [Int32](repeating: Self.unknown, count: tiles)
         strokeRing = [Int32](repeating: -1, count: Self.strokeRingSize)
         strokeRingFrame = [Int32](repeating: Self.unknown, count: Self.strokeRingSize)
         let side = c.tileSize + 2 * (c.ridgeDistance + c.slack)
@@ -378,6 +396,39 @@ public struct InkCapture: Sendable {
         return pts.reduce(Vec2.zero, +) / Double(pts.count) * imageSize
     }
 
+    /// Where the pen tip is (pixel space) and how uncertain that is. A tip from image evidence is taken as is (and
+    /// refreshes the pen axis); a missing or estimated one (`InkCapturePen.estimated`: held or extrapolated by the
+    /// tracker) is re-estimated from the grip and the last seen axis for up to `tipMemoryFrames`, else the tracker's
+    /// estimate is used. `spread` (1 for a seen tip) grows linearly to `maxSpread` over `spreadFrames` frames since the
+    /// last seen tip: it scales the visit corridor, the nib and pen exclusions and the confirmation distance.
+    private mutating func penEstimate(_ pen: InkCapturePen, grip: Vec2?, palm: Double, imageSize: Vec2, now: Int32)
+        -> (tip: Vec2?, spread: Double)
+    {
+        let c = configuration
+        let tipPx = pen.tip.map { $0 * imageSize }
+        if let tipPx, !pen.estimated {
+            if let grip, grip.distance(to: tipPx) > 1 {
+                lastAxis = (grip - tipPx).normalized
+                lastLength = grip.distance(to: tipPx)
+                lastAxisFrame = now
+            } else if let axis = pen.axis {
+                lastAxis = axis.normalized
+                lastLength = lastLength ?? 0.6 * palm
+                lastAxisFrame = now
+            }
+            lastSeenTipFrame = now
+            return (tipPx, 1)
+        }
+        // Short gaps are bridged by joined visits (`maxVisitGapFrames`); past them the corridor widens.
+        let since = Double(now - lastSeenTipFrame - Int32(c.maxVisitGapFrames))
+        let grow = min(max(since / Double(max(c.spreadFrames, 1)), 0), 1)
+        let spread = 1 + (max(c.maxSpread, 1) - 1) * grow
+        if let grip, let axis = lastAxis, let length = lastLength, now - lastAxisFrame <= Int32(c.tipMemoryFrames) {
+            return (grip - axis * length, spread)
+        }
+        return (tipPx, spread)
+    }
+
     // MARK: - Geometry
 
     /// Image pixel → desk raster pixel.
@@ -397,7 +448,7 @@ public struct InkCapture: Sendable {
 
     /// This frame's tiles: those touching the visit corridor around `pen` (page raster), then a budget of recently
     /// visited ones, then a budget of page-refresh ones (both round-robin).
-    private mutating func chooseTiles(pen: Vec2?, palm: Double, scale: Double, now: Int32) -> [Int] {
+    private mutating func chooseTiles(pen: Vec2?, radius r: Double, now: Int32) -> [Int] {
         let c = configuration
         let tileCount = tileColumns * tileRows
         var chosen = [Bool](repeating: false, count: tileCount)
@@ -405,7 +456,6 @@ public struct InkCapture: Sendable {
         var order: [Int] = []
         if let p = pen {
             // Tiles touching the visit corridor around the pen.
-            let r = max(c.visitRadius * palm, c.minVisitRadius) * scale
             let t = Double(c.tileSize)
             let c0 = max(Int(((p.x - r) / t).rounded(.down)), 0)
             let c1 = min(Int(((p.x + r) / t).rounded(.down)), tileColumns - 1)
@@ -449,6 +499,28 @@ public struct InkCapture: Sendable {
         }
 
         return near + order
+    }
+
+    /// Tiles (not in `excluding`) that showed new ink on undecided pixels within `pendingFrames` and were not read as
+    /// pending within `pendingInterval` frames, up to `pendingTilesPerFrame` of them (round-robin).
+    private mutating func pendingTiles(excluding: [Int], now: Int32) -> [Int] {
+        let c = configuration
+        let count = tilePending.count
+        guard c.pendingTilesPerFrame > 0, count > 0 else { return [] }
+        let taken = Set(excluding)
+        var out: [Int] = []
+        var scanned = 0
+        while out.count < c.pendingTilesPerFrame, scanned < count {
+            let t = pendingCursor
+            pendingCursor = (pendingCursor + 1) % count
+            scanned += 1
+            guard now - tilePending[t] <= Int32(c.pendingFrames), now - tilePendingRead[t] >= Int32(c.pendingInterval),
+                !taken.contains(t)
+            else { continue }
+            tilePendingRead[t] = now
+            out.append(t)
+        }
+        return out
     }
 
     /// Tile containing raster point `p`, nil outside the raster.

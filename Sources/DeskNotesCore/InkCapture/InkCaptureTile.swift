@@ -15,6 +15,9 @@ extension InkCapture {
         var confirmRadius: Double
         /// Whether this frame's readings may count toward and decide new ink (not while the page is moving).
         var judging: Bool
+        /// Leave the alignment structure of blank and old pixels alone (a pending tile's extra reading: the regular
+        /// schedule sets it).
+        var keepStructure = false
     }
 
     /// Samples and judges tile `t` (page raster) and adds its drift evidence; returns whether any ink was captured.
@@ -126,6 +129,7 @@ extension InkCapture {
         let cleanRatio = c.cleanRatio
         let cleanMax = c.cleanMaxRatio
         let cleanRidge = c.cleanRidge
+        let keepStructure = context.keepStructure
         let confirm = c.confirmReadings
         let darken = c.darkenRate
         let brighten = c.brightenRate
@@ -139,6 +143,7 @@ extension InkCapture {
         let ring = strokeRing
         let ringFrame = strokeRingFrame
         var changed = false
+        var pending = false
         ratio.withUnsafeBufferPointer { q in
             current.withUnsafeBufferPointer { cur in
                 pixels.withUnsafeMutableBufferPointer { px in
@@ -170,6 +175,7 @@ extension InkCapture {
                                     let level = UInt8(min(max(qc * 255, 0), 255))
                                     if px[g].run == 0 { px[g].firstDark = now }
                                     px[g].darkest = min(px[g].darkest, level)
+                                    pending = true
                                     // Only readings away from the pen confirm: near it, the nib, its cone and the
                                     // apex of its shadow are thin dark lines too.
                                     let dx = Double(x) + 0.5 - penX
@@ -199,7 +205,9 @@ extension InkCapture {
                                         px[g].reference = v
                                         px[g].run = 0
                                         px[g].darkest = 255
-                                        if px[g].structure == 0 { px[g].structure = UInt8(min(max(v, 1), 255)) }
+                                        if !keepStructure, px[g].structure == 0 {
+                                            px[g].structure = UInt8(min(max(v, 1), 255))
+                                        }
                                     }
                                     continue
                                 }
@@ -212,7 +220,9 @@ extension InkCapture {
                                     qc >= cleanRatio && ridge < cleanRidge
                                     && RidgeFilter.contrast(cur, ci, rawOffsets) < cleanRidge
                                 let isClean = blank && qc <= cleanMax
-                                if blank, px[g].structure == 0 { px[g].structure = UInt8(min(max(v, 1), 255)) }
+                                if blank, !keepStructure, px[g].structure == 0 {
+                                    px[g].structure = UInt8(min(max(v, 1), 255))
+                                }
                                 if isClean {
                                     px[g].clean = now
                                     px[g].run = 0
@@ -230,6 +240,7 @@ extension InkCapture {
                 }
             }
         }
+        if pending { tilePending[t] = now }
         return changed
     }
 
