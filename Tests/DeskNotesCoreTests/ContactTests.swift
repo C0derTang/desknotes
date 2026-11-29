@@ -178,7 +178,7 @@ enum ContactHarness {
             if condition.preInked { frames[i].spec.inkStrokes = strokeList }
             if condition.realPaper {
                 let t = Double(i)
-                frames[i].spec.desk = .linedPaper(spacing: 24)
+                frames[i].spec.desk = .ruledPaper(spacing: 24)
                 frames[i].spec.deskOffset = Vec2(2.5 * sin(t / 9), 2 * sin(t / 13 + 1))
                 frames[i].spec.handHeightMM = 45
                 frames[i].spec.blurSigma = 1.6
@@ -191,7 +191,7 @@ enum ContactHarness {
             frames[i].spec.pen?.bodyColor = color
         }
         return Scenario(
-            frames: frames, lift: lift, desk: condition.realPaper ? "linedPaper" : deskName, lightAngle: lightAngle,
+            frames: frames, lift: lift, desk: condition.realPaper ? "ruledPaper" : deskName, lightAngle: lightAngle,
             strokes: strokeList.count, rng: rng)
     }
 

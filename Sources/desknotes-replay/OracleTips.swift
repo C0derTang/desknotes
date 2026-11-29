@@ -102,10 +102,12 @@ struct OracleTipTrack {
 /// stage can be tuned on its own. The real detector still runs every frame; its axis is reused when it agrees.
 struct OracleTipDetector: PenTipDetecting {
     var track: OracleTipTrack
-    var detector = PenTipDetector()
+    /// The real tip stage (it keeps running, so its temporal state and any shared pen-trace context stay current).
+    var detector: any PenTipDetecting
 
-    init(labels: InkOnsetLabels) {
+    init(labels: InkOnsetLabels, detector: any PenTipDetecting) {
         track = OracleTipTrack(labels: labels)
+        self.detector = detector
     }
 
     mutating func detect(_ frame: FrameInput, handIndex: Int?) -> PenTipEstimate? {

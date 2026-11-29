@@ -7,7 +7,7 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
     let reader = try RecordingReader(directory: dir)
     let labels = try options.labels.map(loadLabels)
     var stages = makeStages(options)
-    if options.oracleTips, let labels { stages.tip = OracleTipDetector(labels: labels) }
+    if options.oracleTips, let labels { stages.tip = OracleTipDetector(labels: labels, detector: stages.tip) }
     let oracle = options.oracleTips ? labels.map(OracleTipTrack.init) : nil
     var engine = makeEngine(stages)
     var dump = SignalDump()
