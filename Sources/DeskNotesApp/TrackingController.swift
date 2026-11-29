@@ -213,8 +213,8 @@ final class TrackingController: @unchecked Sendable {
             settings = newSettings
         }
         if let newMapping {
-            engine.mapping = newMapping
-            engine.reset()
+            // Rebuilt (a fresh engine is a reset) so the pen stages' direction prior follows the new calibration.
+            engine = StageFactory.makeEngine(settings: settings, mapping: newMapping)
             engineWasReset = true
         }
         if reset {

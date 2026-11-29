@@ -8,11 +8,12 @@ import Foundation
 ///   landmarks off by a large fraction of the palm, the index finger looking straight from above). When the
 ///   landmarks only loosely suggest a grip — a thumb or index tip present, and the two within
 ///   `maxProposalPinchRatio` palm sizes when both are — the pen is looked for in the image with `PenTraceDetector`
-///   (Desk View direction prior, skin-exit requirement — see `PenTraceContext`): a traced body that leaves the fingers, ends
-///   `minPenLength`…`maxPenLength` palm sizes from the grip at a tip that is not on skin, and stands out from the
-///   desk on both sides is evidence. `Evidence.isStrong` (higher confidence / support / contrast) is what a hand
-///   needs to *become* a pen grip; weak evidence only keeps an existing one (hysteresis, see
-///   `HandRoleClassifier`, which also requires consecutive frames of evidence).
+///   (the context's direction prior and skin-exit switch — see `PenTraceContext`): a traced body that leaves the
+///   fingers (or, without a visible skin exit, the fallback trace's pen-like body), ends `minPenLength`…`maxPenLength`
+///   palm sizes from the grip at a tip that is not on skin, and stands out from the desk on both sides is evidence.
+///   `Evidence.isStrong` (higher confidence / support / contrast, and for the fallback trace a dark nib) is what a
+///   hand needs to *become* a pen grip; weak evidence only keeps an existing one (hysteresis, see
+///   `HandRoleClassifier`, which also requires several recent frames of evidence).
 public struct PenGripClassifier: Sendable {
     /// Thresholds (hand-relative, see `HandMetrics`).
     public struct Parameters: Sendable {
@@ -29,7 +30,7 @@ public struct PenGripClassifier: Sendable {
         public var weakConfidence: Double = 0.35
         /// Strong / weak evidence: minimum fraction of the grip → tip span supported by a pen-wide bar.
         public var strongSupport: Double = 0.75
-        public var weakSupport: Double = 0.55
+        public var weakSupport: Double = 0.5
         /// Strong / weak evidence: minimum median luma contrast (8-bit) of the pen body against the desk on both
         /// sides, measured over `contrastLength` palm sizes behind the tip.
         public var strongContrast: Double = 15
@@ -39,8 +40,9 @@ public struct PenGripClassifier: Sendable {
         public var minPenLength: Double = 0.25
         public var maxStrongPenLength: Double = 1.4
         public var maxPenLength: Double = 1.8
-        /// Direction the tip usually points from the grip (pixel space); Desk View writers sit at the bottom.
-        public var directionPrior: Vec2? = Vec2(0, -1)
+        /// Strong evidence from the fallback trace (no visible skin exit): the nib's darkest point at most this
+        /// fraction of the desk's luma (`PenTraceDetector.nibDarkness`).
+        public var maxFallbackNibDarkness: Double = 0.45
 
         /// Default parameters.
         public init() {}
@@ -97,7 +99,11 @@ public struct PenGripClassifier: Sendable {
             let grip = PenGeometry.gripPoint(hand, imageSize: size)
         else { return nil }
         let skin = context?.skinExitApplies(frame) ?? true
-        let tracer = PenTraceDetector(directionPrior: parameters.directionPrior, requireSkinExit: skin)
+        // The direction prior is the context's (shared with the tip stage); Desk View's default without one.
+        let direction =
+            context.map { $0.directionPrior(imageSize: size) }
+            ?? PenTraceContext.pixelDirection(PenTraceContext.defaultImageDirection, imageSize: size)
+        let tracer = PenTraceDetector(directionPrior: direction, requireSkinExit: skin)
         let priorEstimate = prior.map { PenTipEstimate(position: $0, confidence: 1, source: .imageTrace) }
         let traced = tracer.traceDetailed(frame, hand: hand, prior: priorEstimate)
         context?.store(traced, frame, handIndex: handIndex)
@@ -113,9 +119,12 @@ public struct PenGripClassifier: Sendable {
             PenGeometry.bodyContrast(
                 frame.image, tip: tip, axis: axis, width: result.width, length: p.contrastLength * scale))
         guard contrast >= p.weakContrast else { return nil }
+        // A fallback trace (no visible skin exit) also needs a dark nib to be strong: without the skin exit, blurred
+        // finger edges and hand-shadow bands are pen-like too.
+        let nibOK = result.path != .fallback || (result.nibDarkness ?? 1) <= p.maxFallbackNibDarkness
         let strong =
             confidence >= p.strongConfidence && result.support >= p.strongSupport && contrast >= p.strongContrast
-            && length <= p.maxStrongPenLength
+            && length <= p.maxStrongPenLength && nibOK
         return Evidence(tip: result.estimate, isStrong: strong)
     }
 
