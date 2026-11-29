@@ -112,8 +112,10 @@ extension InkCapture {
     static let splitTolerance = 0.3
     static let maxHalfGap = 1.5
 
-    /// In-basin frames that clear a doubt about the registration (see `align`).
+    /// In-basin frames that clear a doubt about the registration (see `align`), the usual curvature excess they are
+    /// held against capped at `calmCurvatureCap`.
     static let calmFrames = 10
+    static let calmCurvatureCap = 4.0
 
     /// Largest |log residual| one alignment point contributes.
     static let alignResidualClamp: Float = 0.2
@@ -172,7 +174,10 @@ extension InkCapture {
         }
         // A doubt: raised by a sudden mismatch off any basin (a knock the search may not have found), cleared by a
         // jump, by a frame whose own registration fits (see `fits`), or once `calmFrames` frames sit in a basin.
-        if doubtLevel != nil, excess >= Self.basinShare * usual {
+        // (Against a usual curvature capped at `calmCurvatureCap`: right after writing it is high, from the fresh
+        // structure near the pen, and would keep a calm, still page in doubt.)
+        let calmBasin = excess >= Self.basinShare * min(usual, Self.calmCurvatureCap)
+        if doubtLevel != nil, calmBasin {
             calmSeen += 1
             if calmSeen >= Self.calmFrames { doubtLevel = nil }
         }
@@ -211,7 +216,7 @@ extension InkCapture {
             let limit = Self.jumpSurge * base * Float(count)
             let enough = (1 - c.alignHysteresis) * still
             doubting = true
-            smoothFits = explained <= limit && excess >= Self.basinShare * usual
+            smoothFits = explained <= limit && calmBasin
             ownFits = fineCost <= limit || fineCost <= enough
             halvesFit = halvesCost <= limit || halvesCost <= enough
             if frameShift != .zero, frameSure ? ownFits : (halves && halvesFit) { doubtLevel = nil }
