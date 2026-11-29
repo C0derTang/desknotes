@@ -250,7 +250,13 @@ public struct ContactEstimator: ContactEstimating {
         }
         pen.coneLength = 0.08 * pen.length
         let along = PenLineRefiner.refineAlongAxis(pen, image: frame.image)
-        if along.implausible { return rejectedTip(frame, pen: initial, palm: palm, reason: 2) }
+        if along.implausible {
+            // The pen body begins well behind the estimate (it overshot the nib onto the shadow or the desk ahead):
+            // fresh ink is looked for where the body begins, i.e. around the nib, not around the estimate.
+            var probe = initial
+            if along.shift > 0 { probe.tip = initial.tip + axis * along.shift }
+            return rejectedTip(frame, pen: probe, palm: palm, reason: 2)
+        }
         pen = along.pen
         // A tip estimate that is not at the end of the pen body (it slid onto the shadow's tip or into the desk ahead)
         // says nothing about contact: the frame is skipped. A dark strip continuing past a tip that had to be corrected
@@ -263,7 +269,8 @@ public struct ContactEstimator: ContactEstimating {
             Self.maskShadow(pen, reading: shadowReading, into: &mask)
         }
         let inkReading = ink.update(
-            tip: pen.tip, frame: frameIndex, roi: roi, background: background, mask: mask, palm: palm)
+            tip: pen.tip, frame: frameIndex, roi: roi, background: background, mask: mask, palm: palm, pen: pen,
+            isDown: hysteresis.isDown)
         let onsetReading = onset.update(
             tip: pen.tip, frame: frameIndex, roi: roi, background: background, mask: mask, palm: palm)
         ink.markKeepOut(&mask, frame: frameIndex, palm: palm)
@@ -385,7 +392,8 @@ public struct ContactEstimator: ContactEstimating {
     }
 
     /// A tip the pen-geometry check rejected: the shadow is not read (the estimate may be on the shadow's tip, or off
-    /// the pen), but fresh ink around the raw estimate still is. Ink appearing there (the pen is writing at the estimate
+    /// the pen), but fresh ink around `pen.tip` still is (the raw estimate, or where the pen body begins when the
+    /// estimate overshot it). Ink appearing there (the pen is writing at the estimate
     /// after all) is fused on its own with the state prior; otherwise — including a clean trail, which a jumping estimate
     /// fakes — the frame counts as a rejected tip (`missingTip`). The background model is not updated: the pen may lie elsewhere.
     private mutating func rejectedTip(

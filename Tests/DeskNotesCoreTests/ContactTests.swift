@@ -50,6 +50,10 @@ enum ContactHarness {
         var preInked = false
         /// Starting `ContactEstimator.shadowAgreement` (nil = the default).
         var initialShadowAgreement: Double?
+        /// Tip estimates this many px past the nib along the pen axis (as the real detector often lands on the
+        /// shadow or desk ahead of the nib), on top of the tip model's error, on a `tipOvershootRate` share of frames.
+        var tipOvershoot = 0.0
+        var tipOvershootRate = 0.7
     }
 
     struct FrameResult: Sendable {
@@ -244,6 +248,9 @@ enum ContactHarness {
                         errorPx += toShadow.normalized * jump
                     }
                 }
+                if condition.tipOvershoot > 0, rng.nextUnit() < condition.tipOvershootRate {
+                    errorPx -= pen.axis * condition.tipOvershoot
+                }
                 let noisy = t + errorPx / size
                 let angle = pen.axisAngle + 0.03 * rng.nextGaussian()
                 tip = PenTipEstimate(
@@ -326,15 +333,17 @@ enum ContactHarness {
         var p90DownLatency = 0
         var p90UpLatency = 0
         var missedStrokes = 0
+        /// Missed strokes other than each scenario's first one.
+        var missedAfterFirst = 0
         var meanMilliseconds = 0.0
         var maxMilliseconds = 0.0
 
         var description: String {
             String(
                 format:
-                    "F1 %.3f (P %.3f R %.3f) | segments ok %.0f%% | false segs %d | short(<5) segs %d | missed strokes %d | down lat mean %.2f p90 %d | up lat mean %.2f p90 %d | %.2f ms/frame (max %.1f)",
+                    "F1 %.3f (P %.3f R %.3f) | segments ok %.0f%% | false segs %d | short(<5) segs %d | missed strokes %d (%d after the first) | down lat mean %.2f p90 %d | up lat mean %.2f p90 %d | %.2f ms/frame (max %.1f)",
                 f1, precision, recall, segmentAccuracy * 100, falseSegments, shortSegments, missedStrokes,
-                meanDownLatency,
+                missedAfterFirst, meanDownLatency,
                 p90DownLatency, meanUpLatency, p90UpLatency, meanMilliseconds, maxMilliseconds)
         }
     }
@@ -360,10 +369,11 @@ enum ContactHarness {
             m.shortSegments += detSegs.filter { $0.length < 5 }.count
             m.falseSegments +=
                 detSegs.filter { d in !trueSegs.contains { $0.end >= d.start && $0.start <= d.end } }.count
-            for ts in trueSegs {
+            for (k, ts) in trueSegs.enumerated() {
                 let overlapping = detSegs.filter { $0.end >= ts.start && $0.start <= ts.end }
                 guard let first = overlapping.first, let last = overlapping.last else {
                     m.missedStrokes += 1
+                    if k > 0 { m.missedAfterFirst += 1 }
                     continue
                 }
                 m.downLatencies.append(first.start - ts.start)
@@ -508,10 +518,20 @@ enum ContactHarness {
         let c = Self.evaluate(crossing, seeds: crossingSeeds, tag: "crossingInk0.4")
         let driftF1: Double = d.f1
         let crossingSegments: Double = c.segmentAccuracy
+        let crossingUp: Double = c.meanUpLatency
+        #if DEBUG
+            // Seeds 2 and 7 are the slowest releases of the eight (an unobservable shadow while the lift uncovers fresh
+            // ink): their mean is held to a correspondingly looser bound.
+            let crossingUpBound = Self.reportsEnabled ? 4.0 : 5.5
+        #else
+            let crossingUpBound = 4.0
+        #endif
         #expect(driftF1 >= 0.88)
         #expect(d.falseSegments == 0)
         #expect(c.falseSegments == 0)
         #expect(crossingSegments >= 0.75)
+        // A lift over crossing ink releases within 4 frames on average (was 4.2, with a 10-frame hover tail on seed 7).
+        #expect(crossingUp <= crossingUpBound)
     }
 
     /// Ruled paper sliding under the hand (±2.5 px), a big soft hand shadow, heavy blur: the rules and the sliding
@@ -559,9 +579,9 @@ enum ContactHarness {
         #expect(hoveringMean <= 1)
     }
 
-    /// A muted shadow (as after a stretch where it kept contradicting fresh ink) comes back when ink gives no evidence:
-    /// retracing old ink (no fresh ink at all, the shadow is the only cue), a muted start ends with a trusted shadow and
-    /// misses at most the first stroke of each scenario more than a trusted start does.
+    /// Retracing old ink (no fresh ink at all): a trusted start finds the strokes (a trail over old ink is not read as
+    /// clean desk), and a muted shadow (as after a stretch where it kept contradicting fresh ink) comes back — it ends
+    /// trusted and, after each scenario's first stroke, misses at most one stroke more than a trusted start.
     @Test func mutedShadowRecoversWhenWritingOverOldInk() {
         var trusted = ContactHarness.Condition(shadowStrength: 0.4)
         trusted.preInked = true
@@ -574,16 +594,41 @@ enum ContactHarness {
         #endif
         let reference = Self.evaluate(trusted, seeds: seeds, tag: "trustedOverOldInk0.4")
         let results = ContactHarness.runAll(seeds, condition: muted)
+        ContactHarness.dump(results, tag: "mutedOverOldInk0.4")
         let m = ContactHarness.metrics(results)
         print("[contact] mutedOverOldInk0.4 (\(seeds.count) scenarios): \(m)")
         let finalAgreement = results.compactMap { $0.frames.last(where: { $0.signals["shadowAgreement"] != nil }) }
             .map { $0.signals["shadowAgreement"] ?? 0 }
         let lowest: Double = finalAgreement.min() ?? 0
-        let missedBound = reference.missedStrokes + seeds.count
+        let referenceF1: Double = reference.f1
+        let missedLaterBound = reference.missedAfterFirst + 1
         let falseBound = reference.falseSegments + 1
+        #expect(referenceF1 >= 0.88)
+        #expect(reference.missedStrokes <= 1)
+        #expect(reference.falseSegments == 0)
         #expect(lowest >= 0.6)
-        #expect(m.missedStrokes <= missedBound)
+        #expect(m.missedAfterFirst <= missedLaterBound)
         #expect(m.falseSegments <= falseBound)
+    }
+
+    /// Tip estimates 16 px past the nib on 70 % of frames, beyond the largest along-axis correction (as on the real
+    /// recording, where the detector often lands on the shadow or desk ahead of the nib and most tips are rejected): fresh
+    /// ink is then looked for where the pen body begins rather than around the estimate, so writing is still found.
+    @Test func overshootingTipsStillFindFreshInk() {
+        var condition = ContactHarness.Condition(shadowStrength: 0.4)
+        condition.tipOvershoot = 16
+        #if DEBUG
+            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 1))
+        #else
+            let seeds = Array(Self.seeds.prefix(10))
+        #endif
+        let m = Self.evaluate(condition, seeds: seeds, tag: "overshoot16")
+        let recall: Double = m.recall
+        // Release, 10 seeds: recall 0.75 (0.66 judging ink around the estimate), no missed stroke (was 1). The two
+        // false segments are 3-frame re-triggers just after a lift, as many as without the probe at the body start.
+        #expect(recall >= 0.72)
+        #expect(m.missedStrokes == 0)
+        #expect(m.falseSegments <= 2)
     }
 
     /// Ink-onset bookkeeping: a pixel that appeared does not appear again while it stays ink, but once the page shows
@@ -649,16 +694,14 @@ enum ContactHarness {
     /// its fallback trace (#67).
     static func defaultDetector() -> any PenTipDetecting { PenTipDetector() }
 
-    /// With the default detector, two short false segments remain (seed 27: 3–6 frames just after a lift, 0.5–4 mm
-    /// above the paper, with tips within 10 px) — contact timing at the lift, not tip errors; the bound is 1 per 15
-    /// scenarios.
-    @Test(.enabled(if: realDetectorEnabled)) func realDetectorVisibleShadowRarelyWritesInTheAir() {
+    /// With the default detector (seed 27: a white pen pushed away from the grip, whose body over its own trail used
+    /// to read as clean desk, releasing early and re-triggering at the lift) no stroke is written in the air.
+    @Test(.enabled(if: realDetectorEnabled)) func realDetectorVisibleShadowDoesNotWriteInTheAir() {
         var condition = ContactHarness.Condition(shadowStrength: 0.4)
         condition.detector = { Self.defaultDetector() }
         let m = Self.evaluate(condition, tag: "detector0.4")
         let f1: Double = m.f1
-        let falseBound = max(1, Self.seeds.count / 15)
-        #expect(m.falseSegments <= falseBound)
+        #expect(m.falseSegments == 0)
         #expect(m.missedStrokes == 0)
         #expect(f1 >= 0.9)
     }
@@ -941,6 +984,20 @@ enum ContactHarness {
         #expect(h.isDown)
         _ = step(nil)
         #expect(!step(nil))
+        // While down, an ambiguous frame between the thresholds neither counts toward going up nor resets the streak;
+        // a frame at or above the down threshold does.
+        _ = step(0.9)
+        _ = step(0.9)
+        _ = step(0.9)
+        #expect(step(0.1))
+        #expect(step(0.5))
+        #expect(!step(0.1))
+        _ = step(0.9)
+        _ = step(0.9)
+        _ = step(0.9)
+        #expect(step(0.1))
+        #expect(step(0.7))
+        #expect(step(0.1))
     }
 
     @Test func handScaleNeedsAllThreePalmJoints() {
