@@ -3,12 +3,14 @@ import Foundation
 /// Ground truth derived from ink onset: pen-down intervals (in the recording's own timestamps, seconds) and tip
 /// positions (image space). JSON: `{"intervals": [{"start": t0, "end": t1}], "tips": [{"t": t, "x": nx, "y": ny}]}`.
 ///
-/// Time convention (fresh ink is first seen 0–2 frames after the nib passed; nib, pen body and blur hide it):
+/// Time convention. Each ink pixel's onset is the frame its ink was laid: the frame it first read as ink, or, when the
+/// nib, pen body or shadow hid it until later, the nib's last ink-like reading inside that hidden gap.
 /// - interval start = the first frame with new ink, shifted back `round(revealLagFrames)` = 1 frame (estimated
 ///   touch time);
 /// - interval end = the last frame with new ink (not shifted);
-/// - tips = centroids of each frame's new ink, dated half a frame plus `revealLagFrames` (1.2 frames in all) before
-///   the frame the ink appeared in, interpolated onto frame times.
+/// - tips = centroids of the ink first seen clean in each frame (ink hidden for longer than `maxTipRevealFrames`
+///   after its onset is left out), dated half a frame plus `revealLagFrames` (1.2 frames in all) before that frame
+///   (fresh ink is first seen 0–2 frames after the nib passed), interpolated onto frame times.
 /// Transitions are therefore uncertain by about a frame: score contact with `ReplayMetrics.toleranceConfusion`.
 /// `tips` may be absent in the JSON (decodes as empty).
 public struct InkOnsetLabels: Sendable, Codable, Equatable {
@@ -57,12 +59,14 @@ public struct InkOnsetLabels: Sendable, Codable, Equatable {
     }
 }
 
-/// One reference ink pixel and the frame its ink first appeared (kept onsets only).
+/// One reference ink pixel and the frame its ink was laid (kept onsets only).
 public struct InkPixelOnset: Sendable, Equatable {
     public var x: Int
     public var y: Int
     /// Frame index (order of `InkOnsetLabeler.observe`) of the ink onset.
     public var frame: Int
+    /// Frame the ink was first seen clean (≥ `frame`); -1 when it was hidden for longer than `maxOnsetGapFrames`.
+    public var seen: Int
 }
 
 /// Everything the labeler derived, per frame and per ink pixel.
@@ -82,7 +86,8 @@ public struct InkOnsetResult: Sendable {
     /// Per frame: mean estimated paper drift (pixels) of the frame relative to the reference over the alignment
     /// tiles.
     public var shifts: [Vec2]
-    /// Candidate pixels dropped, by reason ("preexisting", "poor_fit", "hidden_onset", "incoherent", …).
+    /// Candidate pixels dropped, by reason ("preexisting", "poor_fit", "hidden_onset", "still_nib", "incoherent",
+    /// "out_of_order", …).
     public var rejected: [String: Int]
     /// Labels in the JSON format (image-space tips).
     public var labels: InkOnsetLabels
@@ -96,18 +101,26 @@ public struct InkOnsetResult: Sendable {
 ///    margins and holes cancel out (with `blankShiftTolerance` px of slack for paper drift).
 /// 2. Paper drift: the page slides and bends under the hand, so each frame is aligned to the reference per tile
 ///    (integer shift maximizing the ridge response on rules, margins and ink, with hysteresis).
-/// 3. Per frame (`observe`), each ink pixel reads *ink* (ridge ≥ `inkFraction` of the reference's, in full light),
-///    *not ink* (ridge ≤ `notInkFraction` of it) or *unobserved*: skin (redder), much brighter/darker than the
-///    reference, something dark right next to it (nib, pen, shadow edge), or an ambiguous (blurred) reading.
-/// 4. Onset (`finish`): a weighted step fit over the observed readings. Readings where already-inked neighbors read
-///    "not ink" (a pale pen body over ink) are discarded first. Pixels that were ink from the start, fit poorly,
-///    were unobserved for more than `maxOnsetGapFrames` before the step, or whose onset no neighbor shares are dropped.
+/// 3. Per frame (`observe`), each ink pixel reads *ink* (ridge ≥ `inkFraction` of the reference's), *not ink*
+///    (ridge ≤ `notInkFraction` of it), both only in full light, or *unobserved*: skin (redder), much brighter than
+///    the reference, in shade (a shadow or an opaque pen body over fresh ink looks like clean paper in shade), next to
+///    something dark (nib, pen, shadow edge), or an ambiguous (blurred) reading. Unobserved readings with an ink-like
+///    ridge are kept apart as *ink-like*: the nib passing over the pixel (or a thin pen cone or shadow tip).
+/// 4. Onset (`finish`): a weighted step fit over the observed readings gives the frame the ink was first seen.
+///    "Not ink" readings where already-inked neighbors read "not ink" (a pale pen body over ink) are discarded first.
+///    When the pixel was unobserved right before that, the ink was laid in the hidden gap: the onset is back-dated to
+///    the last ink-like reading in it (the nib laying the ink; the pen body and shadow then sat on it), up to
+///    `maxHiddenFrames`. Pixels that were ink from the start, fit poorly, were hidden for more than
+///    `maxOnsetGapFrames` with no ink-like reading, had ink-like readings spread over more than `maxStillNibFrames`
+///    (a still nib hovering over the spot: the touch could be anywhere in it), whose onset no neighbor shares, or that
+///    are dated well apart from most ink around them (`agreementFraction`: revealed late, not drawn then) are dropped.
 /// 5. Per onset frame only the largest new-ink cluster counts. Frames with ≥ `minPixelsPerFrame` new pixels are down,
-///    gaps ≤ `mergeGapFrames` merge, small intervals are dropped. Tips interpolate the track of cluster centroids
-///    (each dated half a frame plus `revealLagFrames` before its onset frame), minus outliers and kinks.
+///    gaps ≤ `mergeGapFrames` merge, small intervals are dropped. Tips interpolate the track of centroids of each
+///    frame's largest cluster of ink first seen clean then (dated half a frame plus `revealLagFrames` earlier), minus
+///    outliers and kinks.
 ///
 /// Pure and deterministic; memory is one byte per ink pixel per frame. Validated on paper only: on the synthetic wood
-/// desk (white pen on dark wood) it gives F1 ≈ 0.85 and tip p95 ≈ 33 px.
+/// desk (white pen on dark wood) it gives F1 ≈ 0.8 and tip p95 ≈ 35 px.
 public struct InkOnsetLabeler: Sendable {
     /// Tunables (pixel units at the analysis resolution).
     public struct Parameters: Sendable {
@@ -142,8 +155,9 @@ public struct InkOnsetLabeler: Sendable {
         /// ... and at least this absolute ridge contrast.
         public var minInkContrast = 0.08
         /// A frame shows *no* ink only below this fraction of the reference's ridge contrast; readings between the
-        /// two fractions (blurred or defocused ink) are treated as unobserved.
-        public var notInkFraction = 0.25
+        /// two fractions (blurred or defocused ink, or the faint texture of a pen body lying on ink) are treated as
+        /// unobserved.
+        public var notInkFraction = 0.15
         /// Ring radius (pixels) of the occlusion test.
         public var ringRadius = 4
         /// Occluded when the ring is this much brighter than the (exposure-normalized) reference.
@@ -156,10 +170,19 @@ public struct InkOnsetLabeler: Sendable {
         /// Ink readings need the ring at least this bright relative to the (exposure-normalized) reference: ink is
         /// only confirmed outside shadows, whose thin parts (the pen's cone) look like lines.
         public var inkMinRing = 0.75
+        /// "Not ink" readings need the ring at least this bright too: an opaque pen body over fresh ink reads like
+        /// clean paper in shade.
+        public var notInkMinRing = 0.75
         /// Occluded when the ring's redness (r − b) / (r + g + b) exceeds the reference's by this (skin).
         public var occludeRedness = 0.05
-        /// Largest gap (frames) between the last not-ink and first ink observation of a kept onset.
+        /// Largest gap (frames) between the last not-ink and first ink observation of a kept onset without an ink-like
+        /// reading in the gap.
         public var maxOnsetGapFrames = 8
+        /// Largest such gap (frames) when the onset is back-dated to an ink-like reading in it.
+        public var maxHiddenFrames = 30
+        /// Ink-like readings in a hidden gap spread over more frames than this are a still nib (hovering over the spot
+        /// before the stroke, or lifting after it): the pixel is dropped.
+        public var maxStillNibFrames = 5
         /// Readings of a pixel are discarded when at least `minContradictions` already-inked pixels within this
         /// radius (pixels) read "not ink" in the same frame (a pale pen body covering ink).
         public var contradictionRadius = 8
@@ -175,6 +198,11 @@ public struct InkOnsetLabeler: Sendable {
         public var minInkObservations = 3
         /// A kept onset needs an 8-neighbor ink pixel whose onset is within this many frames.
         public var coherenceFrames = 2
+        /// ... and at least `agreementFraction` of the onsets within `agreementRadius` pixels within
+        /// ±`agreementFrames` of it (0 radius disables the test).
+        public var agreementRadius = 4
+        public var agreementFrames = 3
+        public var agreementFraction = 0.25
         /// Frames with at least this many new ink pixels are pen-down.
         public var minPixelsPerFrame = 2
         /// Pen-down runs separated by at most this many frames merge.
@@ -186,9 +214,12 @@ public struct InkOnsetLabeler: Sendable {
         public var clusterRadius = 10.0
         /// Largest plausible tip motion between consecutive frames, pixels.
         public var maxStep = 30.0
-        /// Frames between drawing and the ink's first clean sighting (nib, pen body and motion blur hide it); labels
-        /// are shifted back by this. Calibrated on synthetic scenes.
+        /// Frames between drawing and the ink's first clean sighting (nib, pen body and motion blur hide it): tips
+        /// (from first clean sightings) are dated this much earlier and interval starts move back by it, rounded.
+        /// Calibrated on synthetic scenes.
         public var revealLagFrames = 0.7
+        /// Tips only use ink first seen clean at most this many frames after its onset.
+        public var maxTipRevealFrames = 2
         /// Frames with fewer new ink pixels give no tip sample (but still count as down).
         public var minTipPixels = 4
         /// A tip sample farther than this (pixels) from the line through its neighbors is dropped.
@@ -229,6 +260,14 @@ public struct InkOnsetLabeler: Sendable {
     static let occluded: UInt8 = 0
     static let notInk: UInt8 = 1
     static let ink: UInt8 = 2
+    static let dark: UInt8 = 3
+    static let nonUniform: UInt8 = 4
+    /// Ink-like ridge, but in shade or next to something dark: the nib passing (or a thin pen cone / shadow tip).
+    static let inkLike: UInt8 = 5
+    static let ambiguous: UInt8 = 6
+    static let skin: UInt8 = 7
+    /// No line, but in shade (a shadow, or a pen body over fresh ink).
+    static let shadedNotInk: UInt8 = 8
 
     /// Builds the ink mask from `reference` (all ink visible, no hand) and `blank` (no ink yet; nil when the recording
     /// has no hand-free lead-in — static lines then remain and get dropped as "ink from the start").
@@ -412,6 +451,7 @@ public struct InkOnsetLabeler: Sendable {
         let notFraction = Float(p.notInkFraction)
         let uniform = Float(p.ringUniformity)
         let litRing = Float(p.inkMinRing)
+        let litNotInk = Float(p.notInkMinRing)
         var ratios = [Float](repeating: 0, count: ringOffsets.count)
         var row = [UInt8](repeating: Self.occluded, count: n)
         regionLuma.withUnsafeBufferPointer { lum in
@@ -432,19 +472,28 @@ public struct InkOnsetLabeler: Sendable {
                     redness /= Float(ringOffsets.count)
                     ratios.sort()
                     let ring = 0.5 * (ratios[3] + ratios[4])
-                    if ring > hi || ring < lo || redness - refRedness[k] > redLimit { continue }
+                    if redness - refRedness[k] > redLimit {
+                        row[k] = Self.skin
+                        continue
+                    }
+                    if ring > hi { continue }
                     // Something dark right next to the pixel (pen, nib, a shadow edge) spoils the line test.
                     let uniformRing = ratios[0] >= uniform * ring
-                    if !uniformRing { continue }
                     var best: Float = 0
                     for dy in -a...a {
                         for dx in -a...a { best = max(best, rid[(ly + dy) * rw + lx + dx]) }
                     }
                     if best >= max(minInk, fraction * refRidge[k]) {
                         // Ink only counts in full light: a thin shadow (pen cone) ahead of the tip mimics a line.
-                        if ring >= litRing { row[k] = Self.ink }
+                        row[k] = ring >= litRing && uniformRing ? Self.ink : Self.inkLike
+                    } else if ring < lo {
+                        row[k] = Self.dark
+                    } else if !uniformRing {
+                        row[k] = Self.nonUniform
                     } else if best <= notFraction * refRidge[k] {
-                        row[k] = Self.notInk
+                        row[k] = ring >= litNotInk ? Self.notInk : Self.shadedNotInk
+                    } else {
+                        row[k] = Self.ambiguous
                     }
                 }
             }
@@ -493,11 +542,12 @@ public struct InkOnsetLabeler: Sendable {
         let n = inkX.count
         let frames = timestamps.count
         var onset = [Int](repeating: Rejection.unobserved.rawValue, count: n)
-        for k in 0..<n { onset[k] = fitOnset(pixel: k, frames: frames, states: states) }
+        var seen = [Int](repeating: -1, count: n)
+        for k in 0..<n { onset[k] = fitOnset(pixel: k, frames: frames, states: states).onset }
         // Ink never disappears: where already-inked neighbors read "not ink", something pale (the pen body) covers
-        // the spot. Treat those readings as unobserved and fit again.
+        // the spot. Treat those "not ink" readings as unobserved and fit again.
         let cleaned = maskingContradictions(onsets: onset, frames: frames)
-        for k in 0..<n { onset[k] = fitOnset(pixel: k, frames: frames, states: cleaned) }
+        for k in 0..<n { (onset[k], seen[k]) = fitOnset(pixel: k, frames: frames, states: cleaned) }
         var rejected: [String: Int] = [:]
         for o in onset where o < 0 {
             rejected[Rejection(rawValue: o)?.name ?? "other", default: 0] += 1
@@ -525,16 +575,29 @@ public struct InkOnsetLabeler: Sendable {
                     if o >= 0, abs(Int(o) - onset[k]) <= p.coherenceFrames { supported = true }
                 }
             }
-            if supported { onsets.append(InkPixelOnset(x: Int(inkX[k]), y: Int(inkY[k]), frame: onset[k])) }
+            if supported {
+                onsets.append(InkPixelOnset(x: Int(inkX[k]), y: Int(inkY[k]), frame: onset[k], seen: seen[k]))
+            }
         }
         rejected["incoherent"] = onset.filter { $0 >= 0 }.count - onsets.count
+        let ordered = onsets.count
+        onsets = Self.agreeingOnsets(
+            onsets, radius: p.agreementRadius, frames: p.agreementFrames, fraction: p.agreementFraction)
+        rejected["out_of_order"] = ordered - onsets.count
         let coherent = onsets.count
         onsets = Self.largestClusters(onsets, radius: p.clusterRadius)
         rejected["off_cluster"] = coherent - onsets.count
         var count = [Int](repeating: 0, count: frames)
+        for o in onsets { count[o.frame] += 1 }
+        // Tips: per frame, the largest cluster of the ink first seen clean then (promptly after its onset).
+        let promptlySeen = onsets.filter { $0.seen >= 0 && $0.seen - $0.frame <= p.maxTipRevealFrames }
+        let sightings = Self.largestClusters(
+            promptlySeen.map { InkPixelOnset(x: $0.x, y: $0.y, frame: $0.seen, seen: $0.seen) }, radius: p.clusterRadius
+        )
+        var tipCount = [Int](repeating: 0, count: frames)
         var sum = [Vec2](repeating: .zero, count: frames)
-        for o in onsets {
-            count[o.frame] += 1
+        for o in sightings {
+            tipCount[o.frame] += 1
             let x: Double = Double(o.x) + 0.5
             let y: Double = Double(o.y) + 0.5
             sum[o.frame] += Vec2(x, y)
@@ -549,10 +612,10 @@ public struct InkOnsetLabeler: Sendable {
         for run in runs {
             let pixels = (run.start..<run.end).reduce(0) { $0 + count[$1] }
             guard pixels >= p.minIntervalPixels else { continue }
-            // The new ink of onset frame f was drawn, on average, half a frame before f and `lag` frames earlier.
+            // The ink first seen clean in frame f was drawn, on average, half a frame before f and `lag` frames earlier.
             var track: [(time: Double, position: Vec2)] = []
-            for f in run.start..<run.end where count[f] >= p.minTipPixels {
-                track.append((Double(f) - 0.5 - lag, sum[f] / Double(count[f])))
+            for f in run.start..<run.end where tipCount[f] >= p.minTipPixels {
+                track.append((Double(f) - 0.5 - lag, sum[f] / Double(tipCount[f])))
             }
             // Drop jumps: a centroid farther than `maxStep` from every other one within `outlierWindow` frames (ink
             // that was hidden under the pen and revealed late, far from where the pen is by then).
@@ -595,6 +658,7 @@ public struct InkOnsetLabeler: Sendable {
     /// Why a candidate pixel got no onset (negative codes returned by `fitOnset`).
     enum Rejection: Int, CaseIterable {
         case unobserved = -1, neverInk = -2, preexisting = -3, poorFit = -4, hiddenOnset = -5, tooFewInk = -6
+        case stillNib = -7
 
         var name: String {
             switch self {
@@ -604,12 +668,14 @@ public struct InkOnsetLabeler: Sendable {
             case .poorFit: "poor_fit"
             case .hiddenOnset: "hidden_onset"
             case .tooFewInk: "too_few_ink"
+            case .stillNib: "still_nib"
             }
         }
     }
 
-    /// Step fit over pixel `k`'s unoccluded observations; the onset frame or -1 when unreliable.
-    private func fitOnset(pixel k: Int, frames: Int, states: [UInt8]) -> Int {
+    /// Step fit over pixel `k`'s observed readings: the onset (the frame the ink was laid) and the frame it was first
+    /// seen clean (-1 when hidden for longer than `maxOnsetGapFrames`), or a negative `Rejection` code as the onset.
+    private func fitOnset(pixel k: Int, frames: Int, states: [UInt8]) -> (onset: Int, seen: Int) {
         let n = inkX.count
         let p = parameters
         var totalNot = 0
@@ -617,9 +683,9 @@ public struct InkOnsetLabeler: Sendable {
         for f in 0..<frames {
             let s = states[f * n + k]
             if s == Self.notInk { totalNot += 1 }
-            if s != Self.occluded { observed += 1 }
+            if s == Self.notInk || s == Self.ink { observed += 1 }
         }
-        guard observed > 0 else { return Rejection.unobserved.rawValue }
+        guard observed > 0 else { return (Rejection.unobserved.rawValue, -1) }
         // E(split) = ink observations before the split + w × not-ink observations at/after it (w < 1: a pale pen
         // body trailing over fresh ink reads "not ink" for a few frames right after the nib's dark reading); the
         // first minimum wins. A split before the first observation means ink from the start: no onset.
@@ -633,7 +699,7 @@ public struct InkOnsetLabeler: Sendable {
         var lastObserved = -1
         for f in 0..<frames {
             let s = states[f * n + k]
-            if s == Self.occluded { continue }
+            guard s == Self.notInk || s == Self.ink else { continue }
             let e = inkBefore + w * (notTotal - notBefore)
             if e < bestError - 1e-9 {
                 bestError = e
@@ -644,24 +710,39 @@ public struct InkOnsetLabeler: Sendable {
             lastObserved = f
         }
         // Splitting after the last observation (never ink at the end) beats every onset: no onset.
-        if inkBefore < bestError - 1e-9 { return Rejection.neverInk.rawValue }
-        guard bestFrame >= 0, bestPrevious >= 0 else { return Rejection.preexisting.rawValue }
-        guard bestError <= p.maxFitErrorFraction * Double(observed) else { return Rejection.poorFit.rawValue }
-        guard bestFrame - bestPrevious <= p.maxOnsetGapFrames else { return Rejection.hiddenOnset.rawValue }
+        if inkBefore < bestError - 1e-9 { return (Rejection.neverInk.rawValue, -1) }
+        guard bestFrame >= 0, bestPrevious >= 0 else { return (Rejection.preexisting.rawValue, -1) }
+        guard bestError <= p.maxFitErrorFraction * Double(observed) else { return (Rejection.poorFit.rawValue, -1) }
+        // Ink-like readings in the hidden gap before the first clean ink one: the nib passing over the spot.
+        var firstLike = -1
+        var lastLike = -1
+        for f in (bestPrevious + 1)..<bestFrame where states[f * n + k] == Self.inkLike {
+            if firstLike < 0 { firstLike = f }
+            lastLike = f
+        }
+        let gap = bestFrame - bestPrevious
+        guard gap <= (lastLike >= 0 ? p.maxHiddenFrames : p.maxOnsetGapFrames) else {
+            return (Rejection.hiddenOnset.rawValue, -1)
+        }
         var inkAfter = 0
         for f in bestFrame..<frames where states[f * n + k] == Self.ink { inkAfter += 1 }
-        guard inkAfter >= p.minInkObservations else { return Rejection.tooFewInk.rawValue }
-        // When the spot was hidden before its first clean ink reading, the touch may have been up to
-        // `hiddenLeadFrames` earlier (but after the last clean not-ink reading).
-        var lead = 0
+        guard inkAfter >= p.minInkObservations else { return (Rejection.tooFewInk.rawValue, -1) }
         // A first ink reading followed by an unobserved frame is the pen's dark cone trailing over fresh ink (the
         // nib passed a frame earlier); a solid run of ink readings means the spot was clear right after the nib.
+        var lead = 0
         if bestFrame + 1 < frames, states[(bestFrame + 1) * n + k] != Self.ink { lead += p.trailingConeLeadFrames }
-        return max(bestPrevious + 1, bestFrame - lead)
+        let firstSeen = max(bestPrevious + 1, bestFrame - lead)
+        let seen = gap <= p.maxOnsetGapFrames ? firstSeen : -1
+        guard lastLike >= 0 else { return (firstSeen, seen) }
+        // The nib laid the ink at its last pass; the pen body and shadow then sat on it until the first clean
+        // reading. Ink-like readings spread over many frames are a still nib: the touch could be anywhere in them.
+        guard lastLike - firstLike <= p.maxStillNibFrames else { return (Rejection.stillNib.rawValue, -1) }
+        return (lastLike, seen)
     }
 
-    /// `states` with readings set to unobserved wherever at least `minContradictions` ink pixels within
-    /// `contradictionRadius` (excluding the pixel itself) read "not ink" more than a frame after their onset.
+    /// `states` with "not ink" readings set to unobserved wherever at least `minContradictions` ink pixels within
+    /// `contradictionRadius` (excluding the pixel itself) read "not ink" more than a frame after their onset (ink
+    /// readings stay: masking them would date the ink to its reveal).
     private func maskingContradictions(onsets: [Int], frames: Int) -> [UInt8] {
         let n = inkX.count
         let p = parameters
@@ -698,7 +779,7 @@ public struct InkOnsetLabeler: Sendable {
             for k in 0..<n {
                 var hits = 0
                 for j in neighbors[k] where contradiction[Int(j)] { hits += 1 }
-                if hits >= p.minContradictions { out[f * n + k] = Self.occluded }
+                if hits >= p.minContradictions, states[f * n + k] == Self.notInk { out[f * n + k] = Self.occluded }
             }
         }
         return out
@@ -939,6 +1020,31 @@ public struct InkOnsetLabeler: Sendable {
             out += pts.indices.filter { label[$0] == best }.map { pts[$0] }
         }
         return out
+    }
+
+    /// Onsets shared (within ±`frames`) by at least `fraction` of the other onsets within `radius` pixels: ink is laid
+    /// in order along a stroke, so a small group dated well after the ink around it was hidden (or misaligned) and
+    /// revealed late, not drawn then.
+    static func agreeingOnsets(_ onsets: [InkPixelOnset], radius: Int, frames: Int, fraction: Double)
+        -> [InkPixelOnset]
+    {
+        guard radius > 0, fraction > 0, !onsets.isEmpty else { return onsets }
+        var index: [SIMD2<Int>: Int] = [:]
+        for (i, o) in onsets.enumerated() { index[SIMD2(o.x, o.y)] = i }
+        let r2 = radius * radius
+        return onsets.filter { o in
+            var total = 0
+            var agree = 0
+            for dy in -radius...radius {
+                for dx in -radius...radius where (dx != 0 || dy != 0) && dx * dx + dy * dy <= r2 {
+                    guard let j = index[SIMD2(o.x + dx, o.y + dy)] else { continue }
+                    total += 1
+                    if abs(onsets[j].frame - o.frame) <= frames { agree += 1 }
+                }
+            }
+            let needed: Double = fraction * Double(total)
+            return Double(agree) >= needed
+        }
     }
 
     /// Joins segments separated by at most `gap` frames.
