@@ -26,6 +26,17 @@ import Foundation
 ///    the tip is the sub-pixel half-contrast point of the final drop of the bar response just past it, with a
 ///    floor adapted to the desk texture beyond. A thin structure running on past any plausible nib is an ink line
 ///    leaving the tip, and the tip is placed just past the body end instead.
+///
+/// Real Desk View frames (`directionPrior` and `requireSkinExit`, both set by `PenTipDetector` by default): landmark
+/// directions are unreliable (the wrist is extrapolated past the frame edge), the fingers hide the pen near the grip,
+/// and hand shadows, finger creases and the pen's own shadow streak look like pens. There:
+/// - the direction guess is pulled toward `directionPrior` (pens point away from the writer, up in the frame);
+/// - a run must start where its ray leaves skin (within `skinExitDistance` palm sizes; skin itself is no pen), may
+///   start up to `skinRunStartLimit` palm sizes out (past an occluding fingertip), and must lie on the desk clear of
+///   skin on both sides for `minFreeLength`; grip snapping reaches farther out and wider;
+/// - the farthest well-supported (else partly supported) result wins, its tip searched with a long tapered nib in
+///   mind and then followed along the axis over the dark nib (`PenGeometry.extendNib`).
+/// On a skin-colored desk (wood: `deskIsNeutral` fails) skin says nothing and the skin-exit rules are skipped.
 public struct PenTraceDetector {
     /// Pixel-space direction the tip usually points from the grip (nil = any orientation).
     public var directionPrior: Vec2?

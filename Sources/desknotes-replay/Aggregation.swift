@@ -19,6 +19,8 @@ struct RunAccumulator {
     var roleCounts: [String: Int] = [:]
     var tipFrames = 0
     var beganCount = 0
+    /// Navigation totals (see `NavigationTotals`).
+    var navigation = NavigationTotals()
     private var active = false
 
     /// Folds one frame's output into the totals.
@@ -38,6 +40,7 @@ struct RunAccumulator {
             }
         }
         inkActive.append(active)
+        navigation.add(out.navigation)
         for (k, v) in out.timings { timings[k, default: []].append(v) }
     }
 
@@ -52,7 +55,71 @@ struct RunAccumulator {
         ]
         let roleTotal = Double(max(roleCounts.values.reduce(0, +), 1))
         for (name, n) in roleCounts { m["role_\(name)"] = Double(n) / roleTotal }
+        m.merge(navigation.metrics(frames: frames)) { a, _ in a }
         return m
+    }
+}
+
+/// Pan / zoom totals over a run, from the engine's navigation events (desk space).
+struct NavigationTotals {
+    /// Frames with at least one `.pan` / `.zoom` event.
+    var panFrames = 0
+    var zoomFrames = 0
+    /// Frames during which a gesture was active (from its first `.pan`/`.zoom` up to its `.ended`).
+    var activeFrames = 0
+    /// Summed |delta| of all pans and the net pan vector (desk units).
+    var panPath = 0.0
+    var panNet = Vec2.zero
+    /// Product of all zoom scales, and the smallest / largest running product.
+    var zoomProduct = 1.0
+    var zoomMin = 1.0
+    var zoomMax = 1.0
+    /// Completed gestures (`.ended` events).
+    var gestures = 0
+    private var active = false
+
+    /// Folds one frame's navigation events in.
+    mutating func add(_ events: [NavigationEvent]) {
+        var pan = false
+        var zoom = false
+        let totals = ReplayMetrics.navigationTotals(events)
+        panNet += totals.pan
+        for e in events {
+            switch e {
+            case .pan(let delta):
+                pan = true
+                active = true
+                panPath += delta.length
+            case .zoom(let scale, _):
+                zoom = true
+                active = true
+                zoomProduct *= scale
+                zoomMin = min(zoomMin, zoomProduct)
+                zoomMax = max(zoomMax, zoomProduct)
+            case .ended:
+                if active { gestures += 1 }
+                active = false
+            }
+        }
+        if pan { panFrames += 1 }
+        if zoom { zoomFrames += 1 }
+        if active || pan || zoom { activeFrames += 1 }
+    }
+
+    /// `nav_*` metrics: frame fractions, pan path / net length (desk units), zoom product / range, gesture count.
+    func metrics(frames: Int) -> [String: Double] {
+        let total = Double(max(frames, 1))
+        return [
+            "nav_pan_frames": Double(panFrames) / total,
+            "nav_zoom_frames": Double(zoomFrames) / total,
+            "nav_active_frames": Double(activeFrames) / total,
+            "nav_pan_path": panPath,
+            "nav_pan_net": panNet.length,
+            "nav_zoom_product": zoomProduct,
+            "nav_zoom_min": zoomMin,
+            "nav_zoom_max": zoomMax,
+            "nav_gestures": Double(gestures),
+        ]
     }
 }
 

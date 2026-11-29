@@ -51,6 +51,27 @@ import Testing
         #expect(done[2].second == 2)
     }
 
+    @Test func navigationTotalsPerFrame() {
+        var nav = NavigationTotals()
+        nav.add([.pan(delta: Vec2(0.03, 0.04))])
+        nav.add([])
+        nav.add([.zoom(scale: 1.2, anchor: .zero), .pan(delta: Vec2(-0.03, 0))])
+        nav.add([.zoom(scale: 0.5, anchor: .zero)])
+        nav.add([.ended])
+        nav.add([])
+        let m = nav.metrics(frames: 6)
+        let path = 0.08
+        let product = 0.6
+        #expect(abs(m["nav_pan_path"]! - path) < 1e-9)
+        #expect(abs(m["nav_pan_net"]! - 0.04) < 1e-9)
+        #expect(abs(m["nav_zoom_product"]! - product) < 1e-9)
+        #expect(abs(m["nav_zoom_max"]! - 1.2) < 1e-9)
+        #expect(nav.panFrames == 2)
+        #expect(nav.zoomFrames == 2)
+        #expect(nav.activeFrames == 4)
+        #expect(nav.gestures == 1)
+    }
+
     @Test func accumulatorCounts() {
         var acc = RunAccumulator()
         acc.add(timestamp: 0, output: output(tip: true, ink: [.began(.zero, time: 0)]))
