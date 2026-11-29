@@ -24,14 +24,17 @@ public struct TrackingOutput: Sendable {
     public var smoothedTipDesk: Vec2?
     /// The contact stage's estimate (always reported, even when `PenDownMode` bypasses its decision).
     public var contact: ContactEstimate
-    /// Milliseconds per stage ("roles", "tip", "contact", "ink", "gestures", "total"), from the injected clock.
+    /// Milliseconds per stage ("roles", "tip", "contact", "ink", "capture" when ink capture is on, "gestures",
+    /// "total"), from the injected clock.
     public var timings: [String: Double]
+    /// Ink-capture changes this frame (nil when ink capture is off or nothing changed).
+    public var capturedInk: CapturedInkUpdate?
 
     /// Creates an output value.
     public init(
         ink: [InkEvent] = [], navigation: [NavigationEvent] = [], roles: [HandRole] = [],
         tip: PenTipEstimate? = nil, smoothedTipDesk: Vec2? = nil, contact: ContactEstimate = .up,
-        timings: [String: Double] = [:]
+        timings: [String: Double] = [:], capturedInk: CapturedInkUpdate? = nil
     ) {
         self.ink = ink
         self.navigation = navigation
@@ -40,5 +43,6 @@ public struct TrackingOutput: Sendable {
         self.smoothedTipDesk = smoothedTipDesk
         self.contact = contact
         self.timings = timings
+        self.capturedInk = capturedInk
     }
 }

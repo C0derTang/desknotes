@@ -27,6 +27,7 @@ struct ReplayOptions {
     var exportCanvas: String?
     var exportCanvasEvery: Int?
     var exportCanvasDir: String?
+    var inkCapture = false
     var timingOut: String?
     var outputOut: String?
     var cpuTime = false
@@ -44,6 +45,8 @@ struct ReplayOptions {
                                            [--cpu-time]  (stage timings in thread CPU time, not wall time)
                                            [--export-canvas <file.png|file.svg>]  (final canvas, desk calibration applied)
                                            [--export-canvas-every K <dir>]  (PNG snapshot every K frames)
+                                           [--ink-capture]  (export the ink the camera saw; tracked strokes it
+                                             replaced are hidden, the rest drawn as light previews)
           desknotes-replay label <dir> [--out labels.json] [--dump <outdir>] [--json]  (ground truth from ink onset)
           desknotes-replay label synthetic [--seeds N] [--json]  (labeler accuracy on synthetic writing)
           desknotes-replay bench
@@ -105,6 +108,7 @@ struct ReplayOptions {
             case "--dump-output": o.outputOut = try value(arg)
             case "--cpu-time": o.cpuTime = true
             case "--export-canvas": o.exportCanvas = try value(arg)
+            case "--ink-capture": o.inkCapture = true
             case "--export-canvas-every":
                 guard let k = Int(try value(arg)), k > 0 else {
                     throw UsageError(message: "--export-canvas-every needs K > 0 and <dir>")

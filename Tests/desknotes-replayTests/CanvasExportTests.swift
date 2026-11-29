@@ -69,4 +69,42 @@ import Testing
         canvas.add(out)
         #expect(canvas.viewport.origin.x < 0)
     }
+
+    @Test func parsesInkCaptureFlag() throws {
+        let o = try ReplayOptions.parse(["recording", "/tmp/rec", "--ink-capture", "--export-canvas", "out.png"])
+        #expect(o.inkCapture)
+        #expect(!ReplayOptions().inkCapture)
+    }
+
+    /// Captured ink replaces the tracked strokes it is credited to; the others stay as light previews.
+    @Test func capturedInkReplacesCreditedStrokes() throws {
+        var canvas = CanvasReplay()
+        var first = TrackingOutput()
+        first.ink = [.began(Vec2(0.1, 0.1), time: 0), .moved(Vec2(0.2, 0.1), time: 0.03), .ended(time: 0.06)]
+        canvas.add(first)
+        var second = TrackingOutput()
+        second.ink = [.began(Vec2(0.5, 0.5), time: 0.1), .moved(Vec2(0.6, 0.5), time: 0.13), .ended(time: 0.16)]
+        var alpha = [UInt8](repeating: 0, count: 16 * 16)
+        for x in 2..<12 { alpha[4 * 16 + x] = 255 }
+        let tile = CapturedInkTile(x: 0, y: 0, width: 16, height: 16, alpha: alpha)
+        second.capturedInk = CapturedInkUpdate(
+            rasterWidth: 64, rasterHeight: 48, tiles: [tile], strokeCredits: [0: 10])
+        canvas.add(second)
+        canvas.finish()
+        #expect(canvas.superseded == [0])
+        #expect(canvas.ink?.inkPixelCount == 10)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ink-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let svgURL = dir.appendingPathComponent("a.svg")
+        let pngURL = dir.appendingPathComponent("a.png")
+        try canvas.write(to: svgURL.path)
+        try canvas.write(to: pngURL.path)
+        let svg = try String(contentsOf: svgURL, encoding: .utf8)
+        // One ink path (one opacity level) plus the one remaining preview stroke.
+        let paths = svg.components(separatedBy: "<path ").count - 1
+        #expect(paths == 2)
+        let pngBytes = try Data(contentsOf: pngURL)
+        let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47]
+        #expect(Array(pngBytes.prefix(4)) == signature)
+    }
 }

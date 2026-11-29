@@ -42,7 +42,7 @@ func printTable(_ rows: [RunResult], columns: [(key: String, title: String, digi
 }
 
 func timingRows(_ samples: [String: [Double]]) -> [RunResult] {
-    ["roles", "tip", "contact", "ink", "gestures", "total"].compactMap { stage in
+    ["roles", "tip", "contact", "ink", "capture", "gestures", "total"].compactMap { stage in
         guard let v = samples[stage], !v.isEmpty else { return nil }
         let mean = v.reduce(0, +) / Double(v.count)
         var sorted = v
