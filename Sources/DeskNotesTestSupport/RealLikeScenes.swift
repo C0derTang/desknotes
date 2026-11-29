@@ -10,7 +10,9 @@ import Foundation
 ///   the horizontal, the hand rotated 45–65° counter-clockwise from the pen), the wrist at or below the frame edge;
 /// - a gel pen (gray body 12–16 px, a long dark tapered nib of 2.2–2.8 body widths) whose visible part beyond
 ///   the fingers is 0.6–0.8 palm sizes long (pinch to tip); its shadow meets the tip at contact and diverges toward the grip;
-/// - a big soft hand shadow up and to the right (hand 35–50 mm above the paper, very soft penumbra);
+/// - a big soft hand shadow up and to the right (hand 35–50 mm above the paper, very soft penumbra), or, for odd
+///   seeds, a hard lamp shadow (18–28 mm, sharp edges right next to the pen);
+/// - the notebook's red margin line running through the pen's search area (25–70 px left of the first tip);
 /// - heavy optical blur (σ 1.4–2 px), sensor noise and, in half of the scenes, motion blur up to 8 px.
 ///
 /// Landmark errors (Vision on real frames): a common offset of up to 20 px, per-joint jitter (σ = 3% of the palm),
@@ -88,9 +90,13 @@ public enum RealLikeScenes {
         }
 
         let lightAngle = (-56 + uniform(-15, 15)) * degree
+        // Odd seeds: a hard lamp shadow (sharp hand-shadow edges right next to the pen) instead of soft room light.
+        let hardShadow = seed % 2 == 1
         let light = LightSpec(
             direction: Vec2(cos(lightAngle), sin(lightAngle)), shadowPixelsPerMM: 1.4,
-            shadowStrength: uniform(0.35, 0.5), ambient: uniform(0.92, 1.08), penumbraPerPixel: 0.5)
+            shadowStrength: uniform(0.35, 0.5), ambient: uniform(0.92, 1.08),
+            penumbraPerPixel: hardShadow ? 0.04 : 0.5)
+        let handHeight = hardShadow ? uniform(18, 28) : uniform(35, 50)
         let pen =
             kind == .noPen
             ? nil
@@ -108,9 +114,12 @@ public enum RealLikeScenes {
         var ink = handwriting(endingAt: start, rng: &rng)
         if frame > 0 { ink.append([start / size, tip / size]) }
         let errors = LandmarkErrors(rng: &rng)
+        // The notebook's red margin line runs through the pen's search area, 25–70 px left of where writing starts.
+        let marginX = start.x - uniform(25, 70)
         let spec = SceneSpec(
-            desk: .linedPaper(seed: seed), light: light, pen: pen, hands: [placement], inkStrokes: ink,
-            noiseSigma: uniform(2.5, 3.5), seed: seed &+ UInt64(frame) &* 7919, handHeightMM: uniform(35, 50),
+            desk: .linedPaper(seed: seed, marginX: marginX), light: light, pen: pen, hands: [placement],
+            inkStrokes: ink, noiseSigma: uniform(2.5, 3.5), seed: seed &+ UInt64(frame) &* 7919,
+            handHeightMM: handHeight,
             blurSigma: uniform(1.4, 2.0), penMotion: motion, penUnderIndexFinger: true)
         let rendered = SceneRenderer.render(spec)
         let hand = errors.apply(rendered.hands[0], palm: palm, rng: &frameRng)

@@ -91,9 +91,9 @@ public enum DeskTexture: Sendable {
     case paper
     /// Uniform gray.
     case plain(gray: UInt8)
-    /// Pinkish-gray lined notebook paper (ruled lines ~25 px apart, slightly tilted, a red margin line on the left),
-    /// like the real Desk View recordings.
-    case linedPaper(seed: UInt64)
+    /// Pinkish-gray lined notebook paper (ruled lines ~25 px apart, slightly tilted, a red margin line at `marginX`
+    /// px, 140–200 px from the left edge when nil), like the real Desk View recordings.
+    case linedPaper(seed: UInt64, marginX: Double? = nil)
 }
 
 /// Hand poses the renderer can draw (always a right hand, back of the hand toward the camera).

@@ -8,7 +8,7 @@ import Foundation
 ///   landmarks off by a large fraction of the palm, the index finger looking straight from above). When the
 ///   landmarks only loosely suggest a grip — a thumb or index tip present, and the two within
 ///   `maxProposalPinchRatio` palm sizes when both are — the pen is looked for in the image with `PenTraceDetector`
-///   (Desk View direction prior, skin-exit requirement): a traced body that leaves the fingers, ends
+///   (Desk View direction prior, skin-exit requirement — see `PenTraceContext`): a traced body that leaves the fingers, ends
 ///   `minPenLength`…`maxPenLength` palm sizes from the grip at a tip that is not on skin, and stands out from the
 ///   desk on both sides is evidence. `Evidence.isStrong` (higher confidence / support / contrast) is what a hand
 ///   needs to *become* a pen grip; weak evidence only keeps an existing one (hysteresis, see
@@ -86,17 +86,21 @@ public struct PenGripClassifier: Sendable {
     }
 
     /// Image evidence of the pen held by `hand`, or nil when no pen-like body leaves the fingers. `prior` (image
-    /// space, e.g. last frame's evidence tip) narrows the search; without a result near it the whole fan is
-    /// searched again.
-    public func penEvidence(_ hand: HandObservation, in frame: FrameInput, prior: Vec2? = nil) -> Evidence? {
+    /// space, e.g. the last evidence tip) narrows the search. With a `context` (shared with the tip stage), the
+    /// skin-exit switch comes from it and the trace is cached there for `handIndex`.
+    public func penEvidence(
+        _ hand: HandObservation, in frame: FrameInput, prior: Vec2? = nil, context: PenTraceContext? = nil,
+        handIndex: Int = 0
+    ) -> Evidence? {
         let size = frame.image.size
         guard let scale = PenGeometry.handScale(hand, imageSize: size),
             let grip = PenGeometry.gripPoint(hand, imageSize: size)
         else { return nil }
-        let tracer = PenTraceDetector(directionPrior: parameters.directionPrior, requireSkinExit: true)
+        let skin = context?.skinExitApplies(frame) ?? true
+        let tracer = PenTraceDetector(directionPrior: parameters.directionPrior, requireSkinExit: skin)
         let priorEstimate = prior.map { PenTipEstimate(position: $0, confidence: 1, source: .imageTrace) }
-        var traced = tracer.traceDetailed(frame, hand: hand, prior: priorEstimate)
-        if traced == nil && prior != nil { traced = tracer.traceDetailed(frame, hand: hand, prior: nil) }
+        let traced = tracer.traceDetailed(frame, hand: hand, prior: priorEstimate)
+        context?.store(traced, frame, handIndex: handIndex)
         guard let result = traced, let axis = result.estimate.axis else { return nil }
         let p = parameters
         let tip = frame.toPixels(result.estimate.position)
@@ -116,9 +120,12 @@ public struct PenGripClassifier: Sendable {
     }
 
     /// Image grip: a landmark proposal with image evidence (see `penEvidence`).
-    public func imageGrip(_ hand: HandObservation, in frame: FrameInput, prior: Vec2? = nil) -> Evidence? {
+    public func imageGrip(
+        _ hand: HandObservation, in frame: FrameInput, prior: Vec2? = nil, context: PenTraceContext? = nil,
+        handIndex: Int = 0
+    ) -> Evidence? {
         guard proposesGrip(hand, imageSize: frame.image.size) else { return nil }
-        return penEvidence(hand, in: frame, prior: prior)
+        return penEvidence(hand, in: frame, prior: prior, context: context, handIndex: handIndex)
     }
 
     /// Single-frame decision: landmark grip, or strong image evidence.

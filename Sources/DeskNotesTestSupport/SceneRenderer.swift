@@ -749,8 +749,8 @@ enum DeskPainter {
             paintPaper(canvas)
         case .wood(let seed):
             paintWood(canvas, seed: seed)
-        case .linedPaper(let seed):
-            paintLinedPaper(canvas, seed: seed)
+        case .linedPaper(let seed, let marginX):
+            paintLinedPaper(canvas, seed: seed, marginX: marginX)
         }
     }
 
@@ -778,13 +778,14 @@ enum DeskPainter {
     }
 
     /// Lined notebook paper: pinkish-gray base with a soft vignette, faint gray-blue ruled lines (~3.6 px, 7 % darker)
-    /// every 24–27 px tilted by up to ±2°, and a red margin line 140–200 px from the left edge.
-    private static func paintLinedPaper(_ canvas: FloatCanvas, seed: UInt64) {
+    /// every 24–27 px tilted by up to ±2°, and a red margin line (at `marginX`, else 140–200 px from the left edge).
+    private static func paintLinedPaper(_ canvas: FloatCanvas, seed: UInt64, marginX: Double?) {
         var rng = SeededRandom(seed: SeededRandom.mix(seed &+ 0x51A3))
         let pitch = 24 + rng.nextUnit() * 3
         let tilt = (rng.nextUnit() * 2 - 1) * 2 * Double.pi / 180
         let phase = rng.nextUnit() * pitch
-        let margin = 140 + rng.nextUnit() * 60
+        let defaultMargin = 140 + rng.nextUnit() * 60
+        let margin = marginX ?? defaultMargin
         let w = canvas.width
         let h = canvas.height
         let cx = Double(w) / 2
