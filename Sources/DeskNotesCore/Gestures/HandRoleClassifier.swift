@@ -1,17 +1,18 @@
 import Foundation
 
-/// Classifies each hand as pen grip / pointing / idle from landmark geometry, with per-hand temporal hysteresis.
+/// Classifies each hand as pen grip / pointing / idle from landmark geometry (pen grips also from image evidence,
+/// see `PenGripClassifier`), with per-hand temporal hysteresis.
 public struct HandRoleClassifier: HandRoleClassifying {
     /// Thresholds (hand-relative, see `HandMetrics`) and hysteresis length.
     public struct Parameters: Sendable {
         /// One-finger / two-finger pointing thresholds (see `PointingClassifier`).
         public var pointing = PointingClassifier.Parameters()
-        /// Pen grip: thumbTip–indexTip distance / palm size must be below this.
-        public var maxPenPinchRatio: Double = 0.45
-        /// Pen grip: index extension must be below this ("not fully extended").
-        public var maxPenIndexExtension: Double = 0.95
-        /// Pen grip: index extension must be at least this (rules out a fist, whose thumb also covers the index).
-        public var minPenIndexExtension: Double = 0.1
+        /// Pen-grip decision (landmark pinch, or image evidence of a pen leaving the fingers).
+        public var penGrip = PenGripClassifier.Parameters()
+        /// Frames of image evidence (`PenGripClassifier.imageGrip`, within one more frame) needed before it counts.
+        public var framesToConfirmImageGrip: Int = 3
+        /// An image-evidence pen grip is re-checked in the image every this many frames.
+        public var imageGripRecheckInterval: Int = 2
         /// Consecutive frames a new role must be observed before a hand switches to it.
         public var framesToSwitch: Int = 3
         /// Consecutive frames needed to switch between one- and two-finger pointing (cheap: the gesture recognizer
@@ -30,7 +31,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
         public var maxLoneTrackJump: Double = 2.5
         /// Frames an unmatched track is kept alive, so a hand lost by Vision for a moment keeps its role.
         public var maxMissedFrames: Int = 5
-        /// Max wrist travel between frames (in palm sizes) for two observations to be the same hand.
+        /// Max anchor travel between frames (in palm sizes) for two observations to be the same hand.
         public var maxTrackJump: Double = 1.5
         /// Palm size assumed when it cannot be measured (pixels).
         public var fallbackPalmSize: Double = 80
@@ -51,13 +52,24 @@ public struct HandRoleClassifier: HandRoleClassifying {
         var missedFrames = 0
         /// Consecutive frames in which a pointing role was kept only for lack of evidence.
         var noEvidenceFrames = 0
+        /// Image evidence of a pen on recent frames, one bit per frame (bit 0 = this frame).
+        var evidenceHistory: UInt32 = 0
+        /// Frames since the image evidence was last checked.
+        var framesSinceCheck = 0
+        /// Last image-evidence tip (image space), the search prior for the next check.
+        var evidenceTip: Vec2?
     }
 
     private var tracks: [Track] = []
 
-    /// Creates a classifier with no temporal state.
-    public init(parameters: Parameters = .init()) {
+    /// Pen-tracing state shared with the engine's tip stage (trace cache, skin-exit switch).
+    public let context: PenTraceContext
+
+    /// Creates a classifier with no temporal state. Pass the `context` given to the engine's `PenTipDetector` so a
+    /// frame's pen is traced once; by default the classifier keeps its own.
+    public init(parameters: Parameters = .init(), context: PenTraceContext = PenTraceContext()) {
         self.parameters = parameters
+        self.context = context
     }
 
     /// Returns one hysteresis-filtered role per entry of `frame.hands`, same order.
@@ -67,7 +79,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
         let anchors = hands.map { HandMetrics.anchor($0, imageSize: imageSize) }
         let palms = hands.map { HandMetrics.palmSize($0, imageSize: imageSize) }
 
-        // Greedy nearest-wrist assignment of current hands to existing tracks.
+        // Greedy nearest-anchor assignment of current hands to existing tracks.
         var pairs: [(hand: Int, track: Int, distance: Double)] = []
         for (h, anchor) in anchors.enumerated() {
             guard let anchor else { continue }
@@ -98,6 +110,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
 
         var newTracks: [Track] = []
         var roles: [HandRole] = []
+        let penGrip = PenGripClassifier(parameters: parameters.penGrip)
         for (h, hand) in hands.enumerated() {
             var raw = instantaneousRole(hand, imageSize: imageSize)
             var track: Track
@@ -111,8 +124,10 @@ public struct HandRoleClassifier: HandRoleClassifying {
             track.missedFrames = 0
             if let anchor = anchors[h] { track.anchor = anchor }
             track.palmSize = palms[h] ?? (track.palmSize > 0 ? track.palmSize : parameters.fallbackPalmSize)
+            // Image evidence of a held pen comes first: a writing hand's fingers can look like pointing.
+            let holdsPen = applyImageGrip(penGrip, handIndex: h, hand: hand, frame: frame, raw: &raw, track: &track)
             var evidence = true
-            if raw == .idle, case .pointing = track.role {
+            if !holdsPen, raw == .idle, case .pointing = track.role {
                 if let m = PointingClassifier.measure(hand, imageSize: imageSize) {
                     // Hysteresis: a pointing hand keeps its pose on weaker evidence than it took to enter it.
                     if PointingClassifier(parameters: parameters.pointing).holds(track.role, m) { raw = track.role }
@@ -157,21 +172,75 @@ public struct HandRoleClassifier: HandRoleClassifying {
         return roles
     }
 
+    /// Real writing hands often hide the pinch: a hand holding a visible pen becomes a pen grip, even when its
+    /// landmarks look like pointing (the index finger lies straight along the pen). Returns true when `raw` was set
+    /// to `.penGrip` from image evidence.
+    ///
+    /// Hysteresis: becoming a pen grip takes strong evidence on this frame and evidence on `framesToConfirmImageGrip`
+    /// of the last `framesToConfirmImageGrip + 1` frames (a blurred hand edge or shadow can look like a pen for a
+    /// frame, and a real pen's trace can drop out for one); an
+    /// existing pen grip is kept by any evidence. An established grip is re-checked in the image only every
+    /// `imageGripRecheckInterval` frames (tracing is the classifier's main cost); in between, the last check stands.
+    private func applyImageGrip(
+        _ penGrip: PenGripClassifier, handIndex: Int, hand: HandObservation, frame: FrameInput, raw: inout HandRole,
+        track: inout Track
+    ) -> Bool {
+        guard raw != .penGrip else {
+            track.evidenceTip = nil
+            track.evidenceHistory = 0
+            return false
+        }
+        track.framesSinceCheck += 1
+        let recheck =
+            track.role != .penGrip || track.evidenceTip == nil
+            || track.framesSinceCheck >= parameters.imageGripRecheckInterval
+        var found: PenGripClassifier.Evidence?
+        if recheck {
+            // The tip stage's last accepted tip is the best search prior; for a hand already holding a pen it also
+            // counts as weak evidence when this frame's trace finds nothing (a blurred or briefly hidden pen).
+            let accepted = context.acceptedTip(
+                before: frame.timestamp, handIndex: handIndex, maxAge: Self.acceptedTipMaxAge)
+            found = penGrip.imageGrip(
+                hand, in: frame, prior: accepted ?? track.evidenceTip, context: context, handIndex: handIndex)
+            if found == nil, track.role == .penGrip, let accepted,
+                penGrip.proposesGrip(hand, imageSize: frame.image.size)
+            {
+                found = PenGripClassifier.Evidence(
+                    tip: PenTipEstimate(position: accepted, confidence: 0.3, source: .imageTrace), isStrong: false)
+            }
+            track.evidenceTip = found?.tip.position
+            track.framesSinceCheck = 0
+        } else if let tip = track.evidenceTip {
+            found = PenGripClassifier.Evidence(
+                tip: PenTipEstimate(position: tip, confidence: 1, source: .imageTrace), isStrong: false)
+        }
+        // Evidence on `framesToConfirmImageGrip` of the last `framesToConfirmImageGrip + 1` frames (one dropped
+        // trace does not restart the count).
+        track.evidenceHistory = (track.evidenceHistory << 1) | (found == nil ? 0 : 1)
+        let window = UInt32((1 << (parameters.framesToConfirmImageGrip + 1)) - 1)
+        let recent = (track.evidenceHistory & window).nonzeroBitCount
+        guard let found else { return false }
+        let keeps = track.role == .penGrip
+        let enters = found.isStrong && recent >= parameters.framesToConfirmImageGrip
+        guard keeps || enters else { return false }
+        raw = .penGrip
+        return true
+    }
+
+    /// Oldest tip-stage tip (seconds) used as the grip check's prior / weak evidence (one or two frames).
+    static let acceptedTipMaxAge = 0.075
+
     /// Forgets all tracked hands.
     public mutating func reset() {
         tracks.removeAll()
+        context.reset()
     }
 
     /// Single-frame role of `hand` (no hysteresis).
     public func instantaneousRole(_ hand: HandObservation, imageSize: Vec2) -> HandRole {
         let p = parameters
         // Pen grip is decided first; only a hand that is not holding a pen can point.
-        if let index = HandMetrics.extension(of: .index, in: hand, imageSize: imageSize),
-            let pinch = HandMetrics.pinchRatio(hand, imageSize: imageSize), pinch < p.maxPenPinchRatio,
-            index < p.maxPenIndexExtension, index >= p.minPenIndexExtension
-        {
-            return .penGrip
-        }
+        if PenGripClassifier(parameters: p.penGrip).landmarkGrip(hand, imageSize: imageSize) { return .penGrip }
 
         return PointingClassifier(parameters: p.pointing).role(hand, imageSize: imageSize)
     }
