@@ -43,6 +43,13 @@ enum ContactHarness {
         /// Shadow direction relative to the pen axis (degrees, either side). Below ~30° the shadow falls under the
         /// pen and hand and is not visible.
         var lightOffAxis: ClosedRange<Double> = 35...145
+        /// Closer to the real notebook recording: ruled paper sliding a few px under the hand, a big soft hand shadow
+        /// (hand high above the page), stronger optical blur and 1.5× motion blur.
+        var realPaper = false
+        /// Every stroke's ink is on the page from the first frame: the pen retraces old ink (no fresh ink ever).
+        var preInked = false
+        /// Starting `ContactEstimator.shadowAgreement` (nil = the default).
+        var initialShadowAgreement: Double?
     }
 
     struct FrameResult: Sendable {
@@ -168,6 +175,15 @@ enum ContactHarness {
         var frames = Scenarios.writingStrokes(strokes: strokeList, fps: 30, liftHeightMM: lift, seed: seed)
         for i in frames.indices {
             frames[i].spec.desk = desk
+            if condition.preInked { frames[i].spec.inkStrokes = strokeList }
+            if condition.realPaper {
+                let t = Double(i)
+                frames[i].spec.desk = .ruledPaper(spacing: 24)
+                frames[i].spec.deskOffset = Vec2(2.5 * sin(t / 9), 2 * sin(t / 13 + 1))
+                frames[i].spec.handHeightMM = 45
+                frames[i].spec.blurSigma = 1.6
+                frames[i].spec.penMotion = frames[i].spec.penMotion * 1.5
+            }
             let drift = condition.ambientRamp ? ambientRamp(i) : 1
             frames[i].spec.light = LightSpec(
                 direction: Vec2(cos(lightAngle), sin(lightAngle)), shadowStrength: condition.shadowStrength,
@@ -175,7 +191,8 @@ enum ContactHarness {
             frames[i].spec.pen?.bodyColor = color
         }
         return Scenario(
-            frames: frames, lift: lift, desk: deskName, lightAngle: lightAngle, strokes: strokeList.count, rng: rng)
+            frames: frames, lift: lift, desk: condition.realPaper ? "ruledPaper" : deskName, lightAngle: lightAngle,
+            strokes: strokeList.count, rng: rng)
     }
 
     /// Runs one seeded scenario under `condition`.
@@ -192,6 +209,7 @@ enum ContactHarness {
         var rng = sc.rng
         let frames = sc.frames
         var estimator = ContactEstimator(parameters: parameters)
+        if let agreement = condition.initialShadowAgreement { estimator.shadowAgreement = agreement }
         var detector = condition.detector?()
         var results: [FrameResult] = []
         var times: [Double] = []
@@ -474,19 +492,142 @@ enum ContactHarness {
         drift.ambientRamp = true
         #if DEBUG
             let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 8 : 2))
+            // Seed 7 (crossing ink): a stroke written over old ink whose trail reads clean, then ink uncovered at the lift.
+            let crossingSeeds: [UInt64] = Self.reportsEnabled ? seeds : [1, 2, 7]
         #else
             let seeds = Array(Self.seeds.prefix(8))
+            let crossingSeeds = seeds
         #endif
         let d = Self.evaluate(drift, seeds: seeds, tag: "ambientRamp0.4")
         var crossing = ContactHarness.Condition(shadowStrength: 0.4)
         crossing.layout = .crossingInk
-        let c = Self.evaluate(crossing, seeds: seeds, tag: "crossingInk0.4")
+        let c = Self.evaluate(crossing, seeds: crossingSeeds, tag: "crossingInk0.4")
         let driftF1: Double = d.f1
         let crossingSegments: Double = c.segmentAccuracy
         #expect(driftF1 >= 0.88)
         #expect(d.falseSegments == 0)
         #expect(c.falseSegments == 0)
         #expect(crossingSegments >= 0.75)
+    }
+
+    /// Ruled paper sliding under the hand (±2.5 px), a big soft hand shadow, heavy blur: the rules and the sliding
+    /// page must not read as fresh ink, and fresh ink must still be found.
+    @Test func ruledSlidingPaperScenariosAreUsable() {
+        var condition = ContactHarness.Condition(shadowStrength: 0.4)
+        condition.realPaper = true
+        #if DEBUG
+            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 2))
+        #else
+            let seeds = Self.seeds
+        #endif
+        let m = Self.evaluate(condition, seeds: seeds, tag: "realPaper0.4")
+        let f1: Double = m.f1
+        let up: Double = m.meanUpLatency
+        #expect(f1 >= 0.88)
+        #expect(m.falseSegments == 0)
+        #expect(m.missedStrokes == 0)
+        #expect(up <= 4)
+    }
+
+    /// The ink-onset signal on ruled, sliding paper: fresh ink shows up behind a writing pen, while the rules, the old
+    /// ink and the sliding page barely register around a hovering one.
+    @Test func inkOnsetSeesWritingButNotSlidingRules() {
+        var condition = ContactHarness.Condition(shadowStrength: 0.4)
+        condition.realPaper = true
+        #if DEBUG
+            let seeds: [UInt64] = Self.reportsEnabled ? [1, 2, 3] : [1]
+        #else
+            let seeds: [UInt64] = [1, 2, 3]
+        #endif
+        let results = ContactHarness.runAll(seeds, condition: condition)
+        var writing: [Double] = []
+        var hovering: [Double] = []
+        for r in results {
+            for f in r.frames {
+                guard let n = f.signals["inkAppeared"] else { continue }
+                if f.truth { writing.append(n) } else if f.height >= 3 { hovering.append(n) }
+            }
+        }
+        let writingMean: Double = writing.reduce(0, +) / Double(max(writing.count, 1))
+        let hoveringMean: Double = hovering.reduce(0, +) / Double(max(hovering.count, 1))
+        print("[contact] inkAppeared per frame: writing \(writingMean), hovering ≥ 3 mm \(hoveringMean)")
+        #expect(writingMean >= 5)
+        #expect(hoveringMean <= 1)
+    }
+
+    /// A muted shadow (as after a stretch where it kept contradicting fresh ink) comes back when ink gives no evidence:
+    /// retracing old ink (no fresh ink at all, the shadow is the only cue), a muted start ends with a trusted shadow and
+    /// misses at most the first stroke of each scenario more than a trusted start does.
+    @Test func mutedShadowRecoversWhenWritingOverOldInk() {
+        var trusted = ContactHarness.Condition(shadowStrength: 0.4)
+        trusted.preInked = true
+        var muted = trusted
+        muted.initialShadowAgreement = 0.2
+        #if DEBUG
+            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 1))
+        #else
+            let seeds = Self.seeds
+        #endif
+        let reference = Self.evaluate(trusted, seeds: seeds, tag: "trustedOverOldInk0.4")
+        let results = ContactHarness.runAll(seeds, condition: muted)
+        let m = ContactHarness.metrics(results)
+        print("[contact] mutedOverOldInk0.4 (\(seeds.count) scenarios): \(m)")
+        let finalAgreement = results.compactMap { $0.frames.last(where: { $0.signals["shadowAgreement"] != nil }) }
+            .map { $0.signals["shadowAgreement"] ?? 0 }
+        let lowest: Double = finalAgreement.min() ?? 0
+        let missedBound = reference.missedStrokes + seeds.count
+        let falseBound = reference.falseSegments + 1
+        #expect(lowest >= 0.6)
+        #expect(m.missedStrokes <= missedBound)
+        #expect(m.falseSegments <= falseBound)
+    }
+
+    /// Ink-onset bookkeeping: a pixel that appeared does not appear again while it stays ink, but once the page shows
+    /// plain desk there (the page moved), new ink at the same place is detected again.
+    @Test func inkOnsetDetectsInkAgainAfterThePageMoved() {
+        let size = 200
+        func luma(line: Bool) -> LumaImage {
+            var image = LumaImage(width: size, height: size, fill: 200)
+            if line {
+                for y in 95...105 {
+                    for x in 99...100 { image[x, y] = 60 }
+                }
+            }
+            return image
+        }
+        var onset = InkOnsetSignal()
+        var background = BackgroundModel()
+        var roi = SmoothedROI()
+        var mask = RegionMask()
+        let rect = PixelRect(x0: 0, y0: 0, x1: size, y1: size)
+        var frame = 0
+        /// Runs `count` frames (line drawn or not) with the tip sweeping up and down 12 px right of the line.
+        func run(_ count: Int, line: Bool) -> Int {
+            var appeared = 0
+            for _ in 0..<count {
+                frame += 1
+                let phase = frame % 8
+                let offset: Double = phase < 4 ? Double(phase) * 4 : Double(8 - phase) * 4
+                let tip = Vec2(112.5, 92.5 + offset)
+                roi.compute(luma(line: line), rect: rect)
+                mask.reset(to: rect)
+                mask.markThinDark(roi, distance: 3, contrast: 0.28)
+                let r = onset.update(
+                    tip: tip, frame: frame, roi: roi, background: background, mask: mask, palm: 150)
+                appeared += r.appeared
+                background.update(
+                    roi, mask: mask, imageWidth: size, imageHeight: size, blockingBits: RegionMask.body, frame: frame)
+            }
+            return appeared
+        }
+        _ = run(6, line: false)
+        let first = run(3, line: true)
+        let stillInk = run(3, line: true)
+        _ = run(4, line: false)
+        let again = run(3, line: true)
+        #expect(first > 0)
+        #expect(stillInk == 0)
+        #expect(again > 0)
     }
 
     /// The real pen-tip detector (#7) feeding the estimator: release builds (or `CONTACT_EVAL=1`) only — too slow for
@@ -499,9 +640,19 @@ enum ContactHarness {
         #endif
     }()
 
+    /// The real tip detector configured for these synthetic scenes: skin-exit tracing (#61, the pen must emerge from
+    /// the fingers on a neutral desk) models real Desk View grips, which this harness's hands do not reproduce — with
+    /// it on, 13 % of the touching frames get no tip at all, and contact cannot be judged. Real-frame tip behaviour is
+    /// covered by `RealLikePenTests`; here the detector feeds the contact stage.
+    static func syntheticSceneDetector() -> PenTipDetector {
+        var parameters = PenTipDetector.Parameters()
+        parameters.requireSkinExit = false
+        return PenTipDetector(parameters: parameters)
+    }
+
     @Test(.enabled(if: realDetectorEnabled)) func realDetectorVisibleShadowDoesNotWriteInTheAir() {
         var condition = ContactHarness.Condition(shadowStrength: 0.4)
-        condition.detector = { PenTipDetector() }
+        condition.detector = { Self.syntheticSceneDetector() }
         let m = Self.evaluate(condition, tag: "detector0.4")
         let f1: Double = m.f1
         #expect(m.falseSegments == 0)
@@ -510,7 +661,7 @@ enum ContactHarness {
 
     @Test(.enabled(if: realDetectorEnabled)) func realDetectorWeakShadowMissesNoStroke() {
         var condition = ContactHarness.Condition(shadowStrength: 0.15)
-        condition.detector = { PenTipDetector() }
+        condition.detector = { Self.syntheticSceneDetector() }
         let m = Self.evaluate(condition, tag: "detector0.15")
         let f1: Double = m.f1
         let falseBound = max(1, Self.seeds.count / 10)

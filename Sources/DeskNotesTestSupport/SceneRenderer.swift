@@ -13,14 +13,14 @@ public enum SceneRenderer {
         let height = max(1, spec.size.height)
         let imageSize = Vec2(Double(width), Double(height))
         let canvas = FloatCanvas(width: width, height: height)
-        DeskPainter.paint(spec.desk, into: canvas)
+        DeskPainter.paint(spec.desk, offset: spec.deskOffset, into: canvas)
 
         // Ink lies on the desk surface, so shadows and hands cover it.
         let mask = CoverageLayer(width: width, height: height, withShade: false)
         var inkPaths = spec.inkStrokes
         if !spec.inkPolyline.isEmpty { inkPaths.insert(spec.inkPolyline, at: 0) }
         for path in inkPaths where !path.isEmpty {
-            let pts = path.map { $0 * imageSize }
+            let pts = path.map { $0 * imageSize + spec.deskOffset }
             if pts.count == 1 {
                 mask.addCapsule(pts[0], pts[0], ra: inkRadius, rb: inkRadius, softA: 0.5, softB: 0.5)
             }
@@ -741,16 +741,19 @@ enum PenPainter {
 // MARK: - Desk
 
 enum DeskPainter {
-    static func paint(_ texture: DeskTexture, into canvas: FloatCanvas) {
+    static func paint(_ texture: DeskTexture, offset: Vec2 = .zero, into canvas: FloatCanvas) {
         switch texture {
         case .plain(let gray):
             canvas.rgb.update(repeating: Float(gray), count: canvas.width * canvas.height * 3)
         case .paper:
             paintPaper(canvas)
+        case .ruledPaper(let spacing):
+            paintPaper(canvas)
+            paintRules(canvas, spacing: spacing, offset: offset)
         case .wood(let seed):
             paintWood(canvas, seed: seed)
         case .linedPaper(let seed, let marginX):
-            paintLinedPaper(canvas, seed: seed, marginX: marginX)
+            paintLinedPaper(canvas, seed: seed, marginX: marginX, offset: offset)
         }
     }
 
@@ -777,15 +780,41 @@ enum DeskPainter {
         }
     }
 
+    /// Faint blue-gray rules (≈ 1.5 px, ~12 % darker) every `spacing` pixels and a red margin line 90 px from the left,
+    /// shifted by `offset`; anti-aliased by distance so sub-pixel offsets move them smoothly.
+    private static func paintRules(_ canvas: FloatCanvas, spacing: Double, offset: Vec2) {
+        let w = canvas.width
+        let h = canvas.height
+        let rgb = canvas.rgb
+        let step = max(spacing, 4)
+        let marginX = 90 + offset.x
+        for y in 0..<h {
+            let py = Double(y) + 0.5 - offset.y
+            let k = (py / step).rounded()
+            let ruleDistance = abs(py - k * step)
+            let rule = Float(max(0, 1 - max(ruleDistance - 0.25, 0) / 1))
+            for x in 0..<w {
+                let marginDistance = abs(Double(x) + 0.5 - marginX)
+                let margin = Float(max(0, 1 - max(marginDistance - 0.25, 0) / 1))
+                let j = (y * w + x) * 3
+                let ruleShade = 1 - 0.12 * rule
+                rgb[j] *= ruleShade * (1 - 0.05 * margin)
+                rgb[j + 1] *= ruleShade * (1 - 0.3 * margin)
+                rgb[j + 2] *= (1 - 0.06 * rule) * (1 - 0.3 * margin)
+            }
+        }
+    }
+
     /// Lined notebook paper: pinkish-gray base with a soft vignette, faint gray-blue ruled lines (~3.6 px, 7 % darker)
     /// every 24–27 px tilted by up to ±2°, and a red margin line (at `marginX`, else 140–200 px from the left edge).
-    private static func paintLinedPaper(_ canvas: FloatCanvas, seed: UInt64, marginX: Double?) {
+    /// Rules and margin are shifted by `offset` (the page sliding).
+    private static func paintLinedPaper(_ canvas: FloatCanvas, seed: UInt64, marginX: Double?, offset: Vec2) {
         var rng = SeededRandom(seed: SeededRandom.mix(seed &+ 0x51A3))
         let pitch = 24 + rng.nextUnit() * 3
         let tilt = (rng.nextUnit() * 2 - 1) * 2 * Double.pi / 180
         let phase = rng.nextUnit() * pitch
         let defaultMargin = 140 + rng.nextUnit() * 60
-        let margin = marginX ?? defaultMargin
+        let margin = (marginX ?? defaultMargin) + offset.x
         let w = canvas.width
         let h = canvas.height
         let cx = Double(w) / 2
@@ -802,7 +831,7 @@ enum DeskPainter {
                 var g: Float = 202 * f
                 var b: Float = 205 * f
                 // Distance to the nearest ruled line (lines run along x, tilted).
-                let v = Double(y) + 0.5 - slope * (px - cx) - phase
+                let v = Double(y) + 0.5 - offset.y - slope * (px - offset.x - cx) - phase
                 var d = v.truncatingRemainder(dividingBy: pitch)
                 if d < 0 { d += pitch }
                 d = min(d, pitch - d)

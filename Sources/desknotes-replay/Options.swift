@@ -22,6 +22,8 @@ struct ReplayOptions {
     var labelDumpDir: String?
     var labelTolerance = 1
     var redetect = false
+    var oracleTips = false
+    var signalsOut: String?
 
     static let usage = """
         usage:
@@ -29,6 +31,8 @@ struct ReplayOptions {
           desknotes-replay recording <dir> [--labels labels.json [--label-tolerance K]]
                                            [--dump-overlay <outdir> --every K] [--json]
                                            [--redetect]  (re-run hand pose on the frame JPEGs, ignore hands.jsonl)
+                                           [--oracle-tips]  (tips from --labels instead of the detector)
+                                           [--dump-signals <file.csv>]  (per-frame contact signals)
           desknotes-replay label <dir> [--out labels.json] [--dump <outdir>] [--json]  (ground truth from ink onset)
           desknotes-replay label synthetic [--seeds N] [--json]  (labeler accuracy on synthetic writing)
           desknotes-replay bench
@@ -84,6 +88,8 @@ struct ReplayOptions {
                 o.labelTolerance = k
             case "--dump-overlay": o.overlayDir = try value(arg)
             case "--redetect": o.redetect = true
+            case "--oracle-tips": o.oracleTips = true
+            case "--dump-signals": o.signalsOut = try value(arg)
             case "--seconds":
                 guard let n = Double(try value(arg)), n > 0, n.isFinite else {
                     throw UsageError(message: "--seconds needs N > 0")
@@ -103,6 +109,7 @@ struct ReplayOptions {
             }
         }
         if o.command == .recording, o.recordingDir == nil { throw UsageError(message: "recording needs <dir>") }
+        if o.oracleTips, o.labels == nil { throw UsageError(message: "--oracle-tips needs --labels") }
         if o.command == .record, o.recordingDir == nil { throw UsageError(message: "record needs <dir>") }
         if o.command == .label, o.recordingDir == nil { throw UsageError(message: "label needs <dir>") }
         if o.command == .record || o.command == .live, o.seconds == nil {

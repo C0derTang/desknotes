@@ -92,8 +92,12 @@ public enum DeskTexture: Sendable {
     /// Uniform gray.
     case plain(gray: UInt8)
     /// Pinkish-gray lined notebook paper (ruled lines ~25 px apart, slightly tilted, a red margin line at `marginX`
-    /// px, 140–200 px from the left edge when nil), like the real Desk View recordings.
+    /// px, 140–200 px from the left edge when nil), like the real Desk View recordings. The rules and margin move with
+    /// `SceneSpec.deskOffset` (the page sliding under the hand).
     case linedPaper(seed: UInt64, marginX: Double? = nil)
+    /// `paper` with faint ruled lines (≈ 1.5 px, 12 % darker) every `spacing` pixels and a red margin 90 px from the
+    /// left; the rules move with `SceneSpec.deskOffset`.
+    case ruledPaper(spacing: Double)
 }
 
 /// Hand poses the renderer can draw (always a right hand, back of the hand toward the camera).
@@ -138,13 +142,17 @@ public struct SceneSpec: Sendable {
     public var penMotion: Vec2
     /// Draw a pen-grip hand's index finger over the pen (real grips hide the pen under the index fingertip).
     public var penUnderIndexFinger: Bool
+    /// Pixel-space offset of the page (ruled lines, margin and ink) — the paper sliding a few pixels under the hand.
+    /// Hands, pen and shadows are not moved, nor are the non-ruled desk textures.
+    public var deskOffset: Vec2
 
     /// Creates a scene; defaults to an empty 960×720 wood desk under the default light.
     public init(
         size: (width: Int, height: Int) = (960, 720), desk: DeskTexture = .wood(seed: 1),
         light: LightSpec = LightSpec(), pen: PenSpec? = nil, hands: [SyntheticHandPlacement] = [],
         inkPolyline: [Vec2] = [], inkStrokes: [[Vec2]] = [], noiseSigma: Double = 2.5, seed: UInt64 = 0,
-        handHeightMM: Double = 15, blurSigma: Double = 1, penMotion: Vec2 = .zero, penUnderIndexFinger: Bool = false
+        handHeightMM: Double = 15, blurSigma: Double = 1, penMotion: Vec2 = .zero, penUnderIndexFinger: Bool = false,
+        deskOffset: Vec2 = .zero
     ) {
         self.size = size
         self.desk = desk
@@ -159,6 +167,7 @@ public struct SceneSpec: Sendable {
         self.blurSigma = blurSigma
         self.penMotion = penMotion
         self.penUnderIndexFinger = penUnderIndexFinger
+        self.deskOffset = deskOffset
     }
 
     /// Image size in pixels as a vector.
