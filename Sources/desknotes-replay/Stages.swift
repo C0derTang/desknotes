@@ -1,4 +1,5 @@
 import DeskNotesCore
+import Foundation
 
 /// The four pipeline stages handed to `TrackingEngine`.
 struct Stages {
@@ -18,11 +19,18 @@ func makeStages(_ options: ReplayOptions, mapping: any DeskMapping = IdentityDes
         gestures: GestureRecognizer())
 }
 
-/// Builds an engine over `stages` with `mapping` (identity by default).
-func makeEngine(_ stages: Stages, mapping: any DeskMapping = IdentityDeskMapping()) -> TrackingEngine {
+/// Builds an engine over `stages` with `mapping` (identity by default); `cpuTime` times the stages in thread CPU time.
+func makeEngine(_ stages: Stages, mapping: any DeskMapping = IdentityDeskMapping(), cpuTime: Bool = false)
+    -> TrackingEngine
+{
     var config = TrackingEngine.Configuration()
     config.backdateFrames = ContactEstimator.Parameters().framesToDown - 1
     return TrackingEngine(
         roles: stages.roles, tip: stages.tip, contact: stages.contact, gestures: stages.gestures,
-        mapping: mapping, configuration: config)
+        mapping: mapping, configuration: config, clock: cpuTime ? threadCPUMilliseconds : wallMilliseconds)
+}
+
+/// Monotonic wall-clock milliseconds (the engine's default clock).
+@Sendable func wallMilliseconds() -> Double {
+    Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000
 }

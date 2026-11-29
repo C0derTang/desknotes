@@ -3,6 +3,8 @@ import DeskNotesCore
 import Foundation
 
 func runRecordingCommand(_ options: ReplayOptions) throws {
+    // The app tracks on a user-interactive queue: time the replay at the same QoS (performance cores).
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
     let dir = URL(fileURLWithPath: options.recordingDir!)
     let reader = try RecordingReader(directory: dir)
     let labels = try options.labels.map(loadLabels)
@@ -12,10 +14,12 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
     var stages = makeStages(options, mapping: mapping)
     if options.oracleTips, let labels { stages.tip = OracleTipDetector(labels: labels, detector: stages.tip) }
     let oracle = options.oracleTips ? labels.map(OracleTipTrack.init) : nil
-    var engine = makeEngine(stages, mapping: mapping)
+    var engine = makeEngine(stages, mapping: mapping, cpuTime: options.cpuTime)
     if options.inkCapture { engine.configuration.inkCapture = InkCapture.Configuration() }
     var canvas = CanvasReplay()
     var dump = SignalDump()
+    var timingDump = TimingDump()
+    var outputDump = OutputDump()
     var acc = RunAccumulator()
     var tips: [Vec2?] = []
     var imageSize = Vec2(960, 720)
@@ -27,13 +31,23 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
     var joints = JointConfidenceStats()
     for (index, recorded) in reader.enumerated() {
         var frame = recorded
+        var frameVision: Double?
         if let detector {
             let start = DispatchTime.now().uptimeNanoseconds
             frame.hands = try detector.detect(in: frame.image)
-            visionMs.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)
+            frameVision = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+            visionMs.append(frameVision!)
         }
         joints.add(frame.hands)
+        let cpuStart = threadCPUMilliseconds()
         let out = engine.process(frame)
+        let processCPU = threadCPUMilliseconds() - cpuStart
+        if options.timingOut != nil {
+            timingDump.add(
+                frame: index, time: frame.timestamp, hands: frame.hands.count, output: out, processCPU: processCPU,
+                vision: frameVision)
+        }
+        if options.outputOut != nil { outputDump.add(frame: index, output: out) }
         acc.add(timestamp: frame.timestamp, output: out)
         canvas.add(out)
         if let every = options.exportCanvasEvery, let snapDir = options.exportCanvasDir, (index + 1) % every == 0 {
@@ -51,6 +65,8 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
         }
     }
     canvas.finish()
+    if let path = options.timingOut { try timingDump.write(to: path) }
+    if let path = options.outputOut { try outputDump.write(to: path) }
     if let path = options.exportCanvas { try canvas.write(to: path) }
     var m = acc.metrics().merging(joints.metrics()) { a, _ in a }
     let frames = acc.frames

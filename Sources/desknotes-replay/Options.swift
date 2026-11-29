@@ -28,6 +28,9 @@ struct ReplayOptions {
     var exportCanvasEvery: Int?
     var exportCanvasDir: String?
     var inkCapture = false
+    var timingOut: String?
+    var outputOut: String?
+    var cpuTime = false
 
     static let usage = """
         usage:
@@ -37,6 +40,9 @@ struct ReplayOptions {
                                            [--redetect]  (re-run hand pose on the frame JPEGs, ignore hands.jsonl)
                                            [--oracle-tips]  (tips from --labels instead of the detector)
                                            [--dump-signals <file.csv>]  (per-frame contact signals)
+                                           [--dump-timing <file.csv>]  (per-frame stage timings)
+                                           [--dump-output <file.txt>]  (per-frame engine output, exact doubles)
+                                           [--cpu-time]  (stage timings in thread CPU time, not wall time)
                                            [--export-canvas <file.png|file.svg>]  (final canvas, desk calibration applied)
                                            [--export-canvas-every K <dir>]  (PNG snapshot every K frames)
                                            [--ink-capture]  (export the ink the camera saw; tracked strokes it
@@ -98,6 +104,9 @@ struct ReplayOptions {
             case "--redetect": o.redetect = true
             case "--oracle-tips": o.oracleTips = true
             case "--dump-signals": o.signalsOut = try value(arg)
+            case "--dump-timing": o.timingOut = try value(arg)
+            case "--dump-output": o.outputOut = try value(arg)
+            case "--cpu-time": o.cpuTime = true
             case "--export-canvas": o.exportCanvas = try value(arg)
             case "--ink-capture": o.inkCapture = true
             case "--export-canvas-every":

@@ -139,11 +139,11 @@ public struct PenTipDetector: PenTipDetecting, PenTipSignalReporting {
             }
             traced = gatedRealTrace(frame, hand: hand, index: index, palm: palm, tracer: tracer, prior: gatePrior)
         } else {
-            traced = tracer.traceDetailed(frame, hand: hand, prior: priorEstimate)
+            traced = tracer.traceDetailed(frame, hand: hand, prior: priorEstimate, memo: context)
             if let predicted, traced.map({ !supported($0, predicted: predicted, frame: frame, palm: palm) }) ?? true {
                 // No result, or a jump without strong support: retry without the prior and keep the result only if
                 // it is consistent with the motion or well supported by the image.
-                traced = tracer.traceDetailed(frame, hand: hand, prior: nil)
+                traced = tracer.traceDetailed(frame, hand: hand, prior: nil, memo: context)
                 if let r = traced, !supported(r, predicted: predicted, frame: frame, palm: palm) { traced = nil }
             }
         }
@@ -222,10 +222,10 @@ public struct PenTipDetector: PenTipDetecting, PenTipSignalReporting {
         // the fallback finds nothing) keeps measuring how often the pen does leave the fingers.
         framesSinceProbe += 1
         if skinExitShare < Self.minSkinExitShare {
-            traced = tracer.traceDetailed(frame, hand: hand, prior: prior, fallbackOnly: true)
+            traced = tracer.traceDetailed(frame, hand: hand, prior: prior, fallbackOnly: true, memo: context)
             var probe = cached
             if probe == nil, traced == nil || framesSinceProbe >= Self.skinExitProbeInterval {
-                probe = tracer.traceDetailed(frame, hand: hand, prior: prior)
+                probe = tracer.traceDetailed(frame, hand: hand, prior: prior, memo: context)
             }
             if let probe {
                 updateSkinExitShare(probe)
@@ -234,7 +234,7 @@ public struct PenTipDetector: PenTipDetecting, PenTipSignalReporting {
         } else {
             traced = cached
             if traced.map({ !within($0) }) ?? true {
-                traced = tracer.traceDetailed(frame, hand: hand, prior: prior) ?? cached
+                traced = tracer.traceDetailed(frame, hand: hand, prior: prior, memo: context) ?? cached
             }
             if let r = traced { updateSkinExitShare(r) }
         }
@@ -251,7 +251,7 @@ public struct PenTipDetector: PenTipDetecting, PenTipSignalReporting {
             let location = (anchor + offset) / size
             steady.joints[.thumbTip] = JointPoint(location: location, confidence: 1)
             steady.joints[.indexTip] = JointPoint(location: location, confidence: 1)
-            if let r = tracer.traceDetailed(frame, hand: steady, prior: prior), within(r) { traced = r }
+            if let r = tracer.traceDetailed(frame, hand: steady, prior: prior, memo: context), within(r) { traced = r }
         }
         guard let r = traced else {
             pending = nil
