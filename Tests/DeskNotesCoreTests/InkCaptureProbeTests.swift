@@ -5,8 +5,8 @@ import Testing
 @testable import DeskNotesCore
 
 #if !DEBUG
-    /// Release only (rendering and capture are slow unoptimized): page motion the drift tracker must survive, on seeds
-    /// and pen readings other than the main tests'. Probes that fail today are known issues until #77 lands.
+    /// Release only (rendering and capture are slow unoptimized): page motion the page registration must survive, on
+    /// seeds and pen readings other than the main tests'.
     @Suite struct InkCaptureProbeTests {
         /// One page-motion probe.
         struct Probe: Sendable, CustomStringConvertible {
@@ -18,8 +18,6 @@ import Testing
             var returnAfter: Int?
             var wobble = Vec2.zero
             var slide = Vec2.zero
-            /// Why the probe fails today (recorded as a known issue until #77's robust alignment lands).
-            var knownIssue: String?
 
             var description: String { "\(name) seed \(seed)" }
 
@@ -58,7 +56,9 @@ import Testing
             return Result(score: s, drift: ink.drift, trueDrift: (b - a) * raster)
         }
 
-        static func check(_ probe: Probe) {
+        /// Hover-only and writing runs of `probe` against the acceptance bounds: hover-only captures under 1 % of the
+        /// word's area; writing IoU ≥ 0.7, false area under 5 % and at most 2 % on old ink.
+        static func measure(_ probe: Probe) -> (hover: InkCaptureScenario.Score, writing: InkCaptureScenario.Score) {
             let hover = run(probe, writes: false)
             let written = run(probe, writes: true)
             let h = hover.score
@@ -69,6 +69,17 @@ import Testing
                         + " %.3f, false %d (old %d), drift (%.1f, %.1f)", probe.description, h.capturedPixels,
                     h.falseOnOldInk, hover.drift.x, hover.drift.y, hover.trueDrift.x, hover.trueDrift.y, w.iou,
                     w.falsePixels, w.falseOnOldInk, written.drift.x, written.drift.y))
+            return (h, w)
+        }
+
+        static func passes(_ h: InkCaptureScenario.Score, _ w: InkCaptureScenario.Score) -> Bool {
+            let hoverOK = h.capturedPixels * 100 < h.truePixels
+            let writingOK = w.iou >= 0.7 && w.falseShare < 0.05
+            return hoverOK && writingOK && w.falseOnOldInk <= w.truePixels / 50
+        }
+
+        static func check(_ probe: Probe) {
+            let (h, w) = measure(probe)
             #expect(h.capturedPixels * 100 < h.truePixels)
             #expect(w.iou >= 0.7)
             #expect(w.falseShare < 0.05)
@@ -79,45 +90,37 @@ import Testing
             Probe(name: "(4, 3) nudge at 50%", seed: 6, nudge: Vec2(4, 3)),
             Probe(name: "(4, 3) nudge at 50%", seed: 9, nudge: Vec2(4, 3)),
             Probe(name: "(5, 4) nudge at 30%", seed: 6, nudge: Vec2(5, 4), nudgeAt: 0.3),
-            Probe(
-                name: "(5, 4) nudge at 70%", seed: 6, nudge: Vec2(5, 4), nudgeAt: 0.7,
-                knownIssue:
-                    "#77: the knock is followed only after misaligned frames are judged (old-ink ghosts); #78's pending-tile"
-                    + " re-reads leave hover at 4 px (3 on development)"),
+            Probe(name: "(5, 4) nudge at 70%", seed: 6, nudge: Vec2(5, 4), nudgeAt: 0.7),
             Probe(name: "(6, 5) knock and return", seed: 9, nudge: Vec2(6, 5), nudgeAt: 0.4, returnAfter: 40),
-            Probe(
-                name: "±1 px wobble every 4 frames", seed: 8, wobble: Vec2(1, 1),
-                knownIssue:
-                    "#77: the drift cannot follow a rocking page and misaligned frames are judged; with #78's pending-tile"
-                    + " re-reads writing is IoU 0.57 / 143 false px (0.62 / 120 on development)"),
-            Probe(
-                name: "(-11, -9) knock", seed: 7, nudge: Vec2(-11, -9),
-                knownIssue: "#77: knocks past the ±12 px coarse search are never found"),
-            Probe(
-                name: "(-14, -12) knock", seed: 7, nudge: Vec2(-14, -12),
-                knownIssue: "#77: knocks past the ±12 px coarse search are never found"),
+            Probe(name: "±1 px wobble every 4 frames", seed: 8, wobble: Vec2(1, 1)),
+            Probe(name: "(-11, -9) knock", seed: 7, nudge: Vec2(-11, -9)),
+            Probe(name: "(-14, -12) knock", seed: 7, nudge: Vec2(-14, -12)),
         ]
 
         @Test(arguments: probes)
         func survivesPageMotion(_ probe: Probe) {
-            if let reason = probe.knownIssue {
-                withKnownIssue(Comment(rawValue: reason)) { Self.check(probe) }
-            } else {
-                Self.check(probe)
-            }
+            Self.check(probe)
         }
 
-        /// A fresh seed range (DESKNOTES_INK_SWEEP=1 only: about 5 minutes): still, sliding and (4, 3)-nudged pages.
-        /// Failures are recorded as intermittent known issues (#77): the sweep measures, it does not gate.
+        /// A fresh seed range (DESKNOTES_INK_SWEEP=1 only: about 5 minutes): still, sliding and (4, 3)-nudged pages;
+        /// at least 95 % of the cases meet the probe bounds.
         @Test func freshSeeds() {
             guard ProcessInfo.processInfo.environment["DESKNOTES_INK_SWEEP"] == "1" else { return }
+            var cases = 0
+            var passed = 0
             for seed in UInt64(20)...40 {
-                withKnownIssue("#77: alignment is fragile on some seeds", isIntermittent: true) {
-                    Self.check(Probe(name: "still", seed: seed))
-                    Self.check(Probe(name: "slide (3, 4)", seed: seed, slide: Vec2(3, 4)))
-                    Self.check(Probe(name: "(4, 3) nudge", seed: seed, nudge: Vec2(4, 3)))
+                let probes = [
+                    Probe(name: "still", seed: seed), Probe(name: "slide (3, 4)", seed: seed, slide: Vec2(3, 4)),
+                    Probe(name: "(4, 3) nudge", seed: seed, nudge: Vec2(4, 3)),
+                ]
+                for probe in probes {
+                    let (h, w) = Self.measure(probe)
+                    cases += 1
+                    if Self.passes(h, w) { passed += 1 }
                 }
             }
+            print("[ink probe] sweep: \(passed) of \(cases) cases pass")
+            #expect(passed * 100 >= cases * 95)
         }
     }
 #endif

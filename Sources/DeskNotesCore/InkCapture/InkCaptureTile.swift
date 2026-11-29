@@ -16,13 +16,16 @@ extension InkCapture {
         /// Whether this frame's readings may count toward and decide new ink (not while the page is moving).
         var judging: Bool
         /// A pending tile's extra reading: it only advances new ink on blank page (no dark reference structure nearby)
-        /// and resets runs on clean readings; it leaves the clean times, the reference and the alignment structure to
-        /// the regular schedule (on a misaligned frame the edges of old ink read as new).
+        /// and ends runs on other readings; it leaves the clean times, the reference and the alignment structure to the
+        /// regular schedule (on a misaligned frame the edges of old ink read as new).
         var extraReading = false
     }
 
-    /// Samples and judges tile `t` (page raster) and adds its drift evidence; returns whether any ink was captured.
-    mutating func processTile(_ t: Int, _ context: TileContext, credits: inout [Int: Int]) -> Bool {
+    /// Samples tile `t` (page raster) at `drift` and, when `judge` (and the frame is judged), judges its pixels;
+    /// returns whether any ink was captured.
+    mutating func processTile(
+        _ t: Int, _ context: TileContext, drift: Vec2, judge: Bool, credits: inout [Int: Int]
+    ) -> Bool {
         let c = configuration
         let w = rasterW
         let h = rasterH
@@ -41,7 +44,7 @@ extension InkCapture {
         let sw = x1 - x0 + 2 * m
         let sh = y1 - y0 + 2 * m
         sampleRegion(
-            originX: Double(ox) + pageDrift.x, originY: Double(oy) + pageDrift.y, width: sw, height: sh,
+            originX: Double(ox) + drift.x, originY: Double(oy) + drift.y, width: sw, height: sh,
             context: context)
         // The current frame at page pixel (x, y) is current[(y - oy) * sw + x - ox].
 
@@ -117,7 +120,7 @@ extension InkCapture {
         }
 
         // Judge the tile's pixels (not while the page is moving: the frame may be misaligned with the page).
-        guard context.judging else { return false }
+        guard context.judging, judge else { return false }
         let bx0 = max(x0, d)
         let by0 = max(y0, d)
         let bx1 = min(x1, w - d)
@@ -136,6 +139,7 @@ extension InkCapture {
         let brighten = c.brightenRate
         let wait = Int32(c.visitWaitFrames)
         let grace = Int32(c.visitGraceFrames)
+        let delay = Int32(c.maxInkDelayFrames)
         let rawOffsets = RidgeFilter.offsets(distance: d, stride: sw)
         let penX = context.pen?.x ?? -1e9
         let penY = context.pen?.y ?? -1e9
@@ -182,7 +186,9 @@ extension InkCapture {
                                     if extra, !onBlank { continue }
                                     if onBlank { pending = true }
                                     let level = UInt8(min(max(qc * 255, 0), 255))
-                                    if px[g].run == 0 { px[g].firstDark = now }
+                                    // The first dark reading since the last clean one (a reading that is neither ends
+                                    // the run, not this).
+                                    if px[g].run == 0, px[g].firstDark <= px[g].clean { px[g].firstDark = now }
                                     px[g].darkest = min(px[g].darkest, level)
                                     // Only readings away from the pen confirm: near it, the nib, its cone and the
                                     // apex of its shadow are thin dark lines too.
@@ -196,8 +202,11 @@ extension InkCapture {
                                     let known = clean != Self.unknown
                                     // A pale pen body or the pen's shadow over fresh ink can fake a clean reading
                                     // just after it was laid, so visits shortly before the last clean reading count.
-                                    // Not visited (yet): the tip track may come by late, so wait a while.
-                                    let visited = visit >= clean - grace
+                                    // Fresh ink shows while the pen is at it: a line that first showed long after the
+                                    // pen's last visit is the page seen misaligned (it moved, or bends back after the
+                                    // hand leaves), not writing. Not visited (yet): the tip track may come by late, so
+                                    // wait a while.
+                                    let visited = visit >= clean - grace && px[g].firstDark - visit <= delay
                                     if known, !visited, now - px[g].firstDark <= wait { continue }
                                     if known, visited {
                                         ink[g] = Self.opacity(px[g].darkest)
@@ -226,13 +235,13 @@ extension InkCapture {
                                     qc >= cleanRatio && ridge < cleanRidge
                                     && RidgeFilter.contrast(cur, ci, rawOffsets) < cleanRidge
                                 let isClean = blank && qc <= cleanMax
-                                if extra {
-                                    if isClean {
-                                        px[g].run = 0
-                                        px[g].darkest = 255
-                                    }
-                                    continue
+                                // A run of new-ink readings is consecutive: any other reading ends it (a half-dark
+                                // edge read dark now and then, as the page shifts a little, never adds up).
+                                if px[g].run > 0 {
+                                    px[g].run = 0
+                                    px[g].darkest = 255
                                 }
+                                if extra { continue }
                                 if blank, px[g].structure == 0 { px[g].structure = UInt8(min(max(v, 1), 255)) }
                                 if isClean {
                                     px[g].clean = now
