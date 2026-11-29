@@ -10,8 +10,10 @@ struct Stages {
 
 /// Builds the pipeline stages with default parameters.
 func makeStages(_ options: ReplayOptions) -> Stages {
-    Stages(
-        roles: HandRoleClassifier(), tip: PenTipDetector(), contact: ContactEstimator(),
+    // One pen-tracing context for both pen stages: the grip check's trace of a frame is reused for the tip.
+    let pen = PenTraceContext()
+    return Stages(
+        roles: HandRoleClassifier(context: pen), tip: PenTipDetector(context: pen), contact: ContactEstimator(),
         gestures: GestureRecognizer())
 }
 

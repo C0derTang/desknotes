@@ -25,12 +25,15 @@ public struct PenSpec: Sendable {
     public var gripHeightAboveTip: Double
     /// Pen body visible beyond the grip in pixels (rests over the thumb–index web, drawn on top of the hand).
     public var tailLength: Double
+    /// Length of the dark conical nib in pixels; nil = 8% of `length` (a short ballpoint cone). Real gel pens
+    /// taper over about 2–3 body widths.
+    public var nibLength: Double?
 
     /// Creates a pen; defaults approximate a white ballpoint at 960×720 Desk View scale.
     public init(
         tip: Vec2, height: Double = 0, axisAngle: Double = 0.95, length: Double = 90, bodyWidth: Double = 16,
         bodyColor: SyntheticColor = (r: 228, g: 228, b: 222), tipMarkerColor: SyntheticColor? = nil,
-        gripHeightAboveTip: Double = 25, tailLength: Double = 70
+        gripHeightAboveTip: Double = 25, tailLength: Double = 70, nibLength: Double? = nil
     ) {
         self.tip = tip
         self.height = height
@@ -41,6 +44,7 @@ public struct PenSpec: Sendable {
         self.tipMarkerColor = tipMarkerColor
         self.gripHeightAboveTip = gripHeightAboveTip
         self.tailLength = tailLength
+        self.nibLength = nibLength
     }
 
     /// Unit pixel-space direction from the tip toward the grip.
@@ -63,16 +67,19 @@ public struct LightSpec: Sendable {
     public var shadowStrength: Double
     /// Global illumination multiplier applied to every surface (1 = the nominal dim desk).
     public var ambient: Double
+    /// Penumbra half-width growth per pixel of shadow offset (soft room light casts very soft hand shadows).
+    public var penumbraPerPixel: Double
 
     /// Creates a light; the default casts shadows down-left (toward the user) like a lamp behind the laptop.
     public init(
         direction: Vec2 = Vec2(-0.6, 0.8), shadowPixelsPerMM: Double = 1.5, shadowStrength: Double = 0.45,
-        ambient: Double = 1
+        ambient: Double = 1, penumbraPerPixel: Double = 0.08
     ) {
         self.direction = direction
         self.shadowPixelsPerMM = shadowPixelsPerMM
         self.shadowStrength = shadowStrength
         self.ambient = ambient
+        self.penumbraPerPixel = penumbraPerPixel
     }
 }
 
@@ -84,6 +91,9 @@ public enum DeskTexture: Sendable {
     case paper
     /// Uniform gray.
     case plain(gray: UInt8)
+    /// Pinkish-gray lined notebook paper (ruled lines ~25 px apart, slightly tilted, a red margin line at `marginX`
+    /// px, 140–200 px from the left edge when nil), like the real Desk View recordings.
+    case linedPaper(seed: UInt64, marginX: Double? = nil)
 }
 
 /// Hand poses the renderer can draw (always a right hand, back of the hand toward the camera).
@@ -126,13 +136,15 @@ public struct SceneSpec: Sendable {
     public var blurSigma: Double
     /// Pixel-space displacement of the pen during the exposure, ending at its current position (motion blur).
     public var penMotion: Vec2
+    /// Draw a pen-grip hand's index finger over the pen (real grips hide the pen under the index fingertip).
+    public var penUnderIndexFinger: Bool
 
     /// Creates a scene; defaults to an empty 960×720 wood desk under the default light.
     public init(
         size: (width: Int, height: Int) = (960, 720), desk: DeskTexture = .wood(seed: 1),
         light: LightSpec = LightSpec(), pen: PenSpec? = nil, hands: [SyntheticHandPlacement] = [],
         inkPolyline: [Vec2] = [], inkStrokes: [[Vec2]] = [], noiseSigma: Double = 2.5, seed: UInt64 = 0,
-        handHeightMM: Double = 15, blurSigma: Double = 1, penMotion: Vec2 = .zero
+        handHeightMM: Double = 15, blurSigma: Double = 1, penMotion: Vec2 = .zero, penUnderIndexFinger: Bool = false
     ) {
         self.size = size
         self.desk = desk
@@ -146,6 +158,7 @@ public struct SceneSpec: Sendable {
         self.handHeightMM = handHeightMM
         self.blurSigma = blurSigma
         self.penMotion = penMotion
+        self.penUnderIndexFinger = penUnderIndexFinger
     }
 
     /// Image size in pixels as a vector.
