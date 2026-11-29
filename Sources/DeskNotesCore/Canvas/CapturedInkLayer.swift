@@ -64,6 +64,34 @@ public struct CapturedInkLayer: Sendable, Equatable {
         self.canvasMax = canvasMax
     }
 
+    /// Creates a layer from its pixels (`alpha` must hold `width * height` values; otherwise the layer is empty).
+    public init(width: Int, height: Int, alpha: [UInt8], color: RGBAColor, canvasMin: Vec2, canvasMax: Vec2) {
+        self.init(width: width, height: height, color: color, canvasMin: canvasMin, canvasMax: canvasMax)
+        if alpha.count == self.alpha.count { self.alpha = alpha }
+    }
+
+    /// Premultiplied RGBA bytes of the raster in the layer's color (row-major, top row first), for image rendering.
+    public func premultipliedRGBA() -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let c = color
+        for i in 0..<(width * height) where alpha[i] > 0 {
+            let a = Double(alpha[i]) / 255 * c.a
+            bytes[i * 4] = UInt8((c.r * a * 255).rounded())
+            bytes[i * 4 + 1] = UInt8((c.g * a * 255).rounded())
+            bytes[i * 4 + 2] = UInt8((c.b * a * 255).rounded())
+            bytes[i * 4 + 3] = UInt8((a * 255).rounded())
+        }
+        return bytes
+    }
+
+    /// Copy moved by `delta` on the canvas.
+    public func translated(by delta: Vec2) -> CapturedInkLayer {
+        var copy = self
+        copy.canvasMin += delta
+        copy.canvasMax += delta
+        return copy
+    }
+
     /// Number of raster pixels with ink.
     public var inkPixelCount: Int { alpha.reduce(0) { $0 + ($1 > 0 ? 1 : 0) } }
 

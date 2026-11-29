@@ -31,6 +31,14 @@ enum CanvasRenderer {
     static let paper = Color(.sRGB, red: 0.985, green: 0.972, blue: 0.945, opacity: 1)
     static let gridDot = Color(.sRGB, red: 0.30, green: 0.26, blue: 0.20, opacity: 0.22)
 
+    /// Draws captured ink (a canvas-space image) through `viewport`, so it pans and zooms with the strokes.
+    static func drawInk(_ sheet: CapturedInkRenderCache.Sheet, in ctx: inout GraphicsContext, viewport: Viewport) {
+        let lo = viewport.toView(sheet.layer.canvasMin)
+        let hi = viewport.toView(sheet.layer.canvasMax)
+        let rect = CGRect(x: lo.x, y: lo.y, width: hi.x - lo.x, height: hi.y - lo.y)
+        ctx.draw(Image(decorative: sheet.image, scale: 1).interpolation(.high), in: rect)
+    }
+
     /// Smooths and draws a stroke in one go (one-off renders such as PNG export).
     static func draw(_ stroke: Stroke, in ctx: inout GraphicsContext, viewport: Viewport) {
         let smooth = StrokeSmoothing.catmullRom(stroke.points.map(\.position), samplesPerSegment: 6)
@@ -82,9 +90,20 @@ struct CanvasView: View {
                     CanvasRenderer.drawGrid(&ctx, size: size, viewport: model.viewport, dot: CanvasRenderer.gridDot)
                     let cache = model.strokeCache
                     cache.prune(keeping: model.document.strokes)
+                    for sheet in model.inkCache.sheets(for: model.document) {
+                        CanvasRenderer.drawInk(sheet, in: &ctx, viewport: model.viewport)
+                    }
+                    let remainders = model.inkCache.remainders(for: model.document)
                     for s in model.document.strokes {
-                        CanvasRenderer.draw(
-                            s, smooth: cache.smoothed(for: s), in: &ctx, viewport: model.viewport)
+                        if let parts = remainders[s.id] {
+                            for part in parts {
+                                CanvasRenderer.draw(
+                                    part.stroke, smooth: part.smooth, in: &ctx, viewport: model.viewport)
+                            }
+                        } else {
+                            CanvasRenderer.draw(
+                                s, smooth: cache.smoothed(for: s), in: &ctx, viewport: model.viewport)
+                        }
                     }
                     if let s = model.document.activeStroke {
                         CanvasRenderer.draw(
@@ -94,7 +113,9 @@ struct CanvasView: View {
                 HoverCursorView(hover: model.hover)
                     .allowsHitTesting(false)
                 InputCaptureView(model: model)
-                if model.document.strokes.isEmpty && model.document.activeStroke == nil {
+                if model.document.strokes.isEmpty && model.document.activeStroke == nil
+                    && model.inkCache.layers(for: model.document).isEmpty
+                {
                     VStack(spacing: 6) {
                         Image(systemName: "pencil.tip").font(.system(size: 28, weight: .light))
                         Text("Draw with the mouse, or place a pen on the desk")

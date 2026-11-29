@@ -54,6 +54,8 @@ final class AppModel: ObservableObject {
     let hover = HoverState()
     /// Smoothed-polyline cache for committed strokes.
     let strokeCache = StrokeRenderCache()
+    /// Captured-ink images and the strokes they replace, per document revision.
+    let inkCache = CapturedInkRenderCache()
     /// Throttled live tracking data for the preview / debug overlay (separate object: it changes ~15×/s).
     let tracking = TrackingState()
     @Published private(set) var cameras: [CameraInfo] = []
@@ -95,6 +97,9 @@ final class AppModel: ObservableObject {
 
     private let controller: TrackingController
     private var keyMonitor: Any?
+    /// Turns the engine's captured-ink updates into document content (one capture session at a time).
+    private var inkIngest = CapturedInkIngest()
+    private var captureSession: Int?
     /// Set while refreshing devices after a disconnect so a changed selection does not auto-start another camera.
     private var suppressCaptureRestart = false
 
@@ -265,7 +270,21 @@ final class AppModel: ObservableObject {
     private func apply(_ snapshot: TrackingSnapshot) {
         guard snapshot.generation == controller.currentGeneration else { return }
         if snapshot.engineWasReset { cancelActiveStroke() }
-        for event in snapshot.output.ink { applyInk(event, viewSize: viewSize) }
+        if snapshot.captureSession != captureSession {
+            inkIngest.reset()
+            captureSession = snapshot.captureSession
+        }
+        var ordinals = snapshot.strokeOrdinals.makeIterator()
+        for event in snapshot.output.ink {
+            let ordinal: Int?
+            if case .began = event { ordinal = ordinals.next() } else { ordinal = nil }
+            applyInk(event, viewSize: viewSize)
+            recordForCapture(event, ordinal: ordinal)
+        }
+        // Capture runs after the ink stage and before the gestures in the engine; keep that order here.
+        if let update = snapshot.output.capturedInk {
+            for patch in inkIngest.ingest(update, placement: deskPlacement) { document.addCapturedInk(patch) }
+        }
         for event in snapshot.output.navigation { applyNavigation(event, viewSize: viewSize) }
         let pen = snapshot.output.smoothedTipDesk.map { d in
             PenCursor(
@@ -275,6 +294,26 @@ final class AppModel: ObservableObject {
         if hover.pen != pen { hover.pen = pen }
         if snapshot.isDisplayFrame { tracking.update(snapshot) }
         if cameraStatus != .running { cameraStatus = .running }
+    }
+
+    /// Where the canvas view shows desk space now (tracked ink and captured ink are placed through it).
+    private var deskPlacement: CapturedInkPlacement {
+        CapturedInkPlacement(
+            viewport: viewport, viewSize: Vec2(Double(viewSize.width), Double(viewSize.height)), color: penColor)
+    }
+
+    /// Tells the captured-ink ingest which canvas stroke (if any) each engine stroke became, and where it went.
+    private func recordForCapture(_ event: InkEvent, ordinal: Int?) {
+        switch event {
+        case .began(let desk, _):
+            guard let ordinal else { return }
+            let id = activeSource == .tracker ? document.activeStroke?.id : nil
+            inkIngest.strokeBegan(ordinal: ordinal, id: id, at: desk, placement: deskPlacement)
+        case .moved(let desk, _):
+            inkIngest.strokeMoved(to: desk)
+        case .ended:
+            inkIngest.strokeEnded()
+        }
     }
 
     // MARK: Pen-down key (PenDownMode.external)
@@ -475,12 +514,15 @@ final class AppModel: ObservableObject {
         activeSource = nil
     }
 
-    /// Zooms and pans so all strokes are visible.
+    /// Zooms and pans so all strokes and captured ink are visible.
     func fitToContent() {
         var lo: Vec2?
         var hi: Vec2?
-        for s in document.strokes {
-            guard let b = s.bounds else { continue }
+        var boxes = document.strokes.compactMap { $0.bounds }
+        for layer in inkCache.layers(for: document) {
+            boxes.append(Stroke.Bounds(min: layer.canvasMin, max: layer.canvasMax))
+        }
+        for b in boxes {
             lo = lo.map { Vec2(min($0.x, b.min.x), min($0.y, b.min.y)) } ?? b.min
             hi = hi.map { Vec2(max($0.x, b.max.x), max($0.y, b.max.y)) } ?? b.max
         }

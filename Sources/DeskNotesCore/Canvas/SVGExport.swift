@@ -12,9 +12,17 @@ public enum SVGExport {
     public static func svg(
         for doc: CanvasDocument, size: Vec2, ink: CapturedInkLayer?, hiding: Set<Int> = []
     ) -> String {
+        svg(for: doc, size: size, inkLayers: ink.map { [$0] } ?? [], hiding: hiding)
+    }
+
+    /// SVG of `doc` with the captured-ink layers underneath (in order); strokes whose index into `doc.strokes` is in
+    /// `hiding` are left out.
+    public static func svg(
+        for doc: CanvasDocument, size: Vec2, inkLayers: [CapturedInkLayer], hiding: Set<Int> = []
+    ) -> String {
         var out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"\(num(size.x))\" height=\"\(num(size.y))\" "
         out += "viewBox=\"0 0 \(num(size.x)) \(num(size.y))\">\n"
-        if let ink { out += inkPaths(ink) }
+        for ink in inkLayers { out += inkPaths(ink) }
         for (index, s) in doc.strokes.enumerated() where !hiding.contains(index) {
             guard let first = s.points.first else { continue }
             let c = rgba(s.color)

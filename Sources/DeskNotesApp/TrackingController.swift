@@ -20,6 +20,10 @@ struct TrackingSnapshot: @unchecked Sendable {
     var latencyMs: Double
     /// True when the engine was reset or rebuilt before this frame; the app must drop any tracker-owned stroke.
     var engineWasReset: Bool
+    /// Engine stroke ordinal of each `.began` in `output.ink`, in order (the key of `CapturedInkUpdate.strokeCredits`).
+    var strokeOrdinals: [Int]
+    /// Ink-capture session: changes whenever the engine (and so its capture raster) was reset or rebuilt.
+    var captureSession: Int
     /// Capture generation this frame belongs to; snapshots from an older generation (before a stop / start /
     /// reset) must be ignored.
     var generation: Int
@@ -69,6 +73,9 @@ final class TrackingController: @unchecked Sendable {
     private var lastDisplayTime = -Double.infinity
     private var lastFrameTime: Double?
     private var fps = 0.0
+    /// Ordinal the current engine gives its next stroke (it numbers strokes over its lifetime; `reset()` keeps going).
+    private var nextStrokeOrdinal = 0
+    private var captureSession = 0
 
     init(settings: TrackingSettings, mapping: any DeskMapping, frameRate: FrameRatePolicy = .locked30) {
         self.settings = settings
@@ -207,6 +214,7 @@ final class TrackingController: @unchecked Sendable {
             if newSettings.stagesDiffer(from: settings) {
                 engine = StageFactory.makeEngine(settings: newSettings, mapping: engine.mapping)
                 engineWasReset = true
+                nextStrokeOrdinal = 0
             } else {
                 engine.configuration.penDownMode = newSettings.penDownMode
             }
@@ -216,6 +224,7 @@ final class TrackingController: @unchecked Sendable {
             // Rebuilt (a fresh engine is a reset) so the pen stages' direction prior follows the new calibration.
             engine = StageFactory.makeEngine(settings: settings, mapping: newMapping)
             engineWasReset = true
+            nextStrokeOrdinal = 0
         }
         if reset {
             engine.reset()
@@ -225,6 +234,13 @@ final class TrackingController: @unchecked Sendable {
 
         sink?.append(frame)
         let output = engine.process(frame)
+        if engineWasReset { captureSession += 1 }
+        var strokeOrdinals: [Int] = []
+        for event in output.ink {
+            guard case .began = event else { continue }
+            strokeOrdinals.append(nextStrokeOrdinal)
+            nextStrokeOrdinal += 1
+        }
 
         let now = CACurrentMediaTime()
         if let last = lastFrameTime, now > last {
@@ -238,7 +254,8 @@ final class TrackingController: @unchecked Sendable {
         let snapshot = TrackingSnapshot(
             output: output, hands: frame.hands, imageSize: frame.image.size, fps: fps, cameraFPS: cameraFPS,
             latencyMs: (CACurrentMediaTime() - frame.timestamp) * 1000, engineWasReset: engineWasReset,
-            generation: state.generation, isDisplayFrame: isDisplay,
+            strokeOrdinals: strokeOrdinals, captureSession: captureSession, generation: state.generation,
+            isDisplayFrame: isDisplay,
             previewImage: isDisplay && preview ? PixelBufferConversion.cgImage(from: frame.image) : nil,
             frameImage: isDisplay ? frame.image : nil)
         guard let receiver else { return }
