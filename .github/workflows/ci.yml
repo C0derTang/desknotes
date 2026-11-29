@@ -9,11 +9,31 @@ concurrency:
   cancel-in-progress: true
 jobs:
   check:
+    # Debug gate (lint + build + tests), split into two shards that run in parallel.
+    name: check (${{ matrix.shard.name }})
+    runs-on: macos-26
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - name: contact+pentip
+            args: --filter "ContactTests|PenTipTests"
+          - name: rest
+            args: --skip "ContactTests|PenTipTests"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: swift --version
+      - name: Check (lint + build + test shard)
+        run: ./scripts/check.sh ${{ matrix.shard.args }}
+  release-tests:
+    # Release-only sweeps (`#if !DEBUG` seed sets and probes) that the debug gate skips.
     runs-on: macos-26
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
         run: swift --version
-      - name: Check (lint + build + test)
-        run: ./scripts/check.sh
+      - name: Release tests
+        run: swift test -c release -Xswiftc -enable-testing
