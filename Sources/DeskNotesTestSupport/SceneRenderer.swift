@@ -13,14 +13,14 @@ public enum SceneRenderer {
         let height = max(1, spec.size.height)
         let imageSize = Vec2(Double(width), Double(height))
         let canvas = FloatCanvas(width: width, height: height)
-        DeskPainter.paint(spec.desk, into: canvas)
+        DeskPainter.paint(spec.desk, offset: spec.deskOffset, into: canvas)
 
         // Ink lies on the desk surface, so shadows and hands cover it.
         let mask = CoverageLayer(width: width, height: height, withShade: false)
         var inkPaths = spec.inkStrokes
         if !spec.inkPolyline.isEmpty { inkPaths.insert(spec.inkPolyline, at: 0) }
         for path in inkPaths where !path.isEmpty {
-            let pts = path.map { $0 * imageSize }
+            let pts = path.map { $0 * imageSize + spec.deskOffset }
             if pts.count == 1 {
                 mask.addCapsule(pts[0], pts[0], ra: inkRadius, rb: inkRadius, softA: 0.5, softB: 0.5)
             }
@@ -723,12 +723,15 @@ enum PenPainter {
 // MARK: - Desk
 
 enum DeskPainter {
-    static func paint(_ texture: DeskTexture, into canvas: FloatCanvas) {
+    static func paint(_ texture: DeskTexture, offset: Vec2 = .zero, into canvas: FloatCanvas) {
         switch texture {
         case .plain(let gray):
             canvas.rgb.update(repeating: Float(gray), count: canvas.width * canvas.height * 3)
         case .paper:
             paintPaper(canvas)
+        case .linedPaper(let spacing):
+            paintPaper(canvas)
+            paintRules(canvas, spacing: spacing, offset: offset)
         case .wood(let seed):
             paintWood(canvas, seed: seed)
         }
@@ -753,6 +756,31 @@ enum DeskPainter {
                 rgb[j] = 236 * f
                 rgb[j + 1] = 234 * f
                 rgb[j + 2] = 227 * f
+            }
+        }
+    }
+
+    /// Faint blue-gray rules (≈ 1.5 px, ~12 % darker) every `spacing` pixels and a red margin line 90 px from the left,
+    /// shifted by `offset`; anti-aliased by distance so sub-pixel offsets move them smoothly.
+    private static func paintRules(_ canvas: FloatCanvas, spacing: Double, offset: Vec2) {
+        let w = canvas.width
+        let h = canvas.height
+        let rgb = canvas.rgb
+        let step = max(spacing, 4)
+        let marginX = 90 + offset.x
+        for y in 0..<h {
+            let py = Double(y) + 0.5 - offset.y
+            let k = (py / step).rounded()
+            let ruleDistance = abs(py - k * step)
+            let rule = Float(max(0, 1 - max(ruleDistance - 0.25, 0) / 1))
+            for x in 0..<w {
+                let marginDistance = abs(Double(x) + 0.5 - marginX)
+                let margin = Float(max(0, 1 - max(marginDistance - 0.25, 0) / 1))
+                let j = (y * w + x) * 3
+                let ruleShade = 1 - 0.12 * rule
+                rgb[j] *= ruleShade * (1 - 0.05 * margin)
+                rgb[j + 1] *= ruleShade * (1 - 0.3 * margin)
+                rgb[j + 2] *= (1 - 0.06 * rule) * (1 - 0.3 * margin)
             }
         }
     }

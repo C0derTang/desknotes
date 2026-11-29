@@ -43,6 +43,9 @@ enum ContactHarness {
         /// Shadow direction relative to the pen axis (degrees, either side). Below ~30° the shadow falls under the
         /// pen and hand and is not visible.
         var lightOffAxis: ClosedRange<Double> = 35...145
+        /// Closer to the real notebook recording: ruled paper sliding a few px under the hand, a big soft hand shadow
+        /// (hand high above the page), stronger optical blur and 1.5× motion blur.
+        var realPaper = false
     }
 
     struct FrameResult: Sendable {
@@ -168,6 +171,14 @@ enum ContactHarness {
         var frames = Scenarios.writingStrokes(strokes: strokeList, fps: 30, liftHeightMM: lift, seed: seed)
         for i in frames.indices {
             frames[i].spec.desk = desk
+            if condition.realPaper {
+                let t = Double(i)
+                frames[i].spec.desk = .linedPaper(spacing: 24)
+                frames[i].spec.deskOffset = Vec2(2.5 * sin(t / 9), 2 * sin(t / 13 + 1))
+                frames[i].spec.handHeightMM = 45
+                frames[i].spec.blurSigma = 1.6
+                frames[i].spec.penMotion = frames[i].spec.penMotion * 1.5
+            }
             let drift = condition.ambientRamp ? ambientRamp(i) : 1
             frames[i].spec.light = LightSpec(
                 direction: Vec2(cos(lightAngle), sin(lightAngle)), shadowStrength: condition.shadowStrength,
@@ -175,7 +186,8 @@ enum ContactHarness {
             frames[i].spec.pen?.bodyColor = color
         }
         return Scenario(
-            frames: frames, lift: lift, desk: deskName, lightAngle: lightAngle, strokes: strokeList.count, rng: rng)
+            frames: frames, lift: lift, desk: condition.realPaper ? "linedPaper" : deskName, lightAngle: lightAngle,
+            strokes: strokeList.count, rng: rng)
     }
 
     /// Runs one seeded scenario under `condition`.
@@ -487,6 +499,46 @@ enum ContactHarness {
         #expect(d.falseSegments == 0)
         #expect(c.falseSegments == 0)
         #expect(crossingSegments >= 0.75)
+    }
+
+    /// Ruled paper sliding under the hand (±2.5 px), a big soft hand shadow, heavy blur: the rules and the sliding
+    /// page must not read as fresh ink, and fresh ink must still be found.
+    @Test func ruledSlidingPaperScenariosAreUsable() {
+        var condition = ContactHarness.Condition(shadowStrength: 0.4)
+        condition.realPaper = true
+        #if DEBUG
+            let seeds = Array(Self.seeds.prefix(Self.reportsEnabled ? 30 : 3))
+        #else
+            let seeds = Self.seeds
+        #endif
+        let m = Self.evaluate(condition, seeds: seeds, tag: "realPaper0.4")
+        let f1: Double = m.f1
+        let up: Double = m.meanUpLatency
+        #expect(f1 >= 0.88)
+        #expect(m.falseSegments == 0)
+        #expect(m.missedStrokes == 0)
+        #expect(up <= 4)
+    }
+
+    /// The ink-onset signal on ruled, sliding paper: fresh ink shows up behind a writing pen, while the rules, the old
+    /// ink and the sliding page barely register around a hovering one.
+    @Test func inkOnsetSeesWritingButNotSlidingRules() {
+        var condition = ContactHarness.Condition(shadowStrength: 0.4)
+        condition.realPaper = true
+        let results = ContactHarness.runAll([1, 2, 3], condition: condition)
+        var writing: [Double] = []
+        var hovering: [Double] = []
+        for r in results {
+            for f in r.frames {
+                guard let n = f.signals["inkAppeared"] else { continue }
+                if f.truth { writing.append(n) } else if f.height >= 3 { hovering.append(n) }
+            }
+        }
+        let writingMean: Double = writing.reduce(0, +) / Double(max(writing.count, 1))
+        let hoveringMean: Double = hovering.reduce(0, +) / Double(max(hovering.count, 1))
+        print("[contact] inkAppeared per frame: writing \(writingMean), hovering ≥ 3 mm \(hoveringMean)")
+        #expect(writingMean >= 5)
+        #expect(hoveringMean <= 1)
     }
 
     /// The real pen-tip detector (#7) feeding the estimator: release builds (or `CONTACT_EVAL=1`) only — too slow for

@@ -84,6 +84,9 @@ public enum DeskTexture: Sendable {
     case paper
     /// Uniform gray.
     case plain(gray: UInt8)
+    /// `paper` with faint ruled lines every `spacing` pixels and a red margin, like a notebook page. The rules move with
+    /// `SceneSpec.deskOffset` (the page sliding under the hand).
+    case linedPaper(spacing: Double)
 }
 
 /// Hand poses the renderer can draw (always a right hand, back of the hand toward the camera).
@@ -126,13 +129,16 @@ public struct SceneSpec: Sendable {
     public var blurSigma: Double
     /// Pixel-space displacement of the pen during the exposure, ending at its current position (motion blur).
     public var penMotion: Vec2
+    /// Pixel-space offset of the page (ruled lines and ink) — the paper sliding a few pixels under the hand. Hands, pen
+    /// and shadows are not moved, nor are the non-ruled desk textures.
+    public var deskOffset: Vec2
 
     /// Creates a scene; defaults to an empty 960×720 wood desk under the default light.
     public init(
         size: (width: Int, height: Int) = (960, 720), desk: DeskTexture = .wood(seed: 1),
         light: LightSpec = LightSpec(), pen: PenSpec? = nil, hands: [SyntheticHandPlacement] = [],
         inkPolyline: [Vec2] = [], inkStrokes: [[Vec2]] = [], noiseSigma: Double = 2.5, seed: UInt64 = 0,
-        handHeightMM: Double = 15, blurSigma: Double = 1, penMotion: Vec2 = .zero
+        handHeightMM: Double = 15, blurSigma: Double = 1, penMotion: Vec2 = .zero, deskOffset: Vec2 = .zero
     ) {
         self.size = size
         self.desk = desk
@@ -146,6 +152,7 @@ public struct SceneSpec: Sendable {
         self.handHeightMM = handHeightMM
         self.blurSigma = blurSigma
         self.penMotion = penMotion
+        self.deskOffset = deskOffset
     }
 
     /// Image size in pixels as a vector.

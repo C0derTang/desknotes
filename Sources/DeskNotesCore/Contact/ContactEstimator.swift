@@ -1,23 +1,31 @@
 import Foundation
 
-/// Monocular pen-down estimator: fuses the tip–shadow gap, new ink behind the tip, hand scale, tip motion and tip
-/// confidence with a logistic model, then debounces with hysteresis.
+/// Monocular pen-down estimator: fuses fresh ink appearing around the tip, the tip–shadow gap, the ink trail, hand
+/// scale, tip motion and tip confidence with a logistic model, then debounces with hysteresis.
 ///
-/// Per frame (ROI around the pen only, ~1 ms release at 960×720):
+/// Per frame (ROI around the pen only, ~1.5 ms release at 960×720):
 /// 1. Pen geometry: refine the pen line from its body edges, check the tip estimate is on the pen (a tip that slid
-///    onto the shadow's tip, off the line through the grip or away from the end of the pen body, is skipped like a
-///    missing tip) and move a tip that slid past the pen's end back to where the body begins.
+///    onto the shadow's tip, off the line through the grip or away from the end of the pen body, is *rejected*: its
+///    shadow is not read) and move a tip that slid past the pen's end back to where the body begins.
 /// 2. 3×3-smoothed ROI + mask of pen, hand and thin-ink pixels → shadow gap and contact-vs-lifted fit margin at the
-///    learned light → ink trail vs. the background model (gain-normalized, stale values ignored) → background update
-///    → hand-scale (jitter-scaled) and motion (jitter-scaled) readings.
-/// 3. `p = σ(bias + Σ wᵢ·fᵢ)` → hysteresis with a refractory period after each release.
+///    learned light → ink trail and ink onset vs. the background model → background update → hand-scale
+///    (jitter-scaled) and motion (jitter-scaled) readings.
+/// 3. `p = σ(bias + Σ wᵢ·fᵢ)` → hysteresis (minimum down duration, refractory period after each release).
 ///
-/// Ink keeps a stroke alive and confirms a touch, but cannot start a stroke from nothing: while up, its positive
-/// term is gated by the probability of the other signals unless new ink is sustained (≥ 3 of the last 5 judged
-/// frames, no clean trail); a trail left clean while the tip moved on weighs extra. Sustained ink that keeps
-/// contradicting a clearly-lifted shadow reading makes the estimator distrust (and eventually relearn) the light.
-/// Frames whose new ink confirms contact also calibrate the shadow (contact gap bias and divergence). A missing tip is
-/// neutral for an ongoing debounce streak, and `framesToUp` consecutive missing tips release.
+/// Ink onset (`InkOnsetSignal`) is the primary cue on real Desk View frames: ink appearing around the tip (+), or the
+/// tip travelling over clean desk without leaving any (−, weighs `cleanTravelWeight` at most). While up, it only starts
+/// a stroke once ink appeared on 2 of the last 3 frames (a single frame is often the last stroke end uncovered at a
+/// lift), and a trusted shadow that clearly reads lifted discounts it. Rejected tips are still judged on ink onset
+/// alone when ink appears around them; otherwise they hold the state for `framesToUp` frames and then count as missing.
+///
+/// The shadow features are weighted by `shadowAgreement`, the running rate at which a decisive shadow reading agrees
+/// with fresh ink: on real frames the learned strip model can be wrong (long shadows leaving the nib far from the pen
+/// axis, tip estimates several px off the nib) and then reads "lifted" while ink keeps appearing; such a shadow loses
+/// its weight instead of vetoing every stroke. The trail ink keeps a stroke alive and confirms a touch but cannot
+/// start one from nothing (gated unless sustained). Sustained trail ink that keeps contradicting a clearly-lifted shadow
+/// reading makes the estimator distrust (and eventually relearn) the light. Frames whose new ink confirms contact also
+/// calibrate the shadow (contact gap bias and divergence). A missing tip is neutral for an ongoing debounce streak,
+/// and `framesToUp` consecutive missing tips release.
 ///
 /// Every feature `fᵢ` is in [-1, 1] (positive = touching) and is reported in `ContactEstimate.signals` along with
 /// the raw measurements (see `signalKeys`).
@@ -32,16 +40,18 @@ public struct ContactEstimator: ContactEstimating {
         public var framesToDown = 2
         /// Consecutive below-threshold frames needed to go up.
         public var framesToUp = 2
+        /// Shortest down segment (frames): a touch, once confirmed, is held at least this long.
+        public var minDownFrames = 3
         /// Per-signal weights for the logistic fusion, keyed like `signals` (plus `"bias"`).
         public var weights: [String: Double]
 
-        /// Default tuning (validated on synthetic Desk View scenes).
+        /// Default tuning (validated on synthetic Desk View scenes and a real notebook recording).
         public init() {
             weights = ContactEstimator.defaultWeights
         }
 
         private enum CodingKeys: String, CodingKey {
-            case downThreshold, upThreshold, framesToDown, framesToUp, weights
+            case downThreshold, upThreshold, framesToDown, framesToUp, minDownFrames, weights
         }
 
         /// Decodes leniently: missing fields keep their defaults and missing weight keys are filled from
@@ -53,6 +63,7 @@ public struct ContactEstimator: ContactEstimating {
             upThreshold = try c.decodeIfPresent(Double.self, forKey: .upThreshold) ?? upThreshold
             framesToDown = try c.decodeIfPresent(Int.self, forKey: .framesToDown) ?? framesToDown
             framesToUp = try c.decodeIfPresent(Int.self, forKey: .framesToUp) ?? framesToUp
+            minDownFrames = try c.decodeIfPresent(Int.self, forKey: .minDownFrames) ?? minDownFrames
             let stored = try c.decodeIfPresent([String: Double].self, forKey: .weights) ?? [:]
             weights = ContactEstimator.defaultWeights.merging(stored) { _, new in new }
         }
@@ -61,14 +72,17 @@ public struct ContactEstimator: ContactEstimating {
     /// Default logistic weights: features are in [-1, 1], positive = touching.
     public static let defaultWeights: [String: Double] = [
         "bias": 0, "shadowGap": 1.2, "shadowMargin": 2.8, "inkTrail": 2, "handScale": 1, "tipMotion": 1,
-        "tipConfidence": 0.5, "statePrior": 0.25,
+        "tipConfidence": 0.5, "statePrior": 0.25, "inkOnset": 2,
     ]
 
-    /// Keys present in `ContactEstimate.signals` on every frame with a tip (without a tip: `tipConfidence` = -1,
-    /// `statePrior` and `tipRejected` only).
+    /// Keys present in `ContactEstimate.signals` on every frame with a usable tip (without a tip: `tipConfidence` = -1,
+    /// `statePrior` and `tipRejected` only; a rejected tip adds the ink-onset keys and, when judged on ink, `logit`).
     ///
-    /// Weighted features in [-1, 1] (positive = touching; `statePrior` is 0/1): `shadowGap`, `shadowMargin`,
-    /// `inkTrail`, `handScale`, `tipMotion`, `tipConfidence`, `statePrior`. `refractory` (0/1): the stricter
+    /// Weighted features in [-1, 1] (positive = touching; `statePrior` is 0/1): `inkOnset`, `shadowGap`,
+    /// `shadowMargin`, `inkTrail`, `handScale`, `tipMotion`, `tipConfidence`, `statePrior`. Ink onset raw values:
+    /// `inkAppeared` (ink pixels that appeared this frame), `inkRecent` (weighted appearances of the last 2 frames),
+    /// `inkTravel` (px of clean-trail travel since the last appearance), `inkObserved` (judgeable disc pixels);
+    /// `shadowAgreement` (0…1, weight of the shadow features via `agreementWeight`). `refractory` (0/1): the stricter
     /// re-touch bar right after a release is active. Raw values: `shadowGapPixels` (px ≥ 0),
     /// `shadowGapNorm` (gap / palm), `shadowGapBias` (learned gap reading at confirmed contact, gap / palm),
     /// `shadowContrast` (relative darkness 0…0.6), `shadowConfidence` (0…1), `shadowNoise` (fit noise floor),
@@ -91,7 +105,7 @@ public struct ContactEstimator: ContactEstimating {
         "shadowHoverScore", "inkFound", "inkClean", "inkRatio", "handScaleRatio", "tipSpeed", "tipAxialJump",
         "penRadius", "penEdge", "tipAxialShift", "tipRejected",
         "tipShadowContinuation", "inkSustained",
-        "palm", "logit",
+        "palm", "logit", "inkOnset", "shadowAgreement", "inkAppeared", "inkRecent", "inkTravel", "inkObserved",
     ]
 
     /// Normalized gap (gap / palm) at which the shadow feature is neutral.
@@ -125,6 +139,7 @@ public struct ContactEstimator: ContactEstimating {
     private var hysteresis = Hysteresis()
     private var shadow = ShadowGapSignal()
     private var ink = InkTrailSignal()
+    private var onset = InkOnsetSignal()
     private var handScale = HandScaleSignal()
     private var motion = MotionSignal()
     private var background = BackgroundModel()
@@ -144,6 +159,8 @@ public struct ContactEstimator: ContactEstimating {
     /// Typical shadow-gap reading (gap / palm) on frames where new ink confirms contact: removes the bias of a
     /// slightly wrong learned light or pen geometry from the gap feature.
     private var contactGapBias = 0.0
+    /// Running rate at which a decisive shadow reading agrees with fresh ink appearing (0…1).
+    private var shadowAgreement = ContactEstimator.initialAgreement
 
     /// Creates an estimator.
     public init(parameters: Parameters = .init()) {
@@ -155,6 +172,7 @@ public struct ContactEstimator: ContactEstimating {
         hysteresis.reset()
         shadow.reset()
         ink.reset()
+        onset.reset()
         handScale.reset()
         motion.reset()
         background.reset()
@@ -167,6 +185,7 @@ public struct ContactEstimator: ContactEstimating {
         contradictionRun = 0
         inkHistory.removeAll()
         contactGapBias = 0
+        shadowAgreement = Self.initialAgreement
     }
 
     /// Estimates contact for one frame. `tip` nil = no pen tip visible.
@@ -216,7 +235,9 @@ public struct ContactEstimator: ContactEstimating {
                 // Both searches can find the same pen (the line search reaches a few px); only a different, clearly
                 // stronger line means the estimate was on something else.
                 let apart = abs((onLine.pen.tip - pen.tip).dot(axis.perpendicular))
-                if onLine.quality > 1.2 * edge, apart > 4 { return missingTip(frame, rejected: true, reason: 1) }
+                if onLine.quality > 1.2 * edge, apart > 4 {
+                    return rejectedTip(frame, pen: initial, palm: palm, reason: 1)
+                }
             }
         }
         if edge > 8 {
@@ -228,40 +249,21 @@ public struct ContactEstimator: ContactEstimating {
         }
         pen.coneLength = 0.08 * pen.length
         let along = PenLineRefiner.refineAlongAxis(pen, image: frame.image)
-        if along.implausible { return missingTip(frame, rejected: true, reason: 2) }
+        if along.implausible { return rejectedTip(frame, pen: initial, palm: palm, reason: 2) }
         pen = along.pen
         // A tip estimate that is not at the end of the pen body (it slid onto the shadow's tip or into the desk ahead)
         // says nothing about contact: the frame is skipped. A dark strip continuing past a tip that had to be corrected
         // (or could not be checked) is the same signature in a milder form: the shadow reading is damped.
         let shadowSuspect = along.continuesPastTip && (!along.confident || abs(along.shift) >= 6)
 
-        // ROI: pen, its possible shadow and the recent ink trail.
-        let maxGap = ShadowGapSignal.maxGap(palm: palm)
-        let margin = maxGap + 0.6 * pen.length + pen.radius + 12
-        let rect = PixelRect.around(
-            [pen.tip, pen.tip + pen.axis * (0.7 * pen.length)], margin: margin, width: frame.image.width,
-            height: frame.image.height)
-        roi.compute(frame.luma, rect: rect)
-        mask.reset(to: rect)
-        mask.markThinDark(roi, distance: 3, contrast: 0.28)
-        Self.maskPen(pen, smear: 0, palm: palm, into: &mask)
-        // Motion blur smears the pen back along its path during the exposure: mask the swept pen too, or the smear
-        // reads as a strip attached to the tip.
-        if let last = lastTipPixel, last.distance(to: pen.tip) > 1.5 {
-            var swept = pen
-            swept.tip = pen.tip + (last - pen.tip) * 0.6
-            Self.maskPen(swept, smear: 0, palm: palm, into: &mask)
-            var mid = pen
-            mid.tip = pen.tip + (last - pen.tip) * 0.3
-            Self.maskPen(mid, smear: 0, palm: palm, into: &mask)
-        }
-        for h in frame.hands { Self.maskHand(h, palm: palm, imageSize: imageSize, into: &mask) }
-
+        prepareROI(frame, pen: pen, palm: palm)
         let shadowReading = shadow.measure(roi, mask: mask, pen: pen, palm: palm, contactBias: contactGapBias * palm)
         if shadowReading.lightConfidence >= 0.3 {
             Self.maskShadow(pen, reading: shadowReading, into: &mask)
         }
         let inkReading = ink.update(
+            tip: pen.tip, frame: frameIndex, roi: roi, background: background, mask: mask, palm: palm)
+        let onsetReading = onset.update(
             tip: pen.tip, frame: frameIndex, roi: roi, background: background, mask: mask, palm: palm)
         ink.markKeepOut(&mask, frame: frameIndex, palm: palm)
         background.update(
@@ -273,13 +275,18 @@ public struct ContactEstimator: ContactEstimating {
 
         // Features in [-1, 1], positive = touching.
         let gapTerm = (Self.gapReference - (shadowReading.gapNormalized - contactGapBias)) / Self.gapScale
-        let shadowTrust = shadowSuspect ? 0.3 : 1.0
-        let fShadow = shadowTrust * shadowReading.confidence * min(max(gapTerm, -1), 1)
+        let fOnset = Self.onsetEvidence(onsetReading, palm: palm)
+        let rawShadow = shadowReading.confidence * min(max(gapTerm, -1), 1)
+        let rawMarginTerm = (shadowReading.contactScore - shadowReading.hoverScore) / Self.marginScale
+        let rawMargin =
+            shadowReading.lightConfidence * shadowReading.observability * min(max(rawMarginTerm, -1), 1)
+        updateShadowAgreement(shadow: rawShadow + rawMargin, onset: fOnset)
+        let agreement = Self.agreementWeight(shadowAgreement)
+        let shadowTrust = (shadowSuspect ? 0.3 : 1.0) * agreement
+        let fShadow = shadowTrust * rawShadow
         // Contact vs. clearly-lifted hypotheses: how much better the best strip at the tip fits than the best
         // detached one (relative darkness), trusted as far as the light is known and observable.
-        let marginTerm = (shadowReading.contactScore - shadowReading.hoverScore) / Self.marginScale
-        let fMargin =
-            shadowTrust * shadowReading.lightConfidence * shadowReading.observability * min(max(marginTerm, -1), 1)
+        let fMargin = shadowTrust * rawMargin
         // Contact persists: a small prior toward the current state (on top of the hysteresis thresholds).
         let fState = hysteresis.isDown ? 1.0 : 0.0
         let fInk = inkReading.evidence
@@ -314,6 +321,13 @@ public struct ContactEstimator: ContactEstimating {
             inkTerm *= gate
         }
         logit += inkTerm
+        // Fresh ink keeps showing for a frame or two after a lift (the nib and its shadow uncover the last stroke
+        // end): a trusted shadow that clearly reads lifted discounts it.
+        let lifted = max(0, -(fShadow + fMargin) / 2)
+        let onsetDiscount = fOnset > 0 ? 1 - min(Self.liftedOnsetDiscount * lifted, 1) : 1
+        logit +=
+            w["inkOnset", default: 0] * Self.gatedOnset(fOnset, reading: onsetReading, hysteresis: hysteresis)
+            * onsetDiscount
         let probability = Self.sigmoid(logit)
         // Refractory period: right after a release, touching down again at the same spot needs stronger and longer
         // evidence (a lift is often followed by a few ambiguous frames); moving away lifts the restriction.
@@ -324,7 +338,7 @@ public struct ContactEstimator: ContactEstimating {
         let down = hysteresis.update(
             probability, down: refractory ? max(p.downThreshold, Self.refractoryThreshold) : p.downThreshold,
             up: p.upThreshold, framesToDown: refractory ? p.framesToDown + 1 : p.framesToDown,
-            framesToUp: p.framesToUp)
+            framesToUp: p.framesToUp, minDown: p.minDownFrames)
         if wasDown, !down {
             releaseTip = pen.tip
             inkHistory.removeAll()
@@ -369,8 +383,56 @@ public struct ContactEstimator: ContactEstimating {
             "tipShadowContinuation": shadowSuspect ? 1 : 0,
             "palm": palm,
             "logit": logit,
+            "inkOnset": fOnset, "shadowAgreement": shadowAgreement,
+            "inkAppeared": Double(onsetReading.appeared), "inkRecent": onsetReading.recent,
+            "inkTravel": onsetReading.travelSinceInk, "inkObserved": Double(onsetReading.observed),
         ]
         return ContactEstimate(probability: probability, isDown: down, signals: signals)
+    }
+
+    /// A tip the pen-geometry check rejected: the shadow is not read (the estimate may be on the shadow's tip, or off
+    /// the pen), but fresh ink around the raw estimate still is. Ink appearing there (the pen is writing at the estimate
+    /// after all) is fused on its own with the state prior; otherwise — including a clean trail, which a jumping estimate
+    /// fakes — the frame counts as a rejected tip (`missingTip`). The background model is not updated: the pen may lie elsewhere.
+    private mutating func rejectedTip(
+        _ frame: FrameInput, pen: PenObservation, palm: Double, reason: Double
+    ) -> ContactEstimate {
+        prepareROI(frame, pen: pen, palm: palm, compact: true)
+        let reading = onset.update(
+            tip: pen.tip, frame: frameIndex, roi: roi, background: background, mask: mask, palm: palm)
+        let fOnset = Self.onsetEvidence(reading, palm: palm)
+        var estimate: ContactEstimate
+        if fOnset >= Self.decisiveOnset {
+            let p = parameters
+            let w = p.weights
+            let fState = hysteresis.isDown ? 1.0 : 0.0
+            var logit = w["bias", default: 0]
+            logit += w["statePrior", default: 0] * fState
+            logit += w["inkOnset", default: 0] * Self.gatedOnset(fOnset, reading: reading, hysteresis: hysteresis)
+            let probability = Self.sigmoid(logit)
+            let wasDown = hysteresis.isDown
+            let down = hysteresis.update(
+                probability, down: p.downThreshold, up: p.upThreshold, framesToDown: p.framesToDown,
+                framesToUp: p.framesToUp, minDown: p.minDownFrames)
+            if wasDown, !down {
+                releaseTip = pen.tip
+                inkHistory.removeAll()
+            }
+            _ = motion.update(tip: nil, time: frame.timestamp, axis: Vec2(0, 1), palm: 1)
+            _ = handScale.read(palm: nil)
+            rejectedRun = 0
+            lastTipPixel = pen.tip
+            let signals = ["tipConfidence": 0, "statePrior": fState, "tipRejected": reason, "logit": logit]
+            estimate = ContactEstimate(probability: probability, isDown: down, signals: signals)
+        } else {
+            estimate = missingTip(frame, rejected: true, reason: reason)
+        }
+        estimate.signals["inkOnset"] = fOnset
+        estimate.signals["inkAppeared"] = Double(reading.appeared)
+        estimate.signals["inkRecent"] = reading.recent
+        estimate.signals["inkTravel"] = reading.travelSinceInk
+        estimate.signals["inkObserved"] = Double(reading.observed)
+        return estimate
     }
 
     /// A frame without a usable tip: neutral for an ongoing debounce streak, and `framesToUp` consecutive missing tips
@@ -388,7 +450,8 @@ public struct ContactEstimator: ContactEstimating {
         // The first `framesToUp` rejections hold the state; after that they count as missing tips.
         if !rejected || rejectedRun > max(p.framesToUp, 1) {
             down = hysteresis.update(
-                nil, down: p.downThreshold, up: p.upThreshold, framesToDown: p.framesToDown, framesToUp: p.framesToUp)
+                nil, down: p.downThreshold, up: p.upThreshold, framesToDown: p.framesToDown, framesToUp: p.framesToUp,
+                minDown: p.minDownFrames)
         }
         if wasDown, !down { releaseTip = lastTipPixel }
         if !rejected { lastTipPixel = nil }
@@ -398,7 +461,86 @@ public struct ContactEstimator: ContactEstimating {
         return ContactEstimate(probability: 0, isDown: down, signals: signals)
     }
 
+    /// Computes the smoothed ROI around `pen` (its possible shadow and the recent ink trail) and the region mask:
+    /// thin dark lines, the pen (plus the path motion blur smeared it along) and every hand. `compact` limits the ROI to
+    /// the ink-onset disc around the tip (no shadow is read).
+    private mutating func prepareROI(_ frame: FrameInput, pen: PenObservation, palm: Double, compact: Bool = false) {
+        let imageSize = frame.image.size
+        let maxGap = ShadowGapSignal.maxGap(palm: palm)
+        let margin = maxGap + 0.6 * pen.length + pen.radius + 12
+        let w = frame.image.width
+        let h = frame.image.height
+        let discMargin = InkOnsetSignal.outerRadius(palm: palm, step: .infinity) + 12
+        let rect =
+            compact
+            ? PixelRect.around([pen.tip], margin: discMargin, width: w, height: h)
+            : PixelRect.around([pen.tip, pen.tip + pen.axis * (0.7 * pen.length)], margin: margin, width: w, height: h)
+        roi.compute(frame.luma, rect: rect)
+        mask.reset(to: rect)
+        mask.markThinDark(roi, distance: 3, contrast: 0.28)
+        Self.maskPen(pen, smear: 0, palm: palm, into: &mask)
+        // Motion blur smears the pen back along its path during the exposure: mask the swept pen too, or the smear
+        // reads as a strip attached to the tip.
+        if let last = lastTipPixel, last.distance(to: pen.tip) > 1.5 {
+            var swept = pen
+            swept.tip = pen.tip + (last - pen.tip) * 0.6
+            Self.maskPen(swept, smear: 0, palm: palm, into: &mask)
+            var mid = pen
+            mid.tip = pen.tip + (last - pen.tip) * 0.3
+            Self.maskPen(mid, smear: 0, palm: palm, into: &mask)
+        }
+        for h in frame.hands { Self.maskHand(h, palm: palm, imageSize: imageSize, into: &mask) }
+
+    }
+
     // MARK: - Helpers
+
+    /// Largest magnitude of the clean-travel (negative) ink-onset evidence: ink can also fail to show while writing
+    /// (faint, under the pen, unseen background), so a clean trail weighs less than fresh ink.
+    static let cleanTravelWeight = 0.6
+
+    /// Frames (of the last three) with fresh ink needed for ink onset alone to start a stroke.
+    static let sustainedOnsetFrames = 2
+
+    /// Discount of positive ink-onset evidence per unit of (trusted) clearly-lifted shadow reading.
+    static let liftedOnsetDiscount = 2.5
+
+    /// Ink-onset feature from which a rejected tip's frame is still judged (on ink alone).
+    static let decisiveOnset = 0.25
+
+    /// Starting shadow/ink agreement: the shadow is trusted until fresh ink contradicts it.
+    static let initialAgreement = 0.8
+
+    /// Shadow weight from the agreement rate: full at ≥ 0.65, none at ≤ 0.4.
+    static func agreementWeight(_ agreement: Double) -> Double { min(max((agreement - 0.4) / 0.25, 0), 1) }
+
+    /// The ink-onset feature as fused: ink seen on a single frame can be the end of the last stroke uncovered as the
+    /// pen lifts, so while up positive evidence counts only once ink appeared on `sustainedOnsetFrames` of the last
+    /// three frames.
+    static func gatedOnset(_ f: Double, reading: InkOnsetReading, hysteresis: Hysteresis) -> Double {
+        guard f > 0, !hysteresis.isDown else { return f }
+        return reading.activeFrames >= sustainedOnsetFrames ? f : 0
+    }
+
+    /// Ink-onset feature in [-1, 1]: + for ink appearing around the tip in the last frames, − (at most
+    /// `cleanTravelWeight`) once the tip has travelled clearly beyond the nib's own size leaving clean desk behind
+    /// (moving in the air), 0 otherwise.
+    static func onsetEvidence(_ r: InkOnsetReading, palm: Double) -> Double {
+        let start = max(10, 0.05 * palm)
+        let scale = max(10, 0.08 * palm)
+        if r.travelSinceInk > start { return -cleanTravelWeight * min((r.travelSinceInk - start) / scale, 1) }
+        return min(r.recent / 5, 1)
+    }
+
+    /// Learns how often a decisive shadow reading agrees with fresh ink (ink appearing around the tip is
+    /// high-precision evidence of contact a frame or two ago; a clean trail is not, so it is not used). Ink is
+    /// independent of the light, so a shadow model that keeps contradicting it (wrong light geometry, a shadow it cannot
+    /// see) loses its weight; one that agrees keeps it.
+    private mutating func updateShadowAgreement(shadow: Double, onset: Double) {
+        guard onset >= 0.5, abs(shadow) >= 0.3 else { return }
+        let agrees = (shadow > 0) == (onset > 0)
+        shadowAgreement += 0.08 * ((agrees ? 1 : 0) - shadowAgreement)
+    }
 
     static func sigmoid(_ x: Double) -> Double { 1 / (1 + exp(-x)) }
 
