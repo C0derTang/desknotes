@@ -143,14 +143,6 @@ public struct GestureRecognizer: GestureRecognizing {
         /// its median for this many consecutive frames without a trend (a long rest at high jitter does not drift). It
         /// unlocks again, from the zoom already reached, once the distance moves `minPinchZoomChange` from that median.
         public var pinchRelockFrames: Int = 10
-        /// Two fingers: once re-locked, zoom unlocks again only after the distance differs from the rest's median by
-        /// the zoom change, within `pinchRelockTrendMemoryFrames` frames of a trend the same way (`pinchRelockMaxTrend`),
-        /// for this many consecutive frames …
-        public var pinchRelockUnlockFrames: Int = 3
-        /// … or this many when it turns back from the last zoom (see `updateZoomLock`).
-        public var pinchRelockReverseFrames: Int = 10
-        /// See `pinchRelockUnlockFrames`.
-        public var pinchRelockTrendMemoryFrames: Int = 20
         /// Two fingers: no re-lock while the mean of the newer half of those frames differs from the older half's by
         /// this fraction or more (a slow spread is still a zoom); while locked, such trending distances are not added
         /// to the reference.
@@ -227,8 +219,6 @@ public struct GestureRecognizer: GestureRecognizing {
     /// (nil when not re-locked).
     private var relockWindow: [Double] = []
     private var relockReference: Double?
-    /// Frames since the re-locked distances last trended the way they now differ from the frozen reference.
-    private var relockTrendFrames = Int.max / 2
     /// Recent smoothed distances while locked (oldest first), to keep a trend out of the reference.
     private var lockTrendWindow: [Double] = []
     /// Whether the pen-grip cooldown is still extended because the distances kept trending since it ran.
@@ -951,25 +941,25 @@ public struct GestureRecognizer: GestureRecognizing {
             return
         }
         if let frozen = relockReference {
-            // Re-locked after a rest: compare with that rest's median. Only a deliberate motion unlocks: the change
-            // must have trended that way recently and persist for `pinchRelockUnlockFrames` frames, or
-            // `pinchRelockReverseFrames` when it turns back (a long rest at high jitter wanders, but rarely that long).
+            // Re-locked after a rest: compare with that rest's median; the change must persist like a first unlock.
             let change = current / frozen - 1
-            let large = abs(change) >= zoomChange(frozen, samples: nil)
-            let sameWay = trending && trend(lockTrendWindow) * change > 0
-            relockTrendFrames = sameWay ? 0 : relockTrendFrames + 1
-            let moved = large && relockTrendFrames <= max(parameters.pinchRelockTrendMemoryFrames, 0)
-            unlockStreak = moved ? unlockStreak + 1 : 0
-            // A motion that carries on the last one resumes from the leash as it was (nothing is lost). One that
-            // turns back (pinching after a spread) restarts the leash from the rest's median, on its edge behind the
-            // new motion, instead of first crossing it from the edge the earlier motion left it on; that releases
-            // the whole change at once, so it must persist longer.
-            let carriesOn = change > 0 ? anchorDistance < frozen : anchorDistance > frozen
-            let needed = carriesOn ? parameters.pinchRelockUnlockFrames : parameters.pinchRelockReverseFrames
-            if unlockStreak >= max(1, needed) {
+            let threshold = zoomChange(frozen, samples: nil)
+            unlockStreak = abs(change) >= threshold ? unlockStreak + 1 : 0
+            if unlockStreak >= max(1, parameters.minPinchZoomFrames) {
                 pinchZoomUnlocked = true
-                let r = max(parameters.deadzonePixels, parameters.pinchDeadzoneKnuckles * lastScale)
-                if !carriesOn { anchorDistance = change > 0 ? frozen - r : frozen + r }
+                // A motion that carries on the last zoom resumes from the leash as it was (nothing is lost). One that
+                // turns back (pinching after a spread) would first cross the leash from the edge the earlier motion
+                // left it on: on a steady hand its leash restarts from the rest's median instead, on the edge behind
+                // the new motion. The shift fades out as the zoom change rises to `minPinchZoomChange` with the
+                // jitter, where a turn back of that size may well be jitter (it would release the change at once).
+                let carriesOn = change > 0 ? anchorDistance < frozen : anchorDistance > frozen
+                if !carriesOn {
+                    let r = max(parameters.deadzonePixels, parameters.pinchDeadzoneKnuckles * lastScale)
+                    let flipped = change > 0 ? frozen - r : frozen + r
+                    let span = max(parameters.minPinchZoomChange - parameters.minPinchZoomChangeFloor, 1e-6)
+                    let steadiness = min(max((parameters.minPinchZoomChange - threshold) / span, 0), 1)
+                    anchorDistance += (flipped - anchorDistance) * steadiness
+                }
                 relockReference = nil
                 unlockStreak = 0
             }
@@ -1020,16 +1010,11 @@ public struct GestureRecognizer: GestureRecognizing {
 
     /// Whether the newer half of `window` differs in mean from the older half by `pinchRelockMaxTrend` or more.
     private func trends(_ window: [Double]) -> Bool {
-        abs(trend(window)) >= parameters.pinchRelockMaxTrend
-    }
-
-    /// Relative change of the newer half of `window`'s mean over the older half's (0 when undefined).
-    private func trend(_ window: [Double]) -> Double {
         let half = window.count / 2
-        guard half > 0 else { return 0 }
+        guard half > 0 else { return false }
         let older = window.prefix(half).reduce(0, +) / Double(half)
         let newer = window.suffix(window.count - half).reduce(0, +) / Double(window.count - half)
-        return older > 0 ? newer / older - 1 : 0
+        return older > 0 && abs(newer / older - 1) >= parameters.pinchRelockMaxTrend
     }
 
     /// Unlocked two-finger zoom: locks again once the last `pinchRelockFrames` smoothed distances all stayed within
@@ -1049,7 +1034,6 @@ public struct GestureRecognizer: GestureRecognizing {
         guard !trends(relockWindow), let newest = relockWindow.last, abs(newest / median - 1) < band / 2 else { return }
         pinchZoomUnlocked = false
         relockReference = median
-        relockTrendFrames = Int.max / 2
         // The trend window restarts from the rest (it was not fed while unlocked).
         lockTrendWindow = relockWindow
         relockWindow = []
