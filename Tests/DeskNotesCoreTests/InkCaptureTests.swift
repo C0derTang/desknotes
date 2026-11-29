@@ -15,8 +15,22 @@ private enum Scenes {
         Rendered(scene: scene, frames: scene.frames.map { SceneRenderer.render($0.spec) })
     }
 
-    static let still = render(InkCaptureScenario.scene(seed: 1))
-    static let sliding = render(InkCaptureScenario.scene(seed: 2, slide: Vec2(3, 4)))
+    /// Debug builds use the first 4 strokes of the word (rendering and capture are slow unoptimized).
+    #if DEBUG
+        static let strokes = 4
+    #else
+        static let strokes = Int.max
+    #endif
+
+    static let still = render(InkCaptureScenario.scene(seed: 1, strokeLimit: strokes))
+    static let sliding = render(InkCaptureScenario.scene(seed: 2, slide: Vec2(3, 4), strokeLimit: strokes))
+
+    /// The page knocked (4, 3) px halfway through the word, over `frames` frames, with or without writing.
+    static func nudged(frames: Int, writes: Bool) -> Rendered {
+        render(
+            InkCaptureScenario.scene(
+                seed: 1, nudge: Vec2(4, 3), nudgeFrames: frames, writes: writes, strokeLimit: strokes))
+    }
 }
 
 /// Runs ink capture over a rendered scene with degraded pen readings (tip error 6 px, 40 % of tips missing, pen-down
@@ -122,8 +136,31 @@ private struct NoGestures: GestureRecognizing {
         #expect(driftError < 1)
     }
 
+    /// Acceptance: the page is knocked (4, 3) px in 1 or 5 frames halfway through the word; the drift follows it before
+    /// the frame is judged, so the word stays whole and nothing old is captured.
+    @Test(arguments: [1, 5])
+    func survivesANudgedPage(frames: Int) throws {
+        let r = Scenes.nudged(frames: frames, writes: true)
+        let s = score(capture(r).capture, r)
+        report("nudged over \(frames) frame(s)", s)
+        #expect(s.iou >= 0.7)
+        #expect(s.falseShare < 0.05)
+        #expect(s.falseOnOldInk <= s.truePixels / 50)
+    }
+
+    /// Acceptance: the same nudge with the pen only going through the motions (no new ink): old ink, rules and the
+    /// margin seen a few pixels off must not become ink (under 1 % of the word's area).
+    @Test(arguments: [1, 5])
+    func capturesNothingWhenANudgedPageHasNoNewInk(frames: Int) throws {
+        let r = Scenes.nudged(frames: frames, writes: false)
+        let s = score(capture(r).capture, r)
+        report("nudged over \(frames) frame(s), no ink", s)
+        #expect(s.capturedPixels * 100 < s.truePixels)
+    }
+
     #if !DEBUG
-        /// Release only (rendering is slow in debug): more seeds, still and sliding, at the standard degradation.
+        /// Release only (rendering is slow in debug): more seeds, still, sliding and nudged, at the standard
+        /// degradation.
         @Test(arguments: [UInt64(3), 4, 5])
         func holdsAcrossSeeds(seed: UInt64) throws {
             for slide in [Vec2.zero, Vec2(3, 4)] {
@@ -133,6 +170,34 @@ private struct NoGestures: GestureRecognizing {
                 #expect(s.iou >= 0.7)
                 #expect(s.falseShare < 0.05)
                 #expect(s.falseOnOldInk <= s.truePixels / 50)
+            }
+            for writes in [true, false] {
+                let scene = InkCaptureScenario.scene(seed: seed, nudge: Vec2(4, 3), writes: writes)
+                let r = Scenes.render(scene)
+                let s = score(capture(r, seed: seed &+ 11).capture, r)
+                report("seed \(seed) nudged, writes \(writes)", s)
+                if writes {
+                    #expect(s.iou >= 0.7)
+                    #expect(s.falseOnOldInk <= s.truePixels / 50)
+                } else {
+                    #expect(s.capturedPixels * 100 < s.truePixels)
+                }
+            }
+        }
+
+        /// Release only: a 10 × 8 px knock in one frame (beyond the fine tracker; found by the coarse search).
+        @Test func survivesALargeKnock() throws {
+            for writes in [true, false] {
+                let scene = InkCaptureScenario.scene(seed: 1, nudge: Vec2(10, 8), writes: writes)
+                let r = Scenes.render(scene)
+                let s = score(capture(r).capture, r)
+                report("knocked 10 x 8 px, writes \(writes)", s)
+                if writes {
+                    #expect(s.iou >= 0.7)
+                    #expect(s.falseShare < 0.05)
+                } else {
+                    #expect(s.capturedPixels * 100 < s.truePixels)
+                }
             }
         }
     #endif
@@ -197,7 +262,7 @@ private struct NoGestures: GestureRecognizing {
         }
         let s = InkCaptureScenario.score(alpha: layer.alpha, width: layer.width, height: layer.height, scene: r.scene)
         report("engine", s)
-        let strokeCount = InkCaptureScenario.strokesPx.count
+        let strokeCount = min(Scenes.strokes, InkCaptureScenario.strokesPx.count)
         let creditedStrokes = credits.filter { $0.value >= 6 }.count
         let minimumCredited = strokeCount - 2
         #expect(timed == r.frames.count)

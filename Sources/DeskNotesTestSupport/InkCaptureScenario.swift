@@ -49,11 +49,17 @@ public enum InkCaptureScenario {
         public var offsets: [Vec2]
     }
 
-    /// The scene: `leadFrames` with only the fist, the script, then `tailFrames` with the hands gone.
-    /// `slide` is the page offset in pixels reached by the end of the writing (eased in over the script).
-    public static func scene(seed: UInt64, slide: Vec2 = .zero, leadFrames: Int = 10, tailFrames: Int = 24) -> Scene {
+    /// The scene: `leadFrames` with only the fist, the script (the first `strokeLimit` strokes), then `tailFrames`
+    /// with the hands gone. `slide` is the page offset in pixels reached by the end of the writing (eased in over the
+    /// script); `nudge` is a further offset added halfway through the script over `nudgeFrames` frames (the page
+    /// knocked by the hand). With `writes` false the pen goes through the same motions without leaving ink (`newInk`
+    /// still holds the word, as the area reference).
+    public static func scene(
+        seed: UInt64, slide: Vec2 = .zero, nudge: Vec2 = .zero, nudgeFrames: Int = 1, writes: Bool = true,
+        strokeLimit: Int = .max, leadFrames: Int = 10, tailFrames: Int = 24
+    ) -> Scene {
         let size = Vec2(Double(Scenarios.frameSize.width), Double(Scenarios.frameSize.height))
-        let strokes = strokesPx.map { $0.map { $0 / size } }
+        let strokes = Array(strokesPx.prefix(max(strokeLimit, 1))).map { $0.map { $0 / size } }
         var script = Scenarios.writingStrokes(strokes: strokes, fps: 30, liftHeightMM: 6, seed: seed)
         guard let first = script.first else { return Scene(frames: [], newInk: [], oldInk: [], offsets: []) }
         // Pose like the real clip: grey pen pointing toward the user, lamp up and to the right.
@@ -98,13 +104,15 @@ public enum InkCaptureScenario {
             frames.append(ScenarioFrame(timestamp: 0, spec: spec))
         }
         var offsets: [Vec2] = []
+        let nudgeStart = scriptStart + scriptCount / 2
         for i in frames.indices {
             frames[i].timestamp = Double(i) / 30
             frames[i].spec.desk = .linedPaper(seed: seed, marginX: 170)
-            frames[i].spec.inkStrokes = old + frames[i].spec.inkStrokes
+            frames[i].spec.inkStrokes = old + (writes ? frames[i].spec.inkStrokes : [])
             let progress = min(max(Double(i - scriptStart) / Double(max(scriptCount - 1, 1)), 0), 1)
             let eased = progress * progress * (3 - 2 * progress)
-            let offset = slide * eased
+            let knocked = min(max(Double(i - nudgeStart + 1) / Double(max(nudgeFrames, 1)), 0), 1)
+            let offset = slide * eased + nudge * knocked
             frames[i].spec.deskOffset = offset
             offsets.append(offset)
         }

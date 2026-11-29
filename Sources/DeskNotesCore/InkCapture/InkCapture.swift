@@ -33,15 +33,18 @@ public struct InkCapturePen: Sendable, Equatable {
 ///
 /// The tracked stroke is too coarse for small handwriting, but the pen leaves real ink. Ink capture keeps a raster
 /// (`rasterWidth × rasterHeight` over desk space [0, 1]²) in *page coordinates*: desk space as the page lay when it was
-/// first seen. The page slides a few pixels under the hand, so a sub-pixel page *drift* is tracked: every frame the
-/// page's frozen structure (rules, margin, holes, old and captured ink) is aligned with the frame by a Lucas–Kanade
-/// step on log luma (shadows and exposure scale luma, so they cancel), pooled over the processed tiles, away from
-/// hands, the pen and the fresh ink around it, and only along the directions the samples constrain. Per page pixel:
+/// first seen. The page slides and gets knocked under the hand, so a sub-pixel page *drift* is tracked on every frame
+/// before its tiles are judged (see `align`): the page's frozen structure (rules, margin, holes, old and captured ink)
+/// is matched with the frame on log luma (shadows and exposure scale luma, so they cancel), away from hands, the pen
+/// and the fresh ink around it — a coarse search finds knocks of up to ±`alignSearch` pixels (applied once confirmed
+/// by several frames), smoothed Lucas–Kanade steps follow slow creep along the directions the page constrains. While
+/// the page jumps, readings do not count toward new ink. Per page pixel:
 /// - a *reference* of the page (luma) as last seen, refreshed wherever the pixel is visible: it brightens on any
 ///   reading (something dark moved off) but darkens only on clean ones, so faint, blurred or half-covered ink never
 ///   fades into it;
 /// - the last frame it was seen *clean*: blank paper or a faint rule, i.e. no thin dark line in the ratio image *and*
-///   none in the frame (so old ink is never clean, even when a half-covered first look made it the reference);
+///   none in the frame (so old ink is never clean, even when a half-covered first look made it the reference), and
+///   not much brighter than the darkest reference nearby (so neither is the edge of an old line seen a pixel off);
 /// - the last frame the pen *visited* it: was within `visitRadius` of the tip track (the tip estimate, else the grip
 ///   and the last seen pen axis) — by default at any contact probability (`lenientProbability`): pen-down detection
 ///   is too unreliable to gate on, while ink appearing where the pen never was is never writing.
@@ -69,9 +72,11 @@ public struct InkCapture: Sendable {
     /// Tunables. Distances marked "× palm" scale with the pen hand's palm size (image pixels); raster distances are
     /// page-raster pixels.
     public struct Configuration: Sendable, Equatable {
-        /// Page raster size (desk space [0, 1]² spans it).
+        /// Page raster size (desk space [0, 1]² spans it); with `aspectFromMapping` the height follows the calibrated
+        /// region's pixel aspect instead, so raster pixels are square on the page.
         public var rasterWidth = 1024
         public var rasterHeight = 768
+        public var aspectFromMapping = true
         /// Tile edge, raster pixels.
         public var tileSize = 32
         /// Ridge test half-span, raster pixels.
@@ -88,6 +93,8 @@ public struct InkCapture: Sendable {
         /// A pixel reads clean at or above this ratio with a ridge contrast below `cleanRidge`.
         public var cleanRatio: Float = 0.9
         public var cleanRidge: Float = 0.1
+        /// ... and at most this ratio (no dark reference structure within the slack).
+        public var cleanMaxRatio: Float = 1.15
         /// New-ink readings needed to decide a pixel, counted only at least `confirmDistance` (× palm; at least
         /// `minConfirmDistance` image pixels) from the pen.
         public var confirmReadings = 3
@@ -119,16 +126,29 @@ public struct InkCapture: Sendable {
         public var handMargin = 0.1
         /// A missing tip is re-estimated from the grip and the last seen pen axis for this many frames.
         public var tipMemoryFrames = 30
-        /// Page drift tracking (0 disables it): each frame the drift moves by this fraction of the Lucas–Kanade step
-        /// that aligns the page's structure with the frame (see `updateDrift`), from frames with at least
-        /// `minAlignSamples` samples; a direction counts with an eigenvalue of at least `minAlignEigen` per sample.
-        public var driftGain = 0.5
+        /// Page drift tracking (`alignSearch` 0 disables it), on every frame before its tiles are judged: an integer
+        /// search within ±`alignSearch` raster pixels of the last drift (coarse to fine, steps of 4, 2, 1), kept as a
+        /// jump when at least 2 pixels and its robust cost is at least `alignHysteresis` (relative) and `minJumpGain`
+        /// per point below no change's, then `alignIterations` Lucas–Kanade
+        /// steps (see `align`). A direction counts with an eigenvalue of at least `minAlignEigen` per point; frames with
+        /// fewer than `minAlignPoints` points keep the drift.
+        public var alignSearch = 12
+        public var alignHysteresis: Float = 0.25
+        /// ... and at least this much cheaper per alignment point.
+        public var minJumpGain: Float = 0.0005
+        public var alignIterations = 3
+        /// Fraction of the refined shift applied when there was no coarse jump (smooths fine-tracking noise).
+        public var fineGain = 0.15
         public var minAlignEigen = 0.0002
-        public var minAlignSamples = 200
-        /// Alignment samples need a structure gradient of at least this (log luma per pixel: rules count), and a
-        /// tile at least `minAlignPoints` of them.
+        public var minAlignPoints = 60
+        public var maxAlignPoints = 400
+        /// Alignment points need a structure gradient of at least this (log luma per pixel: rules count).
         public var minAlignGradient: Float = 0.01
-        public var minAlignPoints = 12
+        /// When a jump is applied, or the drift moves more than `settleStep` raster pixels in a frame, new-ink readings
+        /// are not counted (nor pixels decided) on that frame and the next `settleFrames` (the frame and the page may
+        /// be misaligned); nor on a frame that found a jump not yet confirmed.
+        public var settleStep = 0.5
+        public var settleFrames = 3
         /// Frame samples within this (× palm) of a hand or the pen are not used for alignment.
         public var alignClearance = 0.15
         /// Tiles the pen visited within this many frames stay in the round-robin.
@@ -163,8 +183,12 @@ public struct InkCapture: Sendable {
 
     public let configuration: Configuration
     /// Raster size.
-    public var width: Int { configuration.rasterWidth }
-    public var height: Int { configuration.rasterHeight }
+    public var width: Int { rasterW }
+    public var height: Int { rasterH }
+    /// Raster size in use: `rasterWidth` wide, and `rasterHeight` tall or, with `aspectFromMapping`, as tall as the
+    /// calibrated region's pixel aspect makes square raster pixels (fixed on the first frame).
+    var rasterW = 0
+    var rasterH = 0
     /// Captured ink opacity per page-raster pixel (0 = none), row-major.
     public var alpha: [UInt8] { inkAlpha }
     var inkAlpha: [UInt8] = []
@@ -177,10 +201,16 @@ public struct InkCapture: Sendable {
     var tileVisit: [Int32] = []
     /// Page drift, page → desk raster pixels.
     var pageDrift = Vec2.zero
-    /// This frame's Lucas–Kanade sums over the alignment samples (gradient outer products and gradient × residual),
-    /// and how many samples they cover.
-    var alignSums = (xx: 0.0, xy: 0.0, yy: 0.0, xr: 0.0, yr: 0.0)
-    var alignSamples = 0
+    /// Recent alignment cost per point at no change (see `align`).
+    var stillLevel: Float = 0.001
+    /// Recent frames' coarse jump targets (absolute drift).
+    var jumpCandidates: [(frame: Int32, target: Vec2)] = []
+    /// Frame the pending jump was found on (that frame is not judged: it may be misaligned).
+    var pendingJumpFrame = InkCapture.unknown
+    /// Readings do not count toward new ink until after this frame (the page just moved).
+    var unsettledUntil = InkCapture.unknown
+    /// Alignment points of the current frame (structure-of-arrays scratch).
+    var alignPoints = AlignPoints()
     var tileColumns = 0
     var tileRows = 0
     private var retainCursor = 0
@@ -196,13 +226,8 @@ public struct InkCapture: Sendable {
     private var lastVisit: (point: Vec2, frame: Int32)?
     // Per-tile scratch buffers.
     var current: [Float] = []
-    var nearOccluder: [Bool] = []
-    var appearance: [Float] = []
     var ratio: [Float] = []
     var minRows: [Float] = []
-    var alignGradientX: [Float] = []
-    var alignGradientY: [Float] = []
-    var alignResidual: [Float] = []
 
     /// Creates an empty capture.
     public init(configuration: Configuration = Configuration()) {
@@ -229,7 +254,7 @@ public struct InkCapture: Sendable {
     public mutating func update(_ frame: FrameInput, mapping: any DeskMapping, pen: InkCapturePen)
         -> CapturedInkUpdate?
     {
-        allocateIfNeeded()
+        allocateIfNeeded(mapping: mapping, imageSize: frame.image.size)
         frameNumber &+= 1
         let now = frameNumber
         let c = configuration
@@ -257,11 +282,18 @@ public struct InkCapture: Sendable {
         let occluders = Occluders(
             frame, palm: palm, penTip: penTip, grip: grip, axis: lastAxis, length: lastLength, configuration: c)
         let scale = rasterScale(at: penTip ?? imageSize / 2, mapping: mapping, imageSize: imageSize)
-        // The pen's position on the page (desk raster minus the drift of the tile under it).
-        let penPage = penTip.map { tip -> Vec2 in
-            let p = rasterPoint(tip, mapping: mapping, imageSize: imageSize)
-            return p - pageDrift
-        }
+        let penDesk = penTip.map { rasterPoint($0, mapping: mapping, imageSize: imageSize) }
+        let confirmRadius = max(c.confirmDistance * palm, c.minConfirmDistance) * scale
+
+        // Tiles (chosen around the pen on the page as of the last frame), then this frame's page drift.
+        let tilesToProcess = chooseTiles(pen: penDesk.map { $0 - pageDrift }, palm: palm, scale: scale, now: now)
+        let moved = align(
+            tiles: tilesToProcess, frame: frame, mapping: mapping,
+            nearOccluders: occluders.grown(by: c.alignClearance * palm), pen: penDesk.map { $0 - pageDrift },
+            freshRadius: confirmRadius)
+        if moved { unsettledUntil = now + Int32(c.settleFrames) }
+        // The pen's position on the page.
+        let penPage = penDesk.map { $0 - pageDrift }
 
         // Visits.
         if pen.down || pen.probability >= c.lenientProbability, let p = penPage {
@@ -279,12 +311,99 @@ public struct InkCapture: Sendable {
             strokeRingFrame[slot] = now
         }
 
-        // Tiles: around the pen, then retained, then page refresh.
+        var tiles: [CapturedInkTile] = []
+        var credits: [Int: Int] = [:]
+        let context = TileContext(
+            frame: frame, mapping: mapping, occluders: occluders, now: now, pen: penPage, confirmRadius: confirmRadius,
+            judging: now > unsettledUntil && pendingJumpFrame != now)
+        for t in tilesToProcess where processTile(t, context, credits: &credits) { tiles.append(tileContents(t)) }
+        guard !tiles.isEmpty || !credits.isEmpty else { return nil }
+        return CapturedInkUpdate(
+            rasterWidth: rasterW, rasterHeight: rasterH, tiles: tiles, strokeCredits: credits)
+    }
+
+    // MARK: - Setup
+
+    private mutating func allocateIfNeeded(mapping: any DeskMapping, imageSize: Vec2) {
+        guard pixels.isEmpty else { return }
+        let c = configuration
+        rasterW = c.rasterWidth
+        rasterH = c.rasterHeight
+        if c.aspectFromMapping {
+            let corners = [Vec2(0, 0), Vec2(1, 0), Vec2(1, 1), Vec2(0, 1)].map {
+                mapping.imagePoint(fromDesk: $0) * imageSize
+            }
+            let wide = (corners[0].distance(to: corners[1]) + corners[3].distance(to: corners[2])) / 2
+            let tall = (corners[0].distance(to: corners[3]) + corners[1].distance(to: corners[2])) / 2
+            if wide > 1, tall > 1, wide.isFinite, tall.isFinite {
+                let derived = Int((Double(rasterW) * tall / wide).rounded())
+                rasterH = min(max(derived, 16), 4 * rasterW)
+            }
+        }
+        let n = rasterW * rasterH
+        pixels = [PixelState](repeating: PixelState(), count: n)
+        inkAlpha = [UInt8](repeating: 0, count: n)
+        tileColumns = (rasterW + c.tileSize - 1) / c.tileSize
+        tileRows = (rasterH + c.tileSize - 1) / c.tileSize
+        let tiles = tileColumns * tileRows
+        tileVisit = [Int32](repeating: Self.unknown, count: tiles)
+        strokeRing = [Int32](repeating: -1, count: Self.strokeRingSize)
+        strokeRingFrame = [Int32](repeating: Self.unknown, count: Self.strokeRingSize)
+        let side = c.tileSize + 2 * (c.ridgeDistance + c.slack)
+        current = [Float](repeating: 0, count: side * side)
+        ratio = [Float](repeating: 0, count: side * side)
+        minRows = [Float](repeating: 0, count: side * side)
+
+    }
+
+    /// Median of the pen hand's (else any hand's) palm size over the last `palmWindow` measurements (Vision's palm
+    /// is noisy), else a sixth of the frame width; image pixels.
+    private mutating func palmSize(_ frame: FrameInput, pen: InkCapturePen) -> Double {
+        let size = frame.image.size
+        var palm: Double?
+        if let i = pen.handIndex, i < frame.hands.count { palm = HandMetrics.palmSize(frame.hands[i], imageSize: size) }
+        if palm == nil { palm = frame.hands.lazy.compactMap { HandMetrics.palmSize($0, imageSize: size) }.first }
+        if let palm {
+            palms.append(palm)
+            if palms.count > Self.palmWindow { palms.removeFirst(palms.count - Self.palmWindow) }
+        }
+        guard !palms.isEmpty else { return 0.16 * size.x }
+        return palms.sorted()[palms.count / 2]
+    }
+
+    /// Thumb-tip/index-tip midpoint (else either), pixel space.
+    static func gripPoint(_ hand: HandObservation, imageSize: Vec2) -> Vec2? {
+        let pts = [hand.point(.thumbTip), hand.point(.indexTip)].compactMap { $0 }
+        guard !pts.isEmpty else { return nil }
+        return pts.reduce(Vec2.zero, +) / Double(pts.count) * imageSize
+    }
+
+    // MARK: - Geometry
+
+    /// Image pixel → desk raster pixel.
+    private func rasterPoint(_ px: Vec2, mapping: any DeskMapping, imageSize: Vec2) -> Vec2 {
+        let d = mapping.deskPoint(fromImage: px / imageSize)
+        return Vec2(d.x * Double(rasterW), d.y * Double(rasterH))
+    }
+
+    /// Raster pixels per image pixel around `px` (mean of the two axes).
+    private func rasterScale(at px: Vec2, mapping: any DeskMapping, imageSize: Vec2) -> Double {
+        let a = rasterPoint(px, mapping: mapping, imageSize: imageSize)
+        let bx = rasterPoint(px + Vec2(8, 0), mapping: mapping, imageSize: imageSize)
+        let by = rasterPoint(px + Vec2(0, 8), mapping: mapping, imageSize: imageSize)
+        let s = (a.distance(to: bx) + a.distance(to: by)) / 16
+        return s.isFinite && s > 1e-6 ? s : 1
+    }
+
+    /// This frame's tiles: those touching the visit corridor around `pen` (page raster), then a budget of recently
+    /// visited ones, then a budget of page-refresh ones (both round-robin).
+    private mutating func chooseTiles(pen: Vec2?, palm: Double, scale: Double, now: Int32) -> [Int] {
+        let c = configuration
         let tileCount = tileColumns * tileRows
         var chosen = [Bool](repeating: false, count: tileCount)
         var near: [Int] = []
         var order: [Int] = []
-        if let p = penPage {
+        if let p = pen {
             // Tiles touching the visit corridor around the pen.
             let r = max(c.visitRadius * palm, c.minVisitRadius) * scale
             let t = Double(c.tileSize)
@@ -329,111 +448,7 @@ public struct InkCapture: Sendable {
             order.append(t)
         }
 
-        var tiles: [CapturedInkTile] = []
-        var credits: [Int: Int] = [:]
-        let confirmRadius = max(c.confirmDistance * palm, c.minConfirmDistance) * scale
-        let context = TileContext(
-            frame: frame, mapping: mapping, occluders: occluders, now: now, pen: penPage, confirmRadius: confirmRadius,
-            nearOccluders: occluders.grown(by: c.alignClearance * palm))
-        alignSums = (0, 0, 0, 0, 0)
-        alignSamples = 0
-        for t in near + order where processTile(t, context, credits: &credits) { tiles.append(tileContents(t)) }
-        updateDrift()
-        guard !tiles.isEmpty || !credits.isEmpty else { return nil }
-        return CapturedInkUpdate(
-            rasterWidth: c.rasterWidth, rasterHeight: c.rasterHeight, tiles: tiles, strokeCredits: credits)
-    }
-
-    // MARK: - Setup
-
-    private mutating func allocateIfNeeded() {
-        guard pixels.isEmpty else { return }
-        let c = configuration
-        let n = c.rasterWidth * c.rasterHeight
-        pixels = [PixelState](repeating: PixelState(), count: n)
-        inkAlpha = [UInt8](repeating: 0, count: n)
-        tileColumns = (c.rasterWidth + c.tileSize - 1) / c.tileSize
-        tileRows = (c.rasterHeight + c.tileSize - 1) / c.tileSize
-        let tiles = tileColumns * tileRows
-        tileVisit = [Int32](repeating: Self.unknown, count: tiles)
-        strokeRing = [Int32](repeating: -1, count: Self.strokeRingSize)
-        strokeRingFrame = [Int32](repeating: Self.unknown, count: Self.strokeRingSize)
-        let side = c.tileSize + 2 * (c.ridgeDistance + c.slack)
-        current = [Float](repeating: 0, count: side * side)
-        nearOccluder = [Bool](repeating: false, count: side * side)
-        appearance = [Float](repeating: 0, count: side * side)
-        ratio = [Float](repeating: 0, count: side * side)
-        minRows = [Float](repeating: 0, count: side * side)
-        alignGradientX.reserveCapacity(c.tileSize * c.tileSize)
-        alignGradientY.reserveCapacity(c.tileSize * c.tileSize)
-        alignResidual.reserveCapacity(c.tileSize * c.tileSize)
-    }
-
-    /// Median of the pen hand's (else any hand's) palm size over the last `palmWindow` measurements (Vision's palm
-    /// is noisy), else a sixth of the frame width; image pixels.
-    private mutating func palmSize(_ frame: FrameInput, pen: InkCapturePen) -> Double {
-        let size = frame.image.size
-        var palm: Double?
-        if let i = pen.handIndex, i < frame.hands.count { palm = HandMetrics.palmSize(frame.hands[i], imageSize: size) }
-        if palm == nil { palm = frame.hands.lazy.compactMap { HandMetrics.palmSize($0, imageSize: size) }.first }
-        if let palm {
-            palms.append(palm)
-            if palms.count > Self.palmWindow { palms.removeFirst(palms.count - Self.palmWindow) }
-        }
-        guard !palms.isEmpty else { return 0.16 * size.x }
-        return palms.sorted()[palms.count / 2]
-    }
-
-    /// Thumb-tip/index-tip midpoint (else either), pixel space.
-    static func gripPoint(_ hand: HandObservation, imageSize: Vec2) -> Vec2? {
-        let pts = [hand.point(.thumbTip), hand.point(.indexTip)].compactMap { $0 }
-        guard !pts.isEmpty else { return nil }
-        return pts.reduce(Vec2.zero, +) / Double(pts.count) * imageSize
-    }
-
-    // MARK: - Geometry
-
-    /// Image pixel → desk raster pixel.
-    private func rasterPoint(_ px: Vec2, mapping: any DeskMapping, imageSize: Vec2) -> Vec2 {
-        let d = mapping.deskPoint(fromImage: px / imageSize)
-        return Vec2(d.x * Double(configuration.rasterWidth), d.y * Double(configuration.rasterHeight))
-    }
-
-    /// Raster pixels per image pixel around `px` (mean of the two axes).
-    private func rasterScale(at px: Vec2, mapping: any DeskMapping, imageSize: Vec2) -> Double {
-        let a = rasterPoint(px, mapping: mapping, imageSize: imageSize)
-        let bx = rasterPoint(px + Vec2(8, 0), mapping: mapping, imageSize: imageSize)
-        let by = rasterPoint(px + Vec2(0, 8), mapping: mapping, imageSize: imageSize)
-        let s = (a.distance(to: bx) + a.distance(to: by)) / 16
-        return s.isFinite && s > 1e-6 ? s : 1
-    }
-
-    /// Moves the page drift by `driftGain` × this frame's Lucas–Kanade step δ = −A⁻¹ b, restricted to the directions
-    /// the samples constrain (eigenvalues of A of at least `minAlignEigen` per sample: rules only fix the vertical)
-    /// and clamped to a pixel. Takes effect from the next frame.
-    private mutating func updateDrift() {
-        let c = configuration
-        guard c.driftGain > 0, alignSamples >= max(c.minAlignSamples, 1) else { return }
-        let s = alignSums
-        let n = Double(alignSamples)
-        // Eigen-decomposition of the symmetric 2×2 matrix [[xx, xy], [xy, yy]].
-        let trace = s.xx + s.yy
-        let det = s.xx * s.yy - s.xy * s.xy
-        let disc = max(trace * trace / 4 - det, 0).squareRoot()
-        let l1 = trace / 2 + disc
-        let l2 = trace / 2 - disc
-        var v1 = Vec2(s.xy, l1 - s.xx)
-        if v1.length < 1e-12 { v1 = s.xx >= s.yy ? Vec2(1, 0) : Vec2(0, 1) }
-        v1 = v1.normalized
-        let v2 = v1.perpendicular
-        let b = Vec2(s.xr, s.yr)
-        let minEigen = c.minAlignEigen * n
-        var step = Vec2.zero
-        if l1 >= minEigen { step -= v1 * (v1.dot(b) / l1) }
-        if l2 >= minEigen { step -= v2 * (v2.dot(b) / l2) }
-        let length = step.length
-        if length > 1 { step /= length }
-        pageDrift += step * c.driftGain
+        return near + order
     }
 
     /// Tile containing raster point `p`, nil outside the raster.
@@ -447,8 +462,8 @@ public struct InkCapture: Sendable {
 
     /// Stamps the visit corridor (capsule `a`–`b`, page raster pixels) with `now`.
     private mutating func stampVisit(_ a: Vec2, _ b: Vec2, radius r: Double, now: Int32) {
-        let w = configuration.rasterWidth
-        let h = configuration.rasterHeight
+        let w = rasterW
+        let h = rasterH
         guard a.x.isFinite, a.y.isFinite, b.x.isFinite, b.y.isFinite else { return }
         let x0 = max(Int((min(a.x, b.x) - r).rounded(.down)), 0)
         let x1 = min(Int((max(a.x, b.x) + r).rounded(.up)), w - 1)
@@ -477,11 +492,11 @@ public struct InkCapture: Sendable {
     /// The tile's captured ink.
     private func tileContents(_ t: Int) -> CapturedInkTile {
         let size = configuration.tileSize
-        let w = configuration.rasterWidth
+        let w = rasterW
         let x0 = (t % tileColumns) * size
         let y0 = (t / tileColumns) * size
         let tw = min(size, w - x0)
-        let th = min(size, configuration.rasterHeight - y0)
+        let th = min(size, rasterH - y0)
         var out = [UInt8](repeating: 0, count: tw * th)
         for j in 0..<th {
             for i in 0..<tw { out[j * tw + i] = inkAlpha[(y0 + j) * w + x0 + i] }
