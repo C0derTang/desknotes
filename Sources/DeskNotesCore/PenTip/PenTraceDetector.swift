@@ -953,6 +953,43 @@ struct RGBSampler {
         Self.rgb(sampleBGRA(p))
     }
 
+    /// Smallest distance (px) from the border at which `sampleInteriorBGRA` may stand in for `sampleBGRA`.
+    static let interiorMargin = 1.5
+
+    /// Whether every point within `radius` px of `p` is far enough inside the image for `sampleInteriorBGRA`.
+    @inline(__always) func isInterior(_ p: Vec2, radius: Double) -> Bool {
+        contains(p, margin: radius + Self.interiorMargin)
+    }
+
+    /// `sampleBGRA` for a point at least `interiorMargin` px inside the image, where its clamps are no-ops (p − 0.5
+    /// lies in [1, size − 2], so the four pixels are (x0, y0)…(x0 + 1, y0 + 1)): bit-identical, with the two pixels of
+    /// each row loaded at once.
+    @inline(__always) func sampleInteriorBGRA(_ p: Vec2) -> SIMD4<Float> {
+        let f = p - 0.5
+        let fl = f.rounded(.down)
+        let t = f - fl
+        let x0 = Self.index(fl.x)
+        let y0 = Self.index(fl.y)
+        let i = (y0 &* width &+ x0) &* 4
+        let top2 = pixelPair(i)
+        let bottom2 = pixelPair(i &+ width &* 4)
+        let tx = Float(t.x)
+        let ty = Float(t.y)
+        let a = top2.lowHalf
+        let b = top2.highHalf
+        let c = bottom2.lowHalf
+        let d = bottom2.highHalf
+        let top = a + (b - a) * tx
+        let bottom = c + (d - c) * tx
+        return top + (bottom - top) * ty
+    }
+
+    /// The BGRA pixels at byte offsets `i` and `i + 4` as floats (alpha lanes zero), from one load.
+    @inline(__always) private func pixelPair(_ i: Int) -> SIMD8<Float> {
+        let raw = UnsafeRawPointer(base + i).loadUnaligned(as: UInt64.self).littleEndian & 0x00FF_FFFF_00FF_FFFF
+        return SIMD8<Float>(unsafeBitCast(raw, to: SIMD8<UInt8>.self))
+    }
+
     /// The R, G, B lanes of a `sampleBGRA` result.
     @inline(__always) static func rgb(_ v: SIMD4<Float>) -> SIMD3<Float> {
         SIMD3(v[2], v[1], v[0])
@@ -1013,14 +1050,24 @@ struct RGBSampler {
 @inline(__always) func barResponses(
     _ sampler: RGBSampler, center c: SIMD4<Float>, at p: Vec2, normal n: Vec2
 ) -> (Float, Float, Float) {
-    let l0 = sampler.sampleBGRA(p + n * 3.5)
-    let r0 = sampler.sampleBGRA(p - n * 3.5)
-    let l1 = sampler.sampleBGRA(p + n * 5.5)
-    let r1 = sampler.sampleBGRA(p - n * 5.5)
-    let il1 = sampler.sampleBGRA(p + n * 2.5)
-    let ir1 = sampler.sampleBGRA(p - n * 2.5)
-    let l2 = sampler.sampleBGRA(p + n * 8.5)
-    let r2 = sampler.sampleBGRA(p - n * 8.5)
+    // `n` is a unit vector: every sample lies within 8.5 px of `p` (the interior fast path when all of them are inside).
+    if sampler.isInterior(p, radius: 8.5) {
+        return barResponses(center: c, at: p, normal: n) { sampler.sampleInteriorBGRA($0) }
+    }
+    return barResponses(center: c, at: p, normal: n) { sampler.sampleBGRA($0) }
+}
+
+@inline(__always) private func barResponses(
+    center c: SIMD4<Float>, at p: Vec2, normal n: Vec2, sample: (Vec2) -> SIMD4<Float>
+) -> (Float, Float, Float) {
+    let l0 = sample(p + n * 3.5)
+    let r0 = sample(p - n * 3.5)
+    let l1 = sample(p + n * 5.5)
+    let r1 = sample(p - n * 5.5)
+    let il1 = sample(p + n * 2.5)
+    let ir1 = sample(p - n * 2.5)
+    let l2 = sample(p + n * 8.5)
+    let r2 = sample(p - n * 8.5)
     let v0 = min(squaredColorDistance(c, l0), squaredColorDistance(c, r0))
     let outer1 = min(squaredColorDistance(c, l1), squaredColorDistance(c, r1))
     let v1 = max(outer1, min(squaredColorDistance(il1, l1), squaredColorDistance(ir1, r1)))
