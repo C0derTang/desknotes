@@ -81,11 +81,15 @@ import Testing
             Probe(name: "(5, 4) nudge at 30%", seed: 6, nudge: Vec2(5, 4), nudgeAt: 0.3),
             Probe(
                 name: "(5, 4) nudge at 70%", seed: 6, nudge: Vec2(5, 4), nudgeAt: 0.7,
-                knownIssue: "#77: the knock is followed only after misaligned frames are judged (old-ink ghosts)"),
+                knownIssue:
+                    "#77: the knock is followed only after misaligned frames are judged (old-ink ghosts); #78's pending-tile"
+                    + " re-reads leave hover at 4 px (3 on development)"),
             Probe(name: "(6, 5) knock and return", seed: 9, nudge: Vec2(6, 5), nudgeAt: 0.4, returnAfter: 40),
             Probe(
                 name: "±1 px wobble every 4 frames", seed: 8, wobble: Vec2(1, 1),
-                knownIssue: "#77: the drift cannot follow a rocking page and misaligned frames are judged"),
+                knownIssue:
+                    "#77: the drift cannot follow a rocking page and misaligned frames are judged; with #78's pending-tile"
+                    + " re-reads writing is IoU 0.57 / 143 false px (0.62 / 120 on development)"),
             Probe(
                 name: "(-11, -9) knock", seed: 7, nudge: Vec2(-11, -9),
                 knownIssue: "#77: knocks past the ±12 px coarse search are never found"),

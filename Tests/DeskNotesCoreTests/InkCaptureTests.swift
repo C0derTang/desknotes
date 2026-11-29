@@ -52,6 +52,37 @@ private func capture(
     return (ink, updates, ms)
 }
 
+/// Pen readings with the tips missing in long runs, as when the tracker loses the pen for a couple of seconds: of the
+/// frames with a pen, `gap` of every `period` (phase from `seed`) lose the tip; the first `held` frames of each gap
+/// keep the last tip, flagged `estimated` (the tracker holding it), the rest have none. Otherwise the standard
+/// degradation (tip error 6 px, pen-down recall 0.6).
+private func gappyPens(_ r: Scenes.Rendered, seed: UInt64, gap: Int, period: Int, held: Int) -> [InkCapturePen] {
+    var pens = InkCaptureScenario.pens(r.frames, tipNoise: 6, tipDropout: 0, downRecall: 0.6, seed: seed)
+    var k = Int(seed % UInt64(period))
+    var last: Vec2?
+    for i in pens.indices where pens[i].tip != nil {
+        let inGap = k % period
+        k += 1
+        if inGap >= gap {
+            last = pens[i].tip
+            continue
+        }
+        pens[i].tip = inGap < held ? last : nil
+        pens[i].estimated = pens[i].tip != nil
+    }
+    return pens
+}
+
+/// Runs ink capture over a rendered scene with the given pen readings.
+private func capture(_ r: Scenes.Rendered, pens: [InkCapturePen]) -> InkCapture {
+    var ink = InkCapture()
+    for (i, (f, scene)) in zip(r.scene.frames, r.frames).enumerated() {
+        let input = FrameInput(timestamp: f.timestamp, image: scene.image, hands: scene.hands)
+        _ = ink.update(input, mapping: InkCaptureScenario.mapping, pen: pens[i])
+    }
+    return ink
+}
+
 private func score(_ c: InkCapture, _ r: Scenes.Rendered) -> InkCaptureScenario.Score {
     InkCaptureScenario.score(alpha: c.alpha, width: c.width, height: c.height, scene: r.scene)
 }
@@ -157,6 +188,32 @@ private struct NoGestures: GestureRecognizing {
         report("nudged over \(frames) frame(s), no ink", s)
         #expect(s.capturedPixels * 100 < s.truePixels)
     }
+
+    /// Acceptance (#78): 40 % of the tips missing in long runs (60 of every 150 pen frames, longer than the corridor
+    /// takes to widen; each gap starts with a few held tips): the corridor follows the grip across the gaps, widening
+    /// as the estimate ages, so the word stays whole, and the widened nib and pen exclusions keep the pen's own lines
+    /// out. (Debug builds run one seed on the shorter word: 36 of 90 frames.)
+    @Test(arguments: gapSeeds)
+    func bridgesLongTipGaps(seed: UInt64) throws {
+        let r = Scenes.still
+        let pens = gappyPens(r, seed: seed, gap: Self.gapPeriod * 2 / 5, period: Self.gapPeriod, held: 4)
+        let penFrames = r.frames.indices.filter { r.frames[$0].trueTip != nil }
+        let missing = penFrames.filter { pens[$0].tip == nil || pens[$0].estimated }.count
+        let s = score(capture(r, pens: pens), r)
+        report("tips missing in long runs, seed \(seed) (\(missing) of \(penFrames.count) pen frames)", s)
+        #expect(s.iou >= 0.7)
+        #expect(s.falseShare < 0.05)
+        #expect(s.falseOnOldInk == 0)
+    }
+
+    #if DEBUG
+        /// The 4-stroke debug word has 90 pen frames: one 36-frame gap.
+        static let gapSeeds: [UInt64] = [40]
+        static let gapPeriod = 90
+    #else
+        static let gapSeeds: [UInt64] = [40, 90]
+        static let gapPeriod = 150
+    #endif
 
     #if !DEBUG
         /// Release only (rendering is slow in debug): more seeds, still, sliding and nudged, at the standard
