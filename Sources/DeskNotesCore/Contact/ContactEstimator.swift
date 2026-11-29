@@ -76,7 +76,8 @@ public struct ContactEstimator: ContactEstimating {
     ]
 
     /// Keys present in `ContactEstimate.signals` on every frame with a usable tip (without a tip: `tipConfidence` = -1,
-    /// `statePrior` and `tipRejected` only; a rejected tip adds the ink-onset keys and, when judged on ink, `logit`).
+    /// `statePrior` and `tipRejected` only; a rejected tip adds the ink-onset keys and `shadowAgreement`, and, when judged on
+    /// ink, `logit` and `refractory`).
     ///
     /// Weighted features in [-1, 1] (positive = touching; `statePrior` is 0/1): `inkOnset`, `shadowGap`,
     /// `shadowMargin`, `inkTrail`, `handScale`, `tipMotion`, `tipConfidence`, `statePrior`. Ink onset raw values:
@@ -160,7 +161,7 @@ public struct ContactEstimator: ContactEstimating {
     /// slightly wrong learned light or pen geometry from the gap feature.
     private var contactGapBias = 0.0
     /// Running rate at which a decisive shadow reading agrees with fresh ink appearing (0…1).
-    private var shadowAgreement = ContactEstimator.initialAgreement
+    var shadowAgreement = ContactEstimator.initialAgreement
 
     /// Creates an estimator.
     public init(parameters: Parameters = .init()) {
@@ -280,7 +281,8 @@ public struct ContactEstimator: ContactEstimating {
         let rawMarginTerm = (shadowReading.contactScore - shadowReading.hoverScore) / Self.marginScale
         let rawMargin =
             shadowReading.lightConfidence * shadowReading.observability * min(max(rawMarginTerm, -1), 1)
-        updateShadowAgreement(shadow: rawShadow + rawMargin, onset: fOnset)
+        updateShadowAgreement(
+            shadow: rawShadow + rawMargin, onset: fOnset, overOldInk: onsetReading.overOldInk, hysteresis: hysteresis)
         let agreement = Self.agreementWeight(shadowAgreement)
         let shadowTrust = (shadowSuspect ? 0.3 : 1.0) * agreement
         let fShadow = shadowTrust * rawShadow
@@ -325,20 +327,12 @@ public struct ContactEstimator: ContactEstimating {
         // end): a trusted shadow that clearly reads lifted discounts it.
         let lifted = max(0, -(fShadow + fMargin) / 2)
         let onsetDiscount = fOnset > 0 ? 1 - min(Self.liftedOnsetDiscount * lifted, 1) : 1
-        logit +=
-            w["inkOnset", default: 0] * Self.gatedOnset(fOnset, reading: onsetReading, hysteresis: hysteresis)
-            * onsetDiscount
+        let fused = gatedOnset(fOnset, reading: onsetReading, tip: pen.tip, palm: palm, shadow: fShadow + fMargin)
+        logit += w["inkOnset", default: 0] * fused * onsetDiscount
         let probability = Self.sigmoid(logit)
-        // Refractory period: right after a release, touching down again at the same spot needs stronger and longer
-        // evidence (a lift is often followed by a few ambiguous frames); moving away lifts the restriction.
-        let refractory =
-            !hysteresis.isDown && hysteresis.framesSinceRelease < Self.refractoryFrames
-            && (releaseTip.map { $0.distance(to: pen.tip) < InkTrailSignal.minDistance(palm: palm) } ?? false)
+        let refractory = inRefractory(at: pen.tip, palm: palm)
         let wasDown = hysteresis.isDown
-        let down = hysteresis.update(
-            probability, down: refractory ? max(p.downThreshold, Self.refractoryThreshold) : p.downThreshold,
-            up: p.upThreshold, framesToDown: refractory ? p.framesToDown + 1 : p.framesToDown,
-            framesToUp: p.framesToUp, minDown: p.minDownFrames)
+        let down = debounce(probability, refractory: refractory)
         if wasDown, !down {
             releaseTip = pen.tip
             inkHistory.removeAll()
@@ -408,12 +402,12 @@ public struct ContactEstimator: ContactEstimating {
             let fState = hysteresis.isDown ? 1.0 : 0.0
             var logit = w["bias", default: 0]
             logit += w["statePrior", default: 0] * fState
-            logit += w["inkOnset", default: 0] * Self.gatedOnset(fOnset, reading: reading, hysteresis: hysteresis)
+            logit +=
+                w["inkOnset", default: 0] * gatedOnset(fOnset, reading: reading, tip: pen.tip, palm: palm, shadow: 0)
             let probability = Self.sigmoid(logit)
+            let refractory = inRefractory(at: pen.tip, palm: palm)
             let wasDown = hysteresis.isDown
-            let down = hysteresis.update(
-                probability, down: p.downThreshold, up: p.upThreshold, framesToDown: p.framesToDown,
-                framesToUp: p.framesToUp, minDown: p.minDownFrames)
+            let down = debounce(probability, refractory: refractory)
             if wasDown, !down {
                 releaseTip = pen.tip
                 inkHistory.removeAll()
@@ -422,12 +416,16 @@ public struct ContactEstimator: ContactEstimating {
             _ = handScale.read(palm: nil)
             rejectedRun = 0
             lastTipPixel = pen.tip
-            let signals = ["tipConfidence": 0, "statePrior": fState, "tipRejected": reason, "logit": logit]
+            let signals = [
+                "tipConfidence": 0, "statePrior": fState, "tipRejected": reason, "logit": logit,
+                "refractory": refractory ? 1 : 0,
+            ]
             estimate = ContactEstimate(probability: probability, isDown: down, signals: signals)
         } else {
             estimate = missingTip(frame, rejected: true, reason: reason)
         }
         estimate.signals["inkOnset"] = fOnset
+        estimate.signals["shadowAgreement"] = shadowAgreement
         estimate.signals["inkAppeared"] = Double(reading.appeared)
         estimate.signals["inkRecent"] = reading.recent
         estimate.signals["inkTravel"] = reading.travelSinceInk
@@ -510,16 +508,39 @@ public struct ContactEstimator: ContactEstimating {
 
     /// Starting shadow/ink agreement: the shadow is trusted until fresh ink contradicts it.
     static let initialAgreement = 0.8
+    /// Per-frame relaxation of the agreement toward `initialAgreement`.
+    static let agreementRelax = 0.01
+    /// Relaxation while the tip moves over old ink.
+    static let oldInkAgreementRelax = 0.15
+    /// Frames after a release during which ink is mostly the last stroke being uncovered.
+    static let liftRevealFrames = 2
+    /// Frames after a release (and distance from where it happened, in ink-onset disc radii) during which ink onset
+    /// alone cannot start a stroke: ink laid just before an early release is uncovered when the pen really lifts.
+    static let onsetReleaseFrames = refractoryFrames + 2
+    static let onsetReleaseRadii = 1.0
 
     /// Shadow weight from the agreement rate: full at ≥ 0.65, none at ≤ 0.4.
     static func agreementWeight(_ agreement: Double) -> Double { min(max((agreement - 0.4) / 0.25, 0), 1) }
 
     /// The ink-onset feature as fused: ink seen on a single frame can be the end of the last stroke uncovered as the
     /// pen lifts, so while up positive evidence counts only once ink appeared on `sustainedOnsetFrames` of the last
-    /// three frames.
-    static func gatedOnset(_ f: Double, reading: InkOnsetReading, hysteresis: Hysteresis) -> Double {
-        guard f > 0, !hysteresis.isDown else { return f }
-        return reading.activeFrames >= sustainedOnsetFrames ? f : 0
+    /// three frames. `shadow` is the trusted shadow evidence (`fShadow + fMargin`).
+    ///
+    /// While down, a clean trail alone (negative evidence) only counts while the trusted shadow is at least neutral
+    /// (`fShadow + fMargin ≥ 0`): a shadow that clearly reads lifted releases on its own, and a weakly negative one is
+    /// typical of a stroke written over old ink or with its fresh trail hidden, where a clean-looking trail is not
+    /// reliable either. While up, ink onset cannot start a stroke within `onsetReleaseFrames` of a release, within
+    /// `onsetReleaseRadii` ink-onset disc radii of where it happened (the ink laid before an early release is uncovered
+    /// when the pen really lifts).
+    func gatedOnset(_ f: Double, reading: InkOnsetReading, tip: Vec2, palm: Double, shadow: Double) -> Double {
+        if hysteresis.isDown { return f < 0 && shadow < 0 ? 0 : f }
+        guard f > 0 else { return f }
+        guard reading.activeFrames >= Self.sustainedOnsetFrames else { return 0 }
+        if hysteresis.framesSinceRelease < Self.onsetReleaseFrames, let release = releaseTip {
+            let radius = Self.onsetReleaseRadii * InkOnsetSignal.outerRadius(palm: palm, step: 0)
+            if release.distance(to: tip) < radius { return 0 }
+        }
+        return f
     }
 
     /// Ink-onset feature in [-1, 1]: + for ink appearing around the tip in the last frames, − (at most
@@ -536,10 +557,39 @@ public struct ContactEstimator: ContactEstimating {
     /// high-precision evidence of contact a frame or two ago; a clean trail is not, so it is not used). Ink is
     /// independent of the light, so a shadow model that keeps contradicting it (wrong light geometry, a shadow it cannot
     /// see) loses its weight; one that agrees keeps it.
-    private mutating func updateShadowAgreement(shadow: Double, onset: Double) {
-        guard onset >= 0.5, abs(shadow) >= 0.3 else { return }
+    ///
+    /// Frames right after a release are not counted (ink uncovered at a lift reads as fresh while the shadow correctly
+    /// reads lifted), and the rate relaxes toward `initialAgreement` — slowly, and faster while the tip moves over old
+    /// ink, where ink gives no evidence either way and the shadow is the only cue left.
+    private mutating func updateShadowAgreement(
+        shadow: Double, onset: Double, overOldInk: Bool, hysteresis: Hysteresis
+    ) {
+        let noInkEvidence = overOldInk && abs(onset) < 0.05
+        let relax = noInkEvidence ? Self.oldInkAgreementRelax : Self.agreementRelax
+        shadowAgreement += relax * (Self.initialAgreement - shadowAgreement)
+        let afterRelease = !hysteresis.isDown && hysteresis.framesSinceRelease <= Self.liftRevealFrames
+        guard onset >= 0.5, abs(shadow) >= 0.3, !afterRelease else { return }
         let agrees = (shadow > 0) == (onset > 0)
         shadowAgreement += 0.08 * ((agrees ? 1 : 0) - shadowAgreement)
+    }
+
+    /// Refractory period: right after a release, touching down again at the same spot needs stronger and longer
+    /// evidence (a lift is often followed by a few ambiguous frames); moving away lifts the restriction.
+    private func inRefractory(at tip: Vec2, palm: Double) -> Bool {
+        guard !hysteresis.isDown, hysteresis.framesSinceRelease < Self.refractoryFrames, let release = releaseTip else {
+            return false
+        }
+        return release.distance(to: tip) < InkTrailSignal.minDistance(palm: palm)
+    }
+
+    /// Feeds the hysteresis with the stricter down bar while `refractory`.
+    private mutating func debounce(_ probability: Double, refractory: Bool) -> Bool {
+        let p = parameters
+        let downBar = refractory ? max(p.downThreshold, Self.refractoryThreshold) : p.downThreshold
+        let framesToDown = refractory ? p.framesToDown + 1 : p.framesToDown
+        return hysteresis.update(
+            probability, down: downBar, up: p.upThreshold, framesToDown: framesToDown, framesToUp: p.framesToUp,
+            minDown: p.minDownFrames)
     }
 
     static func sigmoid(_ x: Double) -> Double { 1 / (1 + exp(-x)) }

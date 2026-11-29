@@ -13,6 +13,8 @@ struct InkOnsetReading: Sendable, Equatable {
     var observed = 0
     /// Frames among the last three (this one included) with an appearance.
     var activeFrames = 0
+    /// The vacated spot showed old lines only: the tip moved over old ink, where ink says nothing either way.
+    var overOldInk = false
 }
 
 /// Fresh ink appearing around the tip: the online counterpart of the ink-onset labels.
@@ -23,7 +25,7 @@ struct InkOnsetReading: Sendable, Equatable {
 /// by a few pixels, so the comparison is against the darkest background value within `slack` pixels; a hand's soft
 /// shadow (or the pen's) darkens a whole neighbourhood, so the ratio is taken relative to the local gain (current /
 /// background on a ring around the pixel). A candidate that is still a candidate on the next frame — wherever the tip
-/// is by then — *appears*, once per pixel (until `reset`): a pen resting on old ink, or a transient dark nib or shadow
+/// is by then — *appears*, once per pixel (until the pixel reads plain desk again): a pen resting on old ink, or a transient dark nib or shadow
 /// apex moving over the paper, does not keep adding to the count. Only pixels seen as plain desk (uncovered, no line)
 /// within `maxHiddenFrames` can appear: ink uncovered later (the pen's shadow or the hand moving off it) may be old, and
 /// would otherwise read as writing while the pen lifts; old lines (ink, rules, grain) darkened by a shadow edge never
@@ -52,7 +54,7 @@ struct InkOnsetSignal: Sendable {
 
     private(set) var width = 0
     private(set) var height = 0
-    /// Per pixel: already appeared (counted once).
+    /// Per pixel: already appeared (counted once until the pixel is seen as plain desk again).
     private var counted: [Bool] = []
     /// Per pixel: last frame it was seen as plain desk (uncovered, no thin dark line).
     private var cleanStamp: [Int32] = []
@@ -153,7 +155,9 @@ struct InkOnsetSignal: Sendable {
                     switch look {
                     case .covered: continue
                     case .plain:
+                        // Plain desk again (the page moved, or the ink is gone): a later line here is new ink again.
                         cleanStamp[i] = now
+                        counted[i] = false
                     case .oldLine: break
                     case .newInk:
                         if !counted[i], now - cleanStamp[i] <= Self.maxHiddenFrames, pending.count < Self.maxPending {
@@ -168,7 +172,9 @@ struct InkOnsetSignal: Sendable {
         // Travel only counts where the vacated spot shows clean desk: a pen lying over its own fresh trail hides the
         // ink, and ink there that cannot be judged new (never-seen background) is no evidence of hovering either.
         // Only the last `travelFrames` frames count: an old clean stretch says nothing once the pen may have touched.
-        let clean = lastTip.map { cleanTrail($0, roi: roi, background: background, mask: mask, frame: frame) } ?? 0
+        let trail = lastTip.map { cleanTrail($0, roi: roi, background: background, mask: mask, frame: frame) }
+        let clean = trail?.fraction ?? 0
+        reading.overOldInk = trail?.oldLine ?? false
         lastTip = tip
         if appeared > 0 { travelSteps.removeAll(keepingCapacity: true) }
         travelSteps.append(step * clean)
@@ -188,24 +194,31 @@ struct InkOnsetSignal: Sendable {
     /// How clearly the spot around `p` (within 6 px, covering tip noise) shows clean desk: the fraction of samples that
     /// are plain desk, or 0 when any sample is a line (new, unjudgeable, or old — the pen may be writing over old ink)
     /// or fewer than `minCleanFraction` of them are plain.
-    func cleanTrail(_ p: Vec2, roi: SmoothedROI, background: BackgroundModel, mask: RegionMask, frame: Int) -> Double {
+    /// `oldLine` reports whether the spot shows an old line (and no new one): the tip moved over old ink.
+    func cleanTrail(
+        _ p: Vec2, roi: SmoothedROI, background: BackgroundModel, mask: RegionMask, frame: Int
+    ) -> (fraction: Double, oldLine: Bool) {
         var open = 0
         var total = 0
+        var old = false
+        var line = false
         let cx = Int(p.x.rounded(.down))
         let cy = Int(p.y.rounded(.down))
         for oy in stride(from: -6, through: 6, by: 2) {
             for ox in stride(from: -6, through: 6, by: 2) {
                 total += 1
                 switch judge(x: cx + ox, y: cy + oy, roi: roi, background: background, mask: mask, frame: frame) {
-                case .newInk, .unjudgeable, .oldLine: return 0
+                case .newInk, .unjudgeable: line = true
+                case .oldLine: old = true
                 case .plain: open += 1
                 case .covered: break
                 }
             }
         }
+        if line || old { return (0, old && !line) }
         // A mostly covered spot (the pen lying over its own trail) says nothing: the ink may be under the pen.
         let fraction = Double(open) / Double(total)
-        return fraction >= Self.minCleanFraction ? fraction : 0
+        return (fraction >= Self.minCleanFraction ? fraction : 0, false)
     }
 
     private mutating func push(_ n: Int) {
@@ -247,8 +260,9 @@ struct InkOnsetSignal: Sendable {
             }
         }
         guard darkest > 4 else { return .unjudgeable }
-        var ratios: [Float] = []
-        ratios.reserveCapacity(8)
+        // Fixed-size storage (no per-pixel heap allocation), insertion-sorted as it fills.
+        var ratios = SIMD8<Float>()
+        var count = 0
         for (ox, oy) in Self.ring {
             let px = x + ox
             let py = y + oy
@@ -256,11 +270,17 @@ struct InkOnsetSignal: Sendable {
             guard ringBits & (RegionMask.body | RegionMask.ink) == 0, let c = roi.value(x: px, y: py),
                 case .fresh(let b) = background.sample(x: px, y: py, frame: frame), b > 4
             else { continue }
-            ratios.append(c / b)
+            let r = c / b
+            var k = count
+            while k > 0, ratios[k - 1] > r {
+                ratios[k] = ratios[k - 1]
+                k -= 1
+            }
+            ratios[k] = r
+            count += 1
         }
-        guard ratios.count >= 3 else { return .unjudgeable }
-        ratios.sort()
-        let gain = min(max(ratios[ratios.count / 2], 0.3), 2)
+        guard count >= 3 else { return .unjudgeable }
+        let gain = min(max(ratios[count / 2], 0.3), 2)
         return v / darkest <= Self.newRatio * gain ? .newInk : .oldLine
     }
 

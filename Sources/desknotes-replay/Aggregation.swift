@@ -44,7 +44,8 @@ struct RunAccumulator {
         for (k, v) in out.timings { timings[k, default: []].append(v) }
     }
 
-    /// The summary metrics (tip_detect, contact_down_ratio, ink_segments, flicker, role_*).
+    /// The summary metrics (tip_detect, contact_down_ratio, ink_segments, flicker, contact_segments,
+    /// contact_short_segments and ink_short_segments (runs < 5 frames), role_*).
     func metrics() -> [String: Double] {
         let total = Double(max(frames, 1))
         var m: [String: Double] = [
@@ -52,6 +53,9 @@ struct RunAccumulator {
             "contact_down_ratio": Double(contactDown.filter { $0 }.count) / total,
             "ink_segments": Double(beganCount),
             "flicker": Double(ReplayMetrics.flickerCount(inkActive)),
+            "contact_segments": Double(ReplayMetrics.segments(contactDown).count),
+            "contact_short_segments": Double(ReplayMetrics.flickerCount(contactDown, minLength: 5)),
+            "ink_short_segments": Double(ReplayMetrics.flickerCount(inkActive, minLength: 5)),
         ]
         let roleTotal = Double(max(roleCounts.values.reduce(0, +), 1))
         for (name, n) in roleCounts { m["role_\(name)"] = Double(n) / roleTotal }
