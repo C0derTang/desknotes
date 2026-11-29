@@ -32,6 +32,8 @@ public final class PenTraceContext {
 
     private var cacheTime: TimeInterval?
     private var traces: [Int: PenTraceDetector.Result] = [:]
+    private var memoFrame: FrameIdentity?
+    private var memo: [(key: TraceKey, result: PenTraceDetector.Result?)] = []
     private var neutralOn: Bool?
     private var acceptedTips: [(position: Vec2, anchor: Vec2, time: TimeInterval)] = []
     private var lastCheck: TimeInterval = 0
@@ -80,6 +82,8 @@ public final class PenTraceContext {
     public func reset() {
         cacheTime = nil
         traces.removeAll()
+        memoFrame = nil
+        memo.removeAll()
         neutralOn = nil
         acceptedTips.removeAll()
     }
@@ -133,6 +137,62 @@ public final class PenTraceContext {
             traces.removeAll(keepingCapacity: true)
         }
         traces[handIndex] = result
+    }
+
+    // MARK: - Trace memo
+
+    /// The inputs a `PenTraceDetector` trace of one frame depends on, compared bit for bit (so a memoized result is
+    /// exactly what the trace would return).
+    struct TraceKey {
+        var grip: Vec2
+        var guess: Vec2
+        var halfWidth: Double
+        var palm: Double
+        var requireSkinExit: Bool
+        var fallbackChecks: Bool
+
+        func matches(_ other: TraceKey) -> Bool {
+            grip.x.bitPattern == other.grip.x.bitPattern && grip.y.bitPattern == other.grip.y.bitPattern
+                && guess.x.bitPattern == other.guess.x.bitPattern && guess.y.bitPattern == other.guess.y.bitPattern
+                && halfWidth.bitPattern == other.halfWidth.bitPattern && palm.bitPattern == other.palm.bitPattern
+                && requireSkinExit == other.requireSkinExit && fallbackChecks == other.fallbackChecks
+        }
+    }
+
+    /// Identifies the frame a memo belongs to: its timestamp, size and pixel storage.
+    private struct FrameIdentity: Equatable {
+        var time: TimeInterval
+        var width: Int
+        var height: Int
+        var pixels: UnsafeRawPointer?
+
+        init(_ frame: FrameInput) {
+            time = frame.timestamp
+            width = frame.image.width
+            height = frame.image.height
+            pixels = frame.image.pixels.withUnsafeBytes { $0.baseAddress }
+        }
+    }
+
+    /// Most traces memoized per frame (a frame runs a handful).
+    static let memoCapacity = 8
+
+    /// The memoized trace of `frame` for `key` (`.some(nil)` when that trace found nothing), or nil when none is kept.
+    func memoizedTrace(_ frame: FrameInput, key: TraceKey) -> PenTraceDetector.Result?? {
+        guard memoFrame == FrameIdentity(frame) else { return nil }
+        guard let hit = memo.first(where: { $0.key.matches(key) }) else { return nil }
+        return .some(hit.result)
+    }
+
+    /// Memoizes the trace `result` of `frame` for `key`; a new frame drops the earlier frame's traces.
+    func memoize(_ result: PenTraceDetector.Result?, _ frame: FrameInput, key: TraceKey) {
+        let identity = FrameIdentity(frame)
+        if memoFrame != identity {
+            memoFrame = identity
+            memo.removeAll(keepingCapacity: true)
+        }
+        if memo.count >= Self.memoCapacity { memo.removeFirst() }
+        memo.append((key, result))
     }
 
     /// Fraction of a 16 × 12 grid of 3 × 3-pixel cells whose white-balanced color is near-neutral (channel spread

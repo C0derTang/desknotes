@@ -83,7 +83,7 @@ public struct PenTraceDetector {
     static let priorFanHalfWidth = 35.0 * Double.pi / 180
     /// Coarse sample step along rays, px.
     static let rayStep = 1.5
-    /// Side offsets (px) of the bar response in the coarse fan.
+    /// Side offsets (px) of the bar response in the coarse fan (`barResponses` hard-codes them).
     static let sideOffsets: [Double] = [3.5, 5.5, 8.5]
     /// Response below this never counts as pen (8-bit color distance units).
     static let responseFloor: Float = 9
@@ -170,10 +170,11 @@ public struct PenTraceDetector {
     }
 
     /// With `requireSkinExit`: `fallbackOnly` runs only the fallback trace (plain, restricted to pen-like results);
-    /// `allowFallback` false runs only the skin-exit trace.
+    /// `allowFallback` false runs only the skin-exit trace. With a `memo`, a trace of this frame from the same grip,
+    /// direction, fan and palm size (bit for bit) is looked up there instead of run again (see `PenTraceContext`).
     func traceDetailed(
         _ frame: FrameInput, hand: HandObservation, prior: PenTipEstimate?, fallbackOnly: Bool = false,
-        allowFallback: Bool = true
+        allowFallback: Bool = true, memo: PenTraceContext? = nil
     ) -> Result? {
         let size = frame.image.size
         guard let palm = PenGeometry.handScale(hand, imageSize: size),
@@ -197,12 +198,18 @@ public struct PenTraceDetector {
         return frame.image.pixels.withUnsafeBufferPointer { buffer -> Result? in
             guard let base = buffer.baseAddress else { return nil }
             let sampler = RGBSampler(base: base, width: frame.image.width, height: frame.image.height)
-            guard requireSkinExit else {
-                return trace(sampler, frame: frame, grip: grip, guess: guess, halfWidth: halfWidth, palm: palm)
+            // The trace is a pure function of the frame and these inputs: identical ones reuse the memoized result.
+            func run(_ tracer: PenTraceDetector) -> Result? {
+                let key = PenTraceContext.TraceKey(
+                    grip: grip, guess: guess, halfWidth: halfWidth, palm: palm,
+                    requireSkinExit: tracer.requireSkinExit, fallbackChecks: tracer.fallbackChecks)
+                if let memo, let hit = memo.memoizedTrace(frame, key: key) { return hit }
+                let r = tracer.trace(sampler, frame: frame, grip: grip, guess: guess, halfWidth: halfWidth, palm: palm)
+                memo?.memoize(r, frame, key: key)
+                return r
             }
-            if !fallbackOnly,
-                var r = trace(sampler, frame: frame, grip: grip, guess: guess, halfWidth: halfWidth, palm: palm)
-            {
+            guard requireSkinExit else { return run(self) }
+            if !fallbackOnly, var r = run(self) {
                 r.path = .skinExit
                 return r
             }
@@ -211,8 +218,7 @@ public struct PenTraceDetector {
             var plain = self
             plain.requireSkinExit = false
             plain.fallbackChecks = true
-            guard var r = plain.trace(sampler, frame: frame, grip: grip, guess: guess, halfWidth: halfWidth, palm: palm)
-            else { return nil }
+            guard var r = run(plain) else { return nil }
             r.path = .fallback
             if let axis = r.estimate.axis {
                 let tip = frame.toPixels(r.estimate.position)
@@ -740,11 +746,8 @@ public struct PenTraceDetector {
                     continue
                 }
                 let c = sampler.sample(p)
-                var v: Float = 0
-                for o in Self.sideOffsets {
-                    v = max(v, barResponse(sampler, center: c, at: p, normal: normal, offset: o))
-                }
-                profile[j] = v
+                let (r0, r1, r2) = barResponses(sampler, center: c, at: p, normal: normal)
+                profile[j] = max(max(max(0, r0), r1), r2)
             }
             // Local maxima (non-maximum suppression over ±5 px), two strongest per station.
             var peaks: [(Int, Float)] = []
@@ -820,9 +823,7 @@ public struct PenTraceDetector {
                 s += Self.rayStep
                 continue
             }
-            let r0 = barResponse(sampler, center: c, at: p, normal: normal, offset: Self.sideOffsets[0])
-            let r1 = barResponse(sampler, center: c, at: p, normal: normal, offset: Self.sideOffsets[1])
-            let r2 = barResponse(sampler, center: c, at: p, normal: normal, offset: Self.sideOffsets[2])
+            let (r0, r1, r2) = barResponses(sampler, center: c, at: p, normal: normal)
             let bestResponse = max(r0, r1, r2)
             // The narrowest offset that (nearly) explains the response: thin lines (ink) pick the smallest.
             let bestOffset = r0 >= 0.85 * bestResponse ? 0 : (r1 >= 0.85 * bestResponse ? 1 : 2)
@@ -934,6 +935,13 @@ struct RGBSampler {
         return SIMD3(Float(base[i + 2]), Float(base[i + 1]), Float(base[i]))
     }
 
+    /// The BGRA pixel at byte offset `i`, as floats (lanes B, G, R, A).
+    @inline(__always) private func pixel4(_ i: Int) -> SIMD4<Float> {
+        SIMD4<Float>(UnsafeRawPointer(base + i).loadUnaligned(as: SIMD4<UInt8>.self))
+    }
+
+    /// Interpolates all four BGRA lanes at once (each lane with the same per-channel arithmetic as a scalar
+    /// interpolation, so the result is bit-identical to interpolating R, G and B separately).
     @inline(__always) func sample(_ p: Vec2) -> SIMD3<Float> {
         let fx = min(max(p.x - 0.5, 0), Double(width - 1))
         let fy = min(max(p.y - 0.5, 0), Double(height - 1))
@@ -943,13 +951,16 @@ struct RGBSampler {
         let y1 = min(y0 + 1, height - 1)
         let tx = Float(fx - Double(x0))
         let ty = Float(fy - Double(y0))
-        let a = pixel(x0, y0)
-        let b = pixel(x1, y0)
-        let c = pixel(x0, y1)
-        let d = pixel(x1, y1)
+        let row0 = y0 * width
+        let row1 = y1 * width
+        let a = pixel4((row0 + x0) * 4)
+        let b = pixel4((row0 + x1) * 4)
+        let c = pixel4((row1 + x0) * 4)
+        let d = pixel4((row1 + x1) * 4)
         let top = a + (b - a) * tx
         let bottom = c + (d - c) * tx
-        return top + (bottom - top) * ty
+        let v = top + (bottom - top) * ty
+        return SIMD3(v[2], v[1], v[0])
     }
 }
 
@@ -962,19 +973,47 @@ struct RGBSampler {
 ) -> Float {
     let l = sampler.sample(p + n * o)
     let r = sampler.sample(p - n * o)
-    var v = min(colorDistance(c, l), colorDistance(c, r))
+    // min / max commute with the (monotonic, correctly rounded) square root: one root instead of four.
+    var v = min(squaredColorDistance(c, l), squaredColorDistance(c, r))
     if o >= 5 {
         let il = sampler.sample(p + n * (o - 3))
         let ir = sampler.sample(p - n * (o - 3))
-        v = max(v, min(colorDistance(il, l), colorDistance(ir, r)))
+        v = max(v, min(squaredColorDistance(il, l), squaredColorDistance(ir, r)))
     }
-    return v
+    return v.squareRoot()
+}
+
+/// `barResponse` at the three `PenTraceDetector.sideOffsets` (3.5, 5.5 and 8.5 px) in one pass: the inner samples of
+/// the 8.5 px offset (at 8.5 − 3 = 5.5 px) are the outer samples of the 5.5 px one, so they are sampled once.
+/// Bit-identical to three `barResponse` calls.
+@inline(__always) func barResponses(
+    _ sampler: RGBSampler, center c: SIMD3<Float>, at p: Vec2, normal n: Vec2
+) -> (Float, Float, Float) {
+    let l0 = sampler.sample(p + n * 3.5)
+    let r0 = sampler.sample(p - n * 3.5)
+    let l1 = sampler.sample(p + n * 5.5)
+    let r1 = sampler.sample(p - n * 5.5)
+    let il1 = sampler.sample(p + n * 2.5)
+    let ir1 = sampler.sample(p - n * 2.5)
+    let l2 = sampler.sample(p + n * 8.5)
+    let r2 = sampler.sample(p - n * 8.5)
+    let v0 = min(squaredColorDistance(c, l0), squaredColorDistance(c, r0))
+    let outer1 = min(squaredColorDistance(c, l1), squaredColorDistance(c, r1))
+    let v1 = max(outer1, min(squaredColorDistance(il1, l1), squaredColorDistance(ir1, r1)))
+    let outer2 = min(squaredColorDistance(c, l2), squaredColorDistance(c, r2))
+    let v2 = max(outer2, min(squaredColorDistance(l1, l2), squaredColorDistance(r1, r2)))
+    return (v0.squareRoot(), v1.squareRoot(), v2.squareRoot())
 }
 
 /// Color distance in 8-bit units: RGB Euclidean distance / √3 (a pure luma step of Δ gives Δ).
 @inline(__always) func colorDistance(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
+    squaredColorDistance(a, b).squareRoot()
+}
+
+/// Square of `colorDistance`.
+@inline(__always) func squaredColorDistance(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
     let d = a - b
-    return ((d * d).sum() / 3).squareRoot()
+    return (d * d).sum() / 3
 }
 
 enum PenGeometry {
