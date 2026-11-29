@@ -11,6 +11,7 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
     let oracle = options.oracleTips ? labels.map(OracleTipTrack.init) : nil
     let exporting = options.exportCanvas != nil || options.exportCanvasDir != nil
     var engine = makeEngine(stages, mapping: exporting ? try loadCalibrationMapping(dir) : IdentityDeskMapping())
+    if options.inkCapture { engine.configuration.inkCapture = InkCapture.Configuration() }
     var canvas = CanvasReplay()
     var dump = SignalDump()
     var acc = RunAccumulator()
@@ -35,7 +36,7 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
         canvas.add(out)
         if let every = options.exportCanvasEvery, let snapDir = options.exportCanvasDir, (index + 1) % every == 0 {
             let name = String(format: "%06d.png", index + 1)
-            try CanvasReplay.write(canvas.snapshot, to: URL(fileURLWithPath: snapDir).appendingPathComponent(name).path)
+            try canvas.write(to: URL(fileURLWithPath: snapDir).appendingPathComponent(name).path, snapshot: true)
         }
         tips.append(out.tip.map { frame.toPixels($0.position) })
         if options.signalsOut != nil {
@@ -48,7 +49,7 @@ func runRecordingCommand(_ options: ReplayOptions) throws {
         }
     }
     canvas.finish()
-    if let path = options.exportCanvas { try CanvasReplay.write(canvas.document, to: path) }
+    if let path = options.exportCanvas { try canvas.write(to: path) }
     var m = acc.metrics().merging(joints.metrics()) { a, _ in a }
     let frames = acc.frames
     let timestamps = acc.timestamps

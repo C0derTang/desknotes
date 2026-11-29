@@ -1,0 +1,247 @@
+import DeskNotesTestSupport
+import Foundation
+import Testing
+
+@testable import DeskNotesCore
+
+/// Rendered ink-capture scenes, shared by the tests (rendering dominates their cost).
+private enum Scenes {
+    struct Rendered: Sendable {
+        var scene: InkCaptureScenario.Scene
+        var frames: [RenderedScene]
+    }
+
+    static func render(_ scene: InkCaptureScenario.Scene) -> Rendered {
+        Rendered(scene: scene, frames: scene.frames.map { SceneRenderer.render($0.spec) })
+    }
+
+    static let still = render(InkCaptureScenario.scene(seed: 1))
+    static let sliding = render(InkCaptureScenario.scene(seed: 2, slide: Vec2(3, 4)))
+}
+
+/// Runs ink capture over a rendered scene with degraded pen readings (tip error 6 px, 40 % of tips missing, pen-down
+/// recall 0.6); returns the capture, its updates and per-frame milliseconds.
+private func capture(
+    _ r: Scenes.Rendered, configuration: InkCapture.Configuration = .init(), seed: UInt64 = 7, frames: Int = .max
+) -> (capture: InkCapture, updates: [CapturedInkUpdate], ms: [Double]) {
+    let pens = InkCaptureScenario.pens(r.frames, tipNoise: 6, tipDropout: 0.4, downRecall: 0.6, seed: seed)
+    var ink = InkCapture(configuration: configuration)
+    var updates: [CapturedInkUpdate] = []
+    var ms: [Double] = []
+    for (i, (f, scene)) in zip(r.scene.frames, r.frames).enumerated() where i < frames {
+        let input = FrameInput(timestamp: f.timestamp, image: scene.image, hands: scene.hands)
+        let start = DispatchTime.now().uptimeNanoseconds
+        if let u = ink.update(input, mapping: InkCaptureScenario.mapping, pen: pens[i]) { updates.append(u) }
+        let elapsed = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+        ms.append(elapsed)
+    }
+    return (ink, updates, ms)
+}
+
+private func score(_ c: InkCapture, _ r: Scenes.Rendered) -> InkCaptureScenario.Score {
+    InkCaptureScenario.score(alpha: c.alpha, width: c.width, height: c.height, scene: r.scene)
+}
+
+private func report(_ name: String, _ s: InkCaptureScenario.Score) {
+    print(
+        "[ink capture] \(name): IoU \(s.iou), true \(s.truePixels) px, captured \(s.capturedPixels) px, false"
+            + " \(s.falsePixels) px (\(s.falseShare) of true), on old ink \(s.falseOnOldInk) px")
+}
+
+// MARK: - Fakes for the engine test
+
+/// Every hand is a pen grip.
+private struct GripRoles: HandRoleClassifying {
+    mutating func classify(_ frame: FrameInput) -> [HandRole] { frame.hands.map { _ in .penGrip } }
+}
+
+/// Tips and contact from the scene's ground truth, looked up by frame timestamp (index = t × 30).
+private final class Truth: @unchecked Sendable {
+    let frames: [RenderedScene]
+    init(_ frames: [RenderedScene]) { self.frames = frames }
+    func scene(_ frame: FrameInput) -> RenderedScene? {
+        let i = Int((frame.timestamp * 30).rounded())
+        return i < frames.count ? frames[i] : nil
+    }
+}
+
+private struct TruthTip: PenTipDetecting {
+    let truth: Truth
+    mutating func detect(_ frame: FrameInput, handIndex: Int?) -> PenTipEstimate? {
+        guard let tip = truth.scene(frame)?.trueTip else { return nil }
+        return PenTipEstimate(position: tip, confidence: 1, source: .imageTrace, handIndex: handIndex)
+    }
+}
+
+private struct TruthContact: ContactEstimating {
+    let truth: Truth
+    mutating func update(_ frame: FrameInput, tip: PenTipEstimate?) -> ContactEstimate {
+        let down = truth.scene(frame)?.penTouching ?? false
+        return ContactEstimate(probability: down ? 0.9 : 0.1, isDown: down)
+    }
+    mutating func reset() {}
+}
+
+private struct NoGestures: GestureRecognizing {
+    mutating func update(_ frame: FrameInput, roles: [HandRole], mapping: any DeskMapping) -> [NavigationEvent] { [] }
+    mutating func reset() {}
+}
+
+@Suite struct InkCaptureTests {
+    /// Acceptance: ruled paper, hand and pen shadows, pre-existing writing (a dash inside the pen's track) and a mark
+    /// hidden under the other hand from the first frame; degraded tips and pen-down. New-ink mask vs ground truth in
+    /// desk space.
+    @Test func capturesOnlyTheNewInk() throws {
+        let r = Scenes.still
+        let s = score(capture(r).capture, r)
+        report("still page", s)
+        #expect(s.iou >= 0.7)
+        #expect(s.falseShare < 0.05)
+        #expect(s.falseOnOldInk <= s.truePixels / 50)
+    }
+
+    /// Acceptance: the page slides (3, 4) px under the hand while the word is written; the ink lands where it was
+    /// written on the page at rest, and the drift is tracked to within a pixel.
+    @Test func followsThePageSliding() throws {
+        let r = Scenes.sliding
+        let c = capture(r).capture
+        let s = score(c, r)
+        report("sliding page", s)
+        // The slide in raster pixels at the word.
+        let size = Vec2(960, 720)
+        let word = Vec2(350, 345)
+        let a = InkCaptureScenario.mapping.deskPoint(fromImage: word / size)
+        let b = InkCaptureScenario.mapping.deskPoint(fromImage: (word + Vec2(3, 4)) / size)
+        let raster = Vec2(Double(c.width), Double(c.height))
+        let expected = (b - a) * raster
+        let driftError = c.drift.distance(to: expected)
+        print("[ink capture] drift \(c.drift) expected \(expected)")
+        #expect(s.iou >= 0.7)
+        #expect(s.falseShare < 0.05)
+        #expect(s.falseOnOldInk <= s.truePixels / 50)
+        #expect(driftError < 1)
+    }
+
+    #if !DEBUG
+        /// Release only (rendering is slow in debug): more seeds, still and sliding, at the standard degradation.
+        @Test(arguments: [UInt64(3), 4, 5])
+        func holdsAcrossSeeds(seed: UInt64) throws {
+            for slide in [Vec2.zero, Vec2(3, 4)] {
+                let r = Scenes.render(InkCaptureScenario.scene(seed: seed, slide: slide))
+                let s = score(capture(r, seed: seed &+ 11).capture, r)
+                report("seed \(seed) slide \(slide)", s)
+                #expect(s.iou >= 0.7)
+                #expect(s.falseShare < 0.05)
+                #expect(s.falseOnOldInk <= s.truePixels / 50)
+            }
+        }
+    #endif
+
+    /// Without a tip track nothing is captured: ink appearing where the pen never went is not writing.
+    @Test func capturesNothingAwayFromThePen() throws {
+        let r = Scenes.still
+        var ink = InkCapture()
+        for (f, scene) in zip(r.scene.frames, r.frames) {
+            // Hands still hide the page; only the tip track is missing.
+            let input = FrameInput(timestamp: f.timestamp, image: scene.image, hands: scene.hands)
+            _ = ink.update(input, mapping: InkCaptureScenario.mapping, pen: InkCapturePen(tip: nil, down: false))
+        }
+        #expect(ink.inkPixelCount == 0)
+    }
+
+    /// Same frames in, same ink out; the updates rebuild the capture's raster in a canvas layer. (Debug builds compare
+    /// the first 60 frames only: capture is slow unoptimized.)
+    @Test func isDeterministicAndUpdatesRebuildTheRaster() throws {
+        let r = Scenes.still
+        #if DEBUG
+            let frames = 60
+        #else
+            let frames = Int.max
+        #endif
+        let a = capture(r, frames: frames)
+        let b = capture(r, frames: frames)
+        #expect(a.capture.alpha == b.capture.alpha)
+        #expect(a.updates == b.updates)
+        #expect(a.capture.drift == b.capture.drift)
+        var layer = CapturedInkLayer(canvasMin: .zero, canvasMax: Vec2(800, 600))
+        for u in a.updates { layer.apply(u) }
+        #expect(layer.width == a.capture.width)
+        #expect(layer.alpha == a.capture.alpha)
+        #expect(layer.inkPixelCount == a.capture.inkPixelCount)
+    }
+
+    /// Through the engine: capture runs when configured, reports a "capture" timing and credits captured ink to the
+    /// strokes the engine drew (ground-truth tips and contact).
+    @Test func engineRunsCaptureAndCreditsStrokes() throws {
+        let r = Scenes.still
+        let truth = Truth(r.frames)
+        var config = TrackingEngine.Configuration()
+        config.inkCapture = InkCapture.Configuration()
+        var engine = TrackingEngine(
+            roles: GripRoles(), tip: TruthTip(truth: truth), contact: TruthContact(truth: truth),
+            gestures: NoGestures(), mapping: InkCaptureScenario.mapping, configuration: config)
+        var layer = CapturedInkLayer(canvasMin: .zero, canvasMax: Vec2(800, 600))
+        var credits: [Int: Int] = [:]
+        var strokes = 0
+        var timed = 0
+        for (f, scene) in zip(r.scene.frames, r.frames) {
+            let out = engine.process(FrameInput(timestamp: f.timestamp, image: scene.image, hands: scene.hands))
+            for event in out.ink {
+                if case .began = event { strokes += 1 }
+            }
+            if out.timings["capture"] != nil { timed += 1 }
+            if let u = out.capturedInk {
+                layer.apply(u)
+                for (k, n) in u.strokeCredits { credits[k, default: 0] += n }
+            }
+        }
+        let s = InkCaptureScenario.score(alpha: layer.alpha, width: layer.width, height: layer.height, scene: r.scene)
+        report("engine", s)
+        let strokeCount = InkCaptureScenario.strokesPx.count
+        let creditedStrokes = credits.filter { $0.value >= 6 }.count
+        let minimumCredited = strokeCount - 2
+        #expect(timed == r.frames.count)
+        #expect(s.iou >= 0.7)
+        #expect(strokes == strokeCount)
+        // Every credited ordinal is a stroke the engine began, and most strokes got their ink.
+        #expect(credits.keys.allSatisfy { $0 >= 0 && $0 < strokes })
+        #expect(creditedStrokes >= minimumCredited)
+    }
+
+    #if !DEBUG
+        /// Release only: per-frame cost of capture on the synthetic writing (the Core budget is < 8 ms for the whole
+        /// pipeline at p95). Default ceiling is 5× the budget so machine load does not fail the gate; strict under
+        /// DESKNOTES_PERF_STRICT=1.
+        @Test func perFrameCostIsWithinBudget() throws {
+            let times = capture(Scenes.still).ms.sorted()
+            let mean: Double = times.reduce(0, +) / Double(times.count)
+            let p95: Double = times[times.count * 95 / 100]
+            let worst: Double = times.last ?? 0
+            print(
+                String(format: "[ink capture] per-frame cost: mean %.2f ms, p95 %.2f ms, max %.2f ms", mean, p95, worst)
+            )
+            let budget = 3.0
+            let ceiling = budget * 5
+            #expect(p95 < ceiling)
+            if ProcessInfo.processInfo.environment["DESKNOTES_PERF_STRICT"] == "1" {
+                #expect(p95 <= budget)
+            }
+        }
+    #endif
+
+    /// SVG export of a captured layer: one path per opacity level, pixel runs as rectangles in canvas space.
+    @Test func exportsCapturedInkAsSVGRuns() throws {
+        var layer = CapturedInkLayer(canvasMin: Vec2(0, 0), canvasMax: Vec2(80, 60))
+        var alpha = [UInt8](repeating: 0, count: 8 * 6)
+        for x in 2..<6 { alpha[3 * 8 + x] = 255 }
+        alpha[1 * 8 + 1] = 60
+        let tile = CapturedInkTile(x: 0, y: 0, width: 8, height: 6, alpha: alpha)
+        layer.apply(CapturedInkUpdate(rasterWidth: 8, rasterHeight: 6, tiles: [tile]))
+        #expect(layer.inkPixelCount == 5)
+        let svg = SVGExport.svg(for: CanvasDocument(), size: Vec2(80, 60), ink: layer)
+        let paths = svg.components(separatedBy: "<path ").count - 1
+        #expect(paths == 2)
+        // The 4-pixel run at row 3 is one 40 × 10 rectangle.
+        #expect(svg.contains("M20 30h40v10h-40z"))
+    }
+}

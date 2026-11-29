@@ -415,7 +415,7 @@ public struct InkOnsetLabeler: Sendable {
         let rh = region.y1 - region.y0
         let p = parameters
         let d = p.lineDistance
-        let ridgeOffsets = Self.ridgeOffsets(distance: d, stride: rw)
+        let ridgeOffsets = RidgeFilter.offsets(distance: d, stride: rw)
         let box = region
         image.pixels.withUnsafeBufferPointer { px in
             regionLuma.withUnsafeMutableBufferPointer { out in
@@ -434,7 +434,7 @@ public struct InkOnsetLabeler: Sendable {
             regionRidge.withUnsafeMutableBufferPointer { out in
                 guard rw > 2 * d, rh > 2 * d else { return }
                 for y in d..<(rh - d) {
-                    for x in d..<(rw - d) { out[y * rw + x] = Self.ridge(lum, y * rw + x, ridgeOffsets) }
+                    for x in d..<(rw - d) { out[y * rw + x] = RidgeFilter.contrast(lum, y * rw + x, ridgeOffsets) }
                 }
             }
         }
@@ -886,42 +886,18 @@ public struct InkOnsetLabeler: Sendable {
         let h = luma.height
         var out = [Float](repeating: 0, count: w * h)
         guard w > 2 * d, h > 2 * d else { return out }
-        let offsets = ridgeOffsets(distance: d, stride: w)
+        let offsets = RidgeFilter.offsets(distance: d, stride: w)
         luma.pixels.withUnsafeBufferPointer { px in
             out.withUnsafeMutableBufferPointer { o in
                 for y in d..<(h - d) {
                     for x in d..<(w - d) {
                         let i = y * w + x
-                        o[i] = ridge(px, i, offsets)
+                        o[i] = RidgeFilter.contrast(px, i, offsets)
                     }
                 }
             }
         }
         return out
-    }
-
-    /// Line offsets (horizontal, vertical, two diagonals) at `distance` for a buffer of row stride `stride`.
-    static func ridgeOffsets(distance d: Int, stride: Int) -> (Int, Int, Int, Int) {
-        let dd = max(1, Int((Double(d) / 2.0.squareRoot()).rounded()))
-        return (d, d * stride, dd + dd * stride, dd - dd * stride)
-    }
-
-    /// Max over the 4 directions of `1 − center / min(side₁, side₂)`, clamped at 0: a dark thin line scores
-    /// high; a step edge (only one side brighter) or a flat region scores ~0.
-    @inline(__always) static func ridge(
-        _ px: UnsafeBufferPointer<UInt8>, _ i: Int, _ o: (Int, Int, Int, Int)
-    ) -> Float {
-        let c = Float(px[i])
-        var best: Float = 0
-        func side(_ off: Int) {
-            let s = Float(min(px[i + off], px[i - off]))
-            if s > c { best = max(best, 1 - c / s) }
-        }
-        side(o.0)
-        side(o.1)
-        side(o.2)
-        side(o.3)
-        return best
     }
 
     /// 8 ring offsets at `radius` (axes and diagonals).

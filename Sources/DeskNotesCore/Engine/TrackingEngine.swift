@@ -27,6 +27,10 @@ import Foundation
 /// `.began` carries the oldest sample's (filtered = raw) position and timestamp, followed by `.moved` for the
 /// rest. Replaying raw samples through the freshly reset filter means the stroke starts without hover lag; the
 /// separate hover filter keeps running for `smoothedTipDesk`.
+///
+/// Ink capture (`Configuration.inkCapture`, off by default) runs after the ink stage on the same frame, with the
+/// in-desk tip, the active stroke and the contact probability; its changes come out in `TrackingOutput.capturedInk`,
+/// credited to strokes by ordinal (the n-th `.began` the engine emitted has ordinal n − 1).
 public struct TrackingEngine {
     /// Engine tuning.
     public struct Configuration: Sendable {
@@ -45,6 +49,8 @@ public struct TrackingEngine {
         public var backdateFrames: Int = 1
         /// Consecutive frames an active stroke survives without an in-desk tip before the engine ends it itself.
         public var tipLossToleranceFrames: Int = 2
+        /// Ink capture (the ink the camera sees, as a desk-space raster; see `InkCapture`); nil = off.
+        public var inkCapture: InkCapture.Configuration?
 
         /// Default configuration.
         public init() {}
@@ -81,6 +87,10 @@ public struct TrackingEngine {
     private var navigationActive = false
     private var pendingInkEnd = false
     private var pendingNavigationEnd = false
+    private var capture: InkCapture?
+    private var activeCaptureConfiguration: InkCapture.Configuration?
+    /// Strokes begun so far (the next stroke's ordinal).
+    private var strokeCount = 0
 
     private struct TipSample {
         var point: Vec2
@@ -167,6 +177,22 @@ public struct TrackingEngine {
         output.ink += updateInk(wantsDown: wantsDown, tipDesk: tipDesk, time: t)
         split("ink", &output.timings)
 
+        if let captureConfiguration = configuration.inkCapture {
+            if captureConfiguration != activeCaptureConfiguration {
+                capture = InkCapture(configuration: captureConfiguration)
+                activeCaptureConfiguration = captureConfiguration
+            }
+            let pen = InkCapturePen(
+                tip: tipDesk == nil ? nil : tip?.position, axis: tip?.axis, handIndex: tip?.handIndex ?? penIndex,
+                down: strokeActive, probability: estimate.probability,
+                strokeOrdinal: strokeActive ? strokeCount - 1 : nil)
+            output.capturedInk = capture?.update(frame, mapping: mapping, pen: pen)
+            split("capture", &output.timings)
+        } else if capture != nil {
+            capture = nil
+            activeCaptureConfiguration = nil
+        }
+
         // Gestures: while a stroke is active they see only idle hands and their events are dropped.
         let gestureRoles = strokeActive ? [HandRole](repeating: .idle, count: roles.count) : roles
         let navigation = gestureStage.update(frame, roles: gestureRoles, mapping: mapping)
@@ -208,6 +234,7 @@ public struct TrackingEngine {
         tipStage.reset()
         contactStage.reset()
         gestureStage.reset()
+        capture?.reset()
     }
 
     // MARK: - Ink
@@ -234,6 +261,7 @@ public struct TrackingEngine {
         strokeFilter.reset()
         let began = strokeFilter.filter(first.point, at: first.time)
         strokeActive = true
+        strokeCount += 1
         missingTipFrames = 0
         lastInkPoint = began
         var events: [InkEvent] = [.began(began, time: first.time)]
