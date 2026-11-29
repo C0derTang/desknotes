@@ -21,6 +21,49 @@ import Testing
         #expect(score.intervals == InkOnsetScenario.strokes.count)
     }
 
+    /// Acceptance: the pen body and its shadow sit on fresh ink for many frames after it is laid (upstrokes under a
+    /// grey pen pointing at the user, lamp shadow up and to the right); onsets are dated to the laying, not the reveal.
+    @Test func datesInkHiddenUnderThePenToWhenItWasLaid() throws {
+        let frames = InkOnsetScenario.occludedFrames(seed: 1)
+        let score = try #require(InkOnsetScenario.score(frames))
+        let pixels = score.result.onsets.map { (x: $0.x, y: $0.y) }
+        let truth = InkOnsetScenario.trueOnsets(frames, pixels: pixels)
+        // How long the ink stayed hidden after it was laid: until its first clean sighting (or longer).
+        var hidden: [Double] = []
+        for (o, t) in zip(score.result.onsets, truth) {
+            guard let t else { continue }
+            let seen = o.seen >= 0 ? o.seen : frames.count
+            hidden.append(Double(seen - t))
+        }
+        let longHidden = Double(hidden.filter { $0 >= 8 }.count)
+        let hiddenShare = longHidden / Double(max(hidden.count, 1))
+        let errors = score.onsetErrors.map { Double(abs($0)) }
+        let median = try #require(ReplayMetrics.percentile(errors, 0.5))
+        let within = Double(errors.filter { $0 <= 2 }.count)
+        let withinShare = within / Double(max(errors.count, 1))
+        print(
+            "ink onset occluded: hidden>=8 \(hiddenShare) onset median \(median) within2 \(withinShare) F1 \(score.f1)")
+        #expect(hiddenShare >= 0.2)
+        #expect(errors.count >= 300)
+        #expect(median <= 1)
+        #expect(withinShare >= 0.95)
+        #expect(score.f1 >= 0.9)
+        #expect(score.intervals == InkOnsetScenario.occludedStrokes.count)
+    }
+
+    @Test func dropsInkRevealedWellAfterTheInkAroundIt() {
+        var onsets: [InkPixelOnset] = []
+        for x in 0..<10 {
+            for y in 0..<3 { onsets.append(InkPixelOnset(x: x, y: y, frame: 20 + x / 3, seen: 20 + x / 3)) }
+        }
+        // A 2-pixel group in the middle of the stroke, dated 15 frames late.
+        onsets.append(InkPixelOnset(x: 4, y: 3, frame: 36, seen: 36))
+        onsets.append(InkPixelOnset(x: 5, y: 3, frame: 36, seen: 36))
+        let kept = InkOnsetLabeler.agreeingOnsets(onsets, radius: 4, frames: 3, fraction: 0.25)
+        #expect(kept.count == 30)
+        #expect(kept.allSatisfy { $0.frame < 30 })
+    }
+
     /// Like the pan/zoom recording: a hand moves over ink that was already there when the recording started.
     @Test func handOverOldInkLabelsNothing() {
         var frames = Scenarios.onePointerPan(from: Vec2(0.3, 0.5), to: Vec2(0.6, 0.45), frames: 30, fps: 30, seed: 4)

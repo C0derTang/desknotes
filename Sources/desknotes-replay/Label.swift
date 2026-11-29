@@ -137,13 +137,19 @@ private func writeAnnotated(_ image: BGRAImage, to url: URL, draw: (CGContext) -
     guard CGImageDestinationFinalize(dest) else { throw RecordingError.imageEncodingFailed }
 }
 
-/// `label synthetic`: labels synthetic writing recordings (wood and paper desks, `--seeds N`) and prints their
-/// accuracy against the renderer's ground truth.
+/// `label synthetic`: labels synthetic writing recordings (wood and paper desks, and the paper scene where the pen
+/// and its shadow sit on fresh ink; `--seeds N`) and prints their accuracy against the renderer's ground truth,
+/// including per-pixel onset errors in frames.
 func runSyntheticLabelCommand(_ options: ReplayOptions) {
     var rows: [RunResult] = []
-    for desk in ["wood", "paper"] {
+    for desk in ["wood", "paper", "occluded"] {
         for seed in 1...UInt64(options.seeds) {
-            let frames = InkOnsetScenario.frames(desk: desk == "wood" ? .wood(seed: seed) : .paper, seed: seed)
+            let frames: [ScenarioFrame]
+            switch desk {
+            case "wood": frames = InkOnsetScenario.frames(desk: .wood(seed: seed), seed: seed)
+            case "paper": frames = InkOnsetScenario.frames(desk: .paper, seed: seed)
+            default: frames = InkOnsetScenario.occludedFrames(seed: seed)
+            }
             guard let s = InkOnsetScenario.score(frames) else { continue }
             var m: [String: Double] = [
                 "contact_p": s.precision, "contact_r": s.recall, "contact_f1": s.f1,
@@ -151,6 +157,11 @@ func runSyntheticLabelCommand(_ options: ReplayOptions) {
             ]
             m["tip_err_median_px"] = s.tipMedian
             m["tip_err_p95_px"] = s.tipP95
+            let absErrors = s.onsetErrors.map { Double(abs($0)) }
+            m["onset_err_median"] = ReplayMetrics.percentile(absErrors, 0.5)
+            m["onset_err_p90"] = ReplayMetrics.percentile(absErrors, 0.9)
+            let within = Double(absErrors.filter { $0 <= 2 }.count)
+            m["onset_within_2"] = absErrors.isEmpty ? 0 : within / Double(absErrors.count)
             rows.append(RunResult(name: "\(desk)-\(seed)", frames: frames.count, metrics: m))
         }
     }
@@ -163,5 +174,6 @@ func runSyntheticLabelCommand(_ options: ReplayOptions) {
         columns: [
             ("contact_p", "P", 3), ("contact_r", "R", 3), ("contact_f1", "F1", 3), ("intervals", "intervals", 0),
             ("tip_frames", "tips", 0), ("tip_err_median_px", "tip med px", 2), ("tip_err_p95_px", "tip p95 px", 2),
+            ("onset_err_median", "onset med", 1), ("onset_err_p90", "onset p90", 1), ("onset_within_2", "onset<=2", 3),
         ])
 }
