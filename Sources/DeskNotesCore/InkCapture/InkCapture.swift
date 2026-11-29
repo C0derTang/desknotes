@@ -72,8 +72,10 @@ public struct InkCapturePen: Sendable, Equatable {
 /// Work is per square tile (`tileSize` raster pixels): every frame, the tiles touching the visit corridor around the
 /// pen; a budget of tiles the pen visited recently (`retainFrames`), round-robin, so ink revealed when the hand moves
 /// off is found; and a budget of tiles over the whole page, round-robin, to keep the reference fresh. Tiles with
-/// undecided new ink are also read every few frames (`pendingInterval`): readings near the pen do not count, so
-/// without them fresh ink would wait for the round-robin and a stray clean reading in between would undo it. Storage (about
+/// undecided new ink on blank page are also read every few frames (`pendingInterval`): readings near the pen do not
+/// count, so without them fresh ink would wait for the round-robin and a stray clean
+/// reading in between would undo it. Those extra readings only advance new ink on blank page (no dark reference
+/// structure nearby) and reset runs; they leave clean times, the reference and the alignment structure alone. Storage (about
 /// 21 bytes per raster pixel) is allocated once; per frame only those tiles are sampled (bilinear, through the desk
 /// mapping). Pure and deterministic.
 public struct InkCapture: Sendable {
@@ -331,7 +333,7 @@ public struct InkCapture: Sendable {
         let pending = pendingTiles(excluding: tilesToProcess, now: now)
         for t in tilesToProcess where processTile(t, context, credits: &credits) { tiles.append(tileContents(t)) }
         var pendingContext = context
-        pendingContext.keepStructure = true
+        pendingContext.extraReading = true
         for t in pending where processTile(t, pendingContext, credits: &credits) { tiles.append(tileContents(t)) }
         guard !tiles.isEmpty || !credits.isEmpty else { return nil }
         return CapturedInkUpdate(

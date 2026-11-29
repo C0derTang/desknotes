@@ -15,9 +15,10 @@ extension InkCapture {
         var confirmRadius: Double
         /// Whether this frame's readings may count toward and decide new ink (not while the page is moving).
         var judging: Bool
-        /// Leave the alignment structure of blank and old pixels alone (a pending tile's extra reading: the regular
-        /// schedule sets it).
-        var keepStructure = false
+        /// A pending tile's extra reading: it only advances new ink on blank page (no dark reference structure nearby)
+        /// and resets runs on clean readings; it leaves the clean times, the reference and the alignment structure to
+        /// the regular schedule (on a misaligned frame the edges of old ink read as new).
+        var extraReading = false
     }
 
     /// Samples and judges tile `t` (page raster) and adds its drift evidence; returns whether any ink was captured.
@@ -129,7 +130,7 @@ extension InkCapture {
         let cleanRatio = c.cleanRatio
         let cleanMax = c.cleanMaxRatio
         let cleanRidge = c.cleanRidge
-        let keepStructure = context.keepStructure
+        let extra = context.extraReading
         let confirm = c.confirmReadings
         let darken = c.darkenRate
         let brighten = c.brightenRate
@@ -172,10 +173,17 @@ extension InkCapture {
                                     }
                                 }
                                 if rim || (ridge >= minRidge && qc <= newRatio) {
+                                    // Only new ink on blank page keeps the tile pending or counts on an extra
+                                    // reading: dark reference structure nearby may be old ink seen a pixel off.
+                                    let onBlank =
+                                        (pending && !extra)
+                                        || Self.blankAround(
+                                            px, x: x, y: y, width: w, height: h, radius: d, ratio: newRatio)
+                                    if extra, !onBlank { continue }
+                                    if onBlank { pending = true }
                                     let level = UInt8(min(max(qc * 255, 0), 255))
                                     if px[g].run == 0 { px[g].firstDark = now }
                                     px[g].darkest = min(px[g].darkest, level)
-                                    pending = true
                                     // Only readings away from the pen confirm: near it, the nib, its cone and the
                                     // apex of its shadow are thin dark lines too.
                                     let dx = Double(x) + 0.5 - penX
@@ -205,9 +213,7 @@ extension InkCapture {
                                         px[g].reference = v
                                         px[g].run = 0
                                         px[g].darkest = 255
-                                        if !keepStructure, px[g].structure == 0 {
-                                            px[g].structure = UInt8(min(max(v, 1), 255))
-                                        }
+                                        if px[g].structure == 0 { px[g].structure = UInt8(min(max(v, 1), 255)) }
                                     }
                                     continue
                                 }
@@ -220,9 +226,14 @@ extension InkCapture {
                                     qc >= cleanRatio && ridge < cleanRidge
                                     && RidgeFilter.contrast(cur, ci, rawOffsets) < cleanRidge
                                 let isClean = blank && qc <= cleanMax
-                                if blank, !keepStructure, px[g].structure == 0 {
-                                    px[g].structure = UInt8(min(max(v, 1), 255))
+                                if extra {
+                                    if isClean {
+                                        px[g].run = 0
+                                        px[g].darkest = 255
+                                    }
+                                    continue
                                 }
+                                if blank, px[g].structure == 0 { px[g].structure = UInt8(min(max(v, 1), 255)) }
                                 if isClean {
                                     px[g].clean = now
                                     px[g].run = 0
@@ -242,6 +253,25 @@ extension InkCapture {
         }
         if pending { tilePending[t] = now }
         return changed
+    }
+
+    /// Whether the references within `radius` of (`x`, `y`) hold no dark structure: none at most `ratio` of the
+    /// brightest (at the new-ink ratio, printed rules count as blank and old ink does not).
+    static func blankAround(
+        _ px: UnsafeMutableBufferPointer<PixelState>, x: Int, y: Int, width w: Int, height h: Int, radius r: Int,
+        ratio: Float
+    ) -> Bool {
+        var lo = Float.greatestFiniteMagnitude
+        var hi: Float = 0
+        for yy in max(y - r, 0)...min(y + r, h - 1) {
+            for xx in max(x - r, 0)...min(x + r, w - 1) {
+                let v = px[yy * w + xx].reference
+                guard v >= 0 else { return false }
+                lo = min(lo, v)
+                hi = max(hi, v)
+            }
+        }
+        return lo >= ratio * hi
     }
 
     /// Samples the frame's luma into `current` (`width × height`, row-major) at desk-raster pixels starting at
