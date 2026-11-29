@@ -257,9 +257,19 @@ private struct SyntheticHand {
 // MARK: - HandRoleClassifier
 
 @Suite struct HandRoleClassifierTests {
+    /// Landmark noise levels: both in release builds, only the stronger one in debug builds (the CI gate; every frame
+    /// runs the image pen-evidence scan, about 45 s per level).
+    static let noiseFractions: [Double] = {
+        #if DEBUG
+            return [0.05]
+        #else
+            return [0.025, 0.05]
+        #endif
+    }()
+
     /// Every pose × rotation 0…330° × palm 60–200 px × both hands, 15 noisy frames per sequence.
     /// Landmark noise σ = `noiseFraction` × palm size (min 1 px), independently per joint and frame.
-    @Test(arguments: [0.025, 0.05])
+    @Test(arguments: Self.noiseFractions)
     func classificationAccuracyUnderRotationAndScale(noiseFraction: Double) {
         var rng = GestureRNG(state: 2024)
         let framesPerSequence = 15

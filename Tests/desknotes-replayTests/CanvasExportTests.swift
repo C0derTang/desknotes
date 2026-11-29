@@ -12,7 +12,7 @@ import Testing
         var canvas = CanvasReplay()
         for f in run.frames {
             let scene = SceneRenderer.render(f.spec)
-            canvas.add(engine.process(FrameInput(timestamp: f.timestamp, image: scene.image, hands: scene.hands)))
+            canvas.add(engine.process(scene.frame(at: f.timestamp)))
         }
         canvas.finish()
         return canvas

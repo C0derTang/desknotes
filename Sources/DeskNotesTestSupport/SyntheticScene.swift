@@ -184,6 +184,9 @@ public struct SceneSpec: Sendable {
 /// A rendered frame plus its ground truth.
 public struct RenderedScene: Sendable {
     public var image: BGRAImage
+    /// `image.luma()`, computed by the renderer alongside the image (pass it to `FrameInput`: converting in
+    /// `FrameInput.init` is one of the slowest steps of a debug test run).
+    public var luma: LumaImage
     /// Ground-truth landmarks (image space, top-left), consistent with the drawn hands; same order as the spec.
     public var hands: [HandObservation]
     /// Image space; with motion blur this is the end-of-exposure position (the leading end of the smear).
@@ -193,12 +196,21 @@ public struct RenderedScene: Sendable {
     /// True when the pen tip is on the desk (`height <= 0`).
     public var penTouching: Bool
 
-    /// Creates a rendered scene.
-    public init(image: BGRAImage, hands: [HandObservation], trueTip: Vec2?, trueTipShadow: Vec2?, penTouching: Bool) {
+    /// Creates a rendered scene; `luma` defaults to `image.luma()`.
+    public init(
+        image: BGRAImage, luma: LumaImage? = nil, hands: [HandObservation], trueTip: Vec2?, trueTipShadow: Vec2?,
+        penTouching: Bool
+    ) {
         self.image = image
+        self.luma = luma ?? image.luma()
         self.hands = hands
         self.trueTip = trueTip
         self.trueTipShadow = trueTipShadow
         self.penTouching = penTouching
+    }
+
+    /// The frame as the pipeline sees it at `timestamp`, with the rendered luma (`hands` defaults to the ground truth).
+    public func frame(at timestamp: TimeInterval, hands: [HandObservation]? = nil) -> FrameInput {
+        FrameInput(timestamp: timestamp, image: image, luma: luma, hands: hands ?? self.hands)
     }
 }
