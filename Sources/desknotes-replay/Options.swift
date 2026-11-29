@@ -24,6 +24,9 @@ struct ReplayOptions {
     var redetect = false
     var oracleTips = false
     var signalsOut: String?
+    var exportCanvas: String?
+    var exportCanvasEvery: Int?
+    var exportCanvasDir: String?
 
     static let usage = """
         usage:
@@ -33,6 +36,8 @@ struct ReplayOptions {
                                            [--redetect]  (re-run hand pose on the frame JPEGs, ignore hands.jsonl)
                                            [--oracle-tips]  (tips from --labels instead of the detector)
                                            [--dump-signals <file.csv>]  (per-frame contact signals)
+                                           [--export-canvas <file.png|file.svg>]  (final canvas, desk calibration applied)
+                                           [--export-canvas-every K <dir>]  (PNG snapshot every K frames)
           desknotes-replay label <dir> [--out labels.json] [--dump <outdir>] [--json]  (ground truth from ink onset)
           desknotes-replay label synthetic [--seeds N] [--json]  (labeler accuracy on synthetic writing)
           desknotes-replay bench
@@ -90,6 +95,13 @@ struct ReplayOptions {
             case "--redetect": o.redetect = true
             case "--oracle-tips": o.oracleTips = true
             case "--dump-signals": o.signalsOut = try value(arg)
+            case "--export-canvas": o.exportCanvas = try value(arg)
+            case "--export-canvas-every":
+                guard let k = Int(try value(arg)), k > 0 else {
+                    throw UsageError(message: "--export-canvas-every needs K > 0 and <dir>")
+                }
+                o.exportCanvasEvery = k
+                o.exportCanvasDir = try value(arg)
             case "--seconds":
                 guard let n = Double(try value(arg)), n > 0, n.isFinite else {
                     throw UsageError(message: "--seconds needs N > 0")
