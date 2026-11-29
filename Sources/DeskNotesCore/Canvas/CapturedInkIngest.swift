@@ -5,12 +5,14 @@ import Foundation
 ///
 /// - New pixels are found against a mirror of the engine's desk raster (updates carry whole tiles, and captured ink
 ///   never disappears), so each pixel is added once.
-/// - Owners: the engine reports per-stroke pixel counts, not which pixels, so each new pixel goes to the nearest
-///   credited stroke (desk distance to its tracked polyline, at most `maxCreditDistance`), greedily nearest first,
-///   within that stroke's count; the rest is page ink. Strokes are keyed by engine ordinal and mapped to canvas
-///   stroke ids, never by index into `CanvasDocument.strokes`.
+/// - Owners: the engine reports per-stroke pixel counts, not which pixels, and its credits can go to the wrong
+///   stroke (the next letter's). So the counts only set this update's budget: each new pixel goes to the nearest
+///   recent tracked stroke of all (desk distance to its polyline, at most `maxCreditDistance`) — credited or not, never
+///   to a farther credited one — nearest pixels first, while the budget lasts; the rest is page ink. Strokes are keyed
+///   by engine ordinal and mapped to canvas stroke ids, never by index into `CanvasDocument.strokes`.
 /// - Placement: credited ink is placed where the view showed desk space when its stroke began (where the stroke was
-///   drawn), page ink where it shows desk space now.
+///   drawn); page ink where the view showed it when the pen last passed by (`penSeen`, the last `penHistory`
+///   samples), else where it shows it now. Capture confirms ink late, often as the hand moves off and a pan starts.
 ///
 /// One instance per capture session: call `reset()` whenever the engine (and so its capture raster and, after a
 /// rebuild, its stroke numbering) was reset.
@@ -22,6 +24,8 @@ public struct CapturedInkIngest: Sendable {
         public var maxCreditDistance = 0.05
         /// Tracked strokes remembered per session (older ones get no more credit).
         public var maxStrokes = 64
+        /// Pen samples remembered for placing page ink (about 2 s at 30 fps).
+        public var penHistory = 60
 
         /// Default parameters.
         public init() {}
@@ -31,6 +35,13 @@ public struct CapturedInkIngest: Sendable {
         var id: UUID?
         var placement: CapturedInkPlacement
         var desk: [Vec2]
+        var lo: Vec2
+        var hi: Vec2
+    }
+
+    private struct PenSample: Sendable {
+        var desk: Vec2
+        var placement: CapturedInkPlacement
     }
 
     /// Tuning.
@@ -40,6 +51,7 @@ public struct CapturedInkIngest: Sendable {
     private var mirrorHeight = 0
     private var strokes: [Int: StrokeRecord] = [:]
     private var activeOrdinal: Int?
+    private var pen: [PenSample] = []
 
     /// Creates an empty ingest.
     public init(parameters: Parameters = Parameters()) {
@@ -53,12 +65,20 @@ public struct CapturedInkIngest: Sendable {
         mirrorHeight = 0
         strokes = [:]
         activeOrdinal = nil
+        pen = []
+    }
+
+    /// The pen (hover-filtered tip) was at desk point `desk` this frame, with desk space shown at `placement`.
+    public mutating func penSeen(at desk: Vec2, placement: CapturedInkPlacement) {
+        guard desk.x.isFinite, desk.y.isFinite else { return }
+        pen.append(PenSample(desk: desk, placement: placement))
+        if pen.count > parameters.penHistory { pen.removeFirst(pen.count - max(parameters.penHistory, 0)) }
     }
 
     /// The engine's stroke `ordinal` began at desk point `desk`, as canvas stroke `id` (nil when the canvas did not
     /// take it), drawn with desk space at `placement`.
     public mutating func strokeBegan(ordinal: Int, id: UUID?, at desk: Vec2, placement: CapturedInkPlacement) {
-        strokes[ordinal] = StrokeRecord(id: id, placement: placement, desk: [desk])
+        strokes[ordinal] = StrokeRecord(id: id, placement: placement, desk: [desk], lo: desk, hi: desk)
         activeOrdinal = ordinal
         if strokes.count > parameters.maxStrokes, let oldest = strokes.keys.min() { strokes[oldest] = nil }
     }
@@ -66,13 +86,16 @@ public struct CapturedInkIngest: Sendable {
     /// The active engine stroke moved to desk point `desk`.
     public mutating func strokeMoved(to desk: Vec2) {
         guard let k = activeOrdinal else { return }
-        strokes[k]?.desk.append(desk)
+        guard strokes[k] != nil else { return }
+        strokes[k]!.desk.append(desk)
+        strokes[k]!.lo = Vec2(min(strokes[k]!.lo.x, desk.x), min(strokes[k]!.lo.y, desk.y))
+        strokes[k]!.hi = Vec2(max(strokes[k]!.hi.x, desk.x), max(strokes[k]!.hi.y, desk.y))
     }
 
     /// The active engine stroke ended.
     public mutating func strokeEnded() { activeOrdinal = nil }
 
-    /// The canvas patches for `update`; page ink is placed at `placement`.
+    /// The canvas patches for `update`; page ink the pen did not pass by recently is placed at `placement`.
     public mutating func ingest(_ update: CapturedInkUpdate, placement: CapturedInkPlacement) -> [CapturedInkPatch] {
         let w = update.rasterWidth
         let h = update.rasterHeight
@@ -103,8 +126,9 @@ public struct CapturedInkIngest: Sendable {
         var patches: [CapturedInkPatch] = []
         for (i, pixel) in fresh.enumerated() {
             let record = owners[i].flatMap { strokes[$0] }
+            let site = record?.placement ?? pagePlacement(pixel.index, width: w, height: h) ?? placement
             let patch = CapturedInkPatch(
-                placement: record?.placement ?? placement, rasterWidth: w, rasterHeight: h, strokeID: record?.id)
+                placement: site, rasterWidth: w, rasterHeight: h, strokeID: record?.id)
             if let k = patches.firstIndex(where: { $0.canMerge(with: patch) }) {
                 patches[k].pixels.append(pixel.index)
                 patches[k].alpha.append(pixel.alpha)
@@ -118,34 +142,55 @@ public struct CapturedInkIngest: Sendable {
         return patches
     }
 
-    /// Engine ordinal per pixel (nil = page ink).
+    /// Engine ordinal per pixel (nil = page ink): the nearest recent stroke within `maxCreditDistance`, nearest
+    /// pixels first, for as many pixels as the engine credited in total.
     private func assignOwners(_ pixels: [Int32], credits: [Int: Int], width w: Int, height h: Int) -> [Int?] {
         var owners = [Int?](repeating: nil, count: pixels.count)
-        let credited = credits.filter { $0.value > 0 && strokes[$0.key] != nil }
-        guard !credited.isEmpty else { return owners }
+        var budget = credits.values.reduce(0) { $0 + max($1, 0) }
+        guard budget > 0, !strokes.isEmpty else { return owners }
         let maxDistance = parameters.maxCreditDistance * Double(w)
         let scale = Vec2(Double(w), Double(h))
-        var pairs: [(distance: Double, pixel: Int, ordinal: Int)] = []
-        for (ordinal, _) in credited {
-            let line = strokes[ordinal]!.desk.map { $0 * scale }
-            for (i, p) in pixels.enumerated() {
-                let point = Vec2(Double(Int(p) % w) + 0.5, Double(Int(p) / w) + 0.5)
-                let d = Self.distance(from: point, to: line)
-                if d <= maxDistance { pairs.append((d, i, ordinal)) }
+        let lines = strokes.keys.sorted().map { k in
+            (
+                ordinal: k, line: strokes[k]!.desk.map { $0 * scale }, lo: strokes[k]!.lo * scale,
+                hi: strokes[k]!.hi * scale
+            )
+        }
+        var nearest: [(distance: Double, pixel: Int, ordinal: Int)] = []
+        for (i, p) in pixels.enumerated() {
+            let point = Vec2(Double(Int(p) % w) + 0.5, Double(Int(p) / w) + 0.5)
+            var best = maxDistance
+            var owner: Int?
+            for s in lines {
+                guard point.x >= s.lo.x - best, point.x <= s.hi.x + best, point.y >= s.lo.y - best,
+                    point.y <= s.hi.y + best
+                else { continue }
+                let d = Self.distance(from: point, to: s.line)
+                if d <= best {
+                    best = d
+                    owner = s.ordinal
+                }
             }
+            if let owner { nearest.append((best, i, owner)) }
         }
-        pairs.sort { a, b in
-            if a.distance != b.distance { return a.distance < b.distance }
-            if a.ordinal != b.ordinal { return a.ordinal < b.ordinal }
-            return a.pixel < b.pixel
-        }
-        var remaining = credited
-        for pair in pairs where owners[pair.pixel] == nil {
-            guard let left = remaining[pair.ordinal], left > 0 else { continue }
+        nearest.sort { a, b in a.distance != b.distance ? a.distance < b.distance : a.pixel < b.pixel }
+        for pair in nearest {
+            guard budget > 0 else { break }
             owners[pair.pixel] = pair.ordinal
-            remaining[pair.ordinal] = left - 1
+            budget -= 1
         }
         return owners
+    }
+
+    /// Placement of the most recent pen sample within `maxCreditDistance` of page pixel `index`, if any.
+    private func pagePlacement(_ index: Int32, width w: Int, height h: Int) -> CapturedInkPlacement? {
+        let maxDistance = parameters.maxCreditDistance * Double(w)
+        let point = Vec2(Double(Int(index) % w) + 0.5, Double(Int(index) / w) + 0.5)
+        let scale = Vec2(Double(w), Double(h))
+        for sample in pen.reversed() where (sample.desk * scale).distance(to: point) <= maxDistance {
+            return sample.placement
+        }
+        return nil
     }
 
     /// Distance from `p` to the polyline `line` (raster pixels).

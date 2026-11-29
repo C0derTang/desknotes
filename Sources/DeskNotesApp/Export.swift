@@ -26,7 +26,9 @@ enum Export {
         let size = hi - lo
         let (layers, shown) = doc.exportContent()
         let sheets = layers.compactMap { layer in
-            CapturedInkRenderCache.image(layer).map { CapturedInkRenderCache.Sheet(layer: layer, image: $0) }
+            CapturedInkRenderCache.image(layer).map {
+                CapturedInkRenderCache.Sheet(canvasMin: layer.canvasMin, canvasMax: layer.canvasMax, image: $0)
+            }
         }
         let content = Canvas { ctx, _ in
             ctx.fill(Path(CGRect(x: 0, y: 0, width: size.x, height: size.y)), with: .color(.white))

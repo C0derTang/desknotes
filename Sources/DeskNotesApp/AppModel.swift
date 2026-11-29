@@ -282,6 +282,7 @@ final class AppModel: ObservableObject {
             recordForCapture(event, ordinal: ordinal)
         }
         // Capture runs after the ink stage and before the gestures in the engine; keep that order here.
+        if let tip = snapshot.output.smoothedTipDesk { inkIngest.penSeen(at: tip, placement: deskPlacement) }
         if let update = snapshot.output.capturedInk {
             for patch in inkIngest.ingest(update, placement: deskPlacement) { document.addCapturedInk(patch) }
         }
@@ -519,9 +520,7 @@ final class AppModel: ObservableObject {
         var lo: Vec2?
         var hi: Vec2?
         var boxes = document.strokes.compactMap { $0.bounds }
-        for layer in inkCache.layers(for: document) {
-            boxes.append(Stroke.Bounds(min: layer.canvasMin, max: layer.canvasMax))
-        }
+        if let ink = inkCache.inkBounds(for: document) { boxes.append(ink) }
         for b in boxes {
             lo = lo.map { Vec2(min($0.x, b.min.x), min($0.y, b.min.y)) } ?? b.min
             hi = hi.map { Vec2(max($0.x, b.max.x), max($0.y, b.max.y)) } ?? b.max

@@ -26,6 +26,7 @@ private struct InkHarness {
         for (i, p) in desk.enumerated() {
             let event: InkEvent = i == 0 ? .began(p, time: 0) : .moved(p, time: Double(i))
             doc.apply(event, viewport: viewport, viewSize: Self.viewSize, color: .black, width: 3)
+            ingest.penSeen(at: p, placement: placement)
             if i == 0 {
                 ingest.strokeBegan(ordinal: ordinal, id: doc.activeStroke?.id, at: p, placement: placement)
             } else {
@@ -84,7 +85,7 @@ private struct InkHarness {
         #expect(h.visibleInk == first)
     }
 
-    @Test func creditsGoToTheNearestCreditedStrokeWithinItsCount() {
+    @Test func creditsAreABudgetForTheNearestStrokes() {
         var h = InkHarness()
         let a = h.trackedStroke([Vec2(0.2, 0.3), Vec2(0.3, 0.3)])
         let b = h.trackedStroke([Vec2(0.2, 0.6), Vec2(0.3, 0.6)])
@@ -101,8 +102,8 @@ private struct InkHarness {
         let ownedA = owned[idA] ?? 0
         let ownedB = owned[idB] ?? 0
         let page = owned[nil] ?? 0
-        #expect(ownedA == 50)
-        #expect(ownedB == 30)
+        let total = ownedA + ownedB
+        #expect(total == 80)
         #expect(page > 100)
         // Every pixel given to A lies on A's line (y = 0.3), every pixel given to B on B's.
         for patch in h.doc.capturedInk {
@@ -112,6 +113,21 @@ private struct InkHarness {
                 if patch.strokeID == idB { #expect(abs(y - 0.6) < 0.01) }
             }
         }
+    }
+
+    /// The engine credits ink to a stroke, but another (uncredited) stroke lies right under it: the ink goes to the
+    /// nearer stroke, never to the farther credited one.
+    @Test func inkNeverGoesToAFartherCreditedStroke() {
+        var h = InkHarness()
+        h.trackedStroke([Vec2(0.30, 0.40), Vec2(0.30, 0.50)])
+        let next = h.trackedStroke([Vec2(0.32, 0.40), Vec2(0.32, 0.50)])
+        _ = h.capture([Vec2(0.30, 0.40), Vec2(0.30, 0.50)], credits: [next: 10_000])
+        let nextID = h.doc.strokes[1].id
+        let firstID = h.doc.strokes[0].id
+        let toNext = h.doc.capturedInk.filter { $0.strokeID == nextID }.count
+        let toFirst = h.doc.capturedInk.filter { $0.strokeID == firstID }.reduce(0) { $0 + $1.pixels.count }
+        #expect(toNext == 0)
+        #expect(toFirst > 50)
     }
 
     @Test func farInkIsPageInkEvenWhenCredited() {
@@ -178,18 +194,24 @@ private struct InkHarness {
         #expect(before == after)
     }
 
-    /// Page ink (uncredited) lands where the view shows desk space at capture time: a desk point written before
-    /// and one captured after a pan map like tracked ink at those times.
-    @Test func pageInkUsesTheViewportAtCapture() throws {
+    /// Capture confirms ink late, often after the hand moved off and a pan started: page ink goes where the view showed
+    /// desk space when the pen was there, not where it shows it at capture.
+    @Test func pageInkConfirmedAfterAPanLandsWhereItWasWritten() throws {
         var h = InkHarness()
-        h.viewport.pan(byView: Vec2(-200, 0))
-        _ = h.capture([Vec2(0.5, 0.5), Vec2(0.6, 0.5)])
-        let layer = try #require(h.doc.capturedInkLayers().first)
-        let expected = h.viewport.toCanvas(Vec2(0.5, 0.5) * InkHarness.viewSize)
-        let dx = abs(layer.canvasMin.x - expected.x)
-        let dy = abs(layer.canvasMin.y - expected.y)
-        #expect(dx < 1.0)
-        #expect(dy < 1.0)
+        let desk = [Vec2(0.5, 0.5), Vec2(0.6, 0.5)]
+        let before = h.placement
+        // Written while the tracker saw no pen-down (no stroke recorded), only the hovering pen.
+        for p in desk { h.ingest.penSeen(at: p, placement: h.placement) }
+        h.viewport.pan(byView: Vec2(-200, 40))
+        h.viewport.zoom(by: 1.5, anchorView: Vec2(100, 100))
+        _ = h.capture(desk)
+        let patch = try #require(h.doc.capturedInk.first)
+        #expect(patch.strokeID == nil)
+        #expect(patch.placement == before)
+        // Ink the pen never came near: the current view.
+        _ = h.capture([Vec2(0.1, 0.9), Vec2(0.15, 0.9)])
+        let last = try #require(h.doc.capturedInk.last)
+        #expect(last.placement == h.placement)
     }
 }
 
@@ -304,16 +326,39 @@ private struct InkHarness {
     /// so it must stay visible.
     @Test func misCreditedStrokeStaysVisible() {
         var h = InkHarness()
-        let first = h.trackedStroke([Vec2(0.20, 0.5), Vec2(0.22, 0.45)])
+        h.trackedStroke([Vec2(0.20, 0.5), Vec2(0.22, 0.45)])
         let next = h.trackedStroke([Vec2(0.24, 0.5), Vec2(0.29, 0.43)])
         _ = h.capture([Vec2(0.20, 0.5), Vec2(0.22, 0.45)], credits: [next: 10_000])
-        #expect(first == 0)
         let nextID = h.doc.strokes[1].id
-        let owned = h.doc.capturedInk.filter { $0.strokeID == nextID }.reduce(0) { $0 + $1.pixels.count }
-        #expect(owned > 20)
         #expect(h.doc.strokeRemaindersOverCapturedInk()[nextID] == nil)
+        // The ink went to the stroke it lies on, which is replaced by it; the next stroke is drawn whole.
         let shown = h.doc.strokesShownOverCapturedInk()
-        #expect(shown.count == 2)
+        #expect(shown.count == 1)
+        #expect(shown.first?.id == nextID)
+        #expect(shown.first?.points.count == 2)
+    }
+
+    /// Reviewer probe: an "h" leg whose ink was captured, an "i" `gap` raster pixels to its right with no ink of its
+    /// own, the leg's ink credited to the "i". Every "i" point must stay drawn; the leg is replaced.
+    @Test(arguments: [6, 8, 10, 12, 16, 20])
+    func neighborsInkNeverHidesAStroke(gap: Int) {
+        var h = InkHarness()
+        let w = Double(InkHarness.rasterW)
+        let legX = 0.4
+        let iX = legX + Double(gap) / w
+        let leg = (0...10).map { Vec2(legX, 0.40 + 0.01 * Double($0)) }
+        let dot = (0...10).map { Vec2(iX, 0.42 + 0.008 * Double($0)) }
+        h.trackedStroke(leg)
+        let i = h.trackedStroke(dot)
+        _ = h.capture([leg[0], leg[10]], credits: [i: 10_000])
+        let iID = h.doc.strokes[1].id
+        let legID = h.doc.strokes[0].id
+        let remainders = h.doc.strokeRemaindersOverCapturedInk()
+        #expect(remainders[iID] == nil)
+        let shown = h.doc.strokesShownOverCapturedInk().filter { $0.id == iID }
+        let kept = shown.reduce(0) { $0 + $1.points.count }
+        #expect(kept == 11)
+        #expect(remainders[legID] == [])
     }
 
     @Test func uncreditedStrokesStay() {
@@ -351,5 +396,20 @@ private struct InkHarness {
         #expect(paths == 2)
         #expect(svg.contains("stroke-linecap"))
         #expect(svg.contains("fill=\"rgba(0,0,0,"))
+        // The ink path starts at the layer's top-left inked pixel, relative to the export origin: the line's first
+        // pixel is the crop's corner.
+        let corner = layer.canvasMin - bounds.min
+        let start = "M\(Self.svgNumber(corner.x)) \(Self.svgNumber(corner.y))h"
+        #expect(svg.contains(start))
+        let cell = layer.pixelSize
+        let runWidth = Self.svgNumber(Double(layer.width) * cell.x)
+        #expect(svg.contains("h\(runWidth)v"))
+    }
+
+    /// `SVGExport`'s number format (3 decimals, integers without a fraction).
+    private static func svgNumber(_ v: Double) -> String {
+        let r = (v * 1000).rounded() / 1000
+        if r == r.rounded() { return String(Int(r)) }
+        return String(r)
     }
 }

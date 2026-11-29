@@ -33,8 +33,8 @@ enum CanvasRenderer {
 
     /// Draws captured ink (a canvas-space image) through `viewport`, so it pans and zooms with the strokes.
     static func drawInk(_ sheet: CapturedInkRenderCache.Sheet, in ctx: inout GraphicsContext, viewport: Viewport) {
-        let lo = viewport.toView(sheet.layer.canvasMin)
-        let hi = viewport.toView(sheet.layer.canvasMax)
+        let lo = viewport.toView(sheet.canvasMin)
+        let hi = viewport.toView(sheet.canvasMax)
         let rect = CGRect(x: lo.x, y: lo.y, width: hi.x - lo.x, height: hi.y - lo.y)
         ctx.draw(Image(decorative: sheet.image, scale: 1).interpolation(.high), in: rect)
     }
@@ -114,7 +114,7 @@ struct CanvasView: View {
                     .allowsHitTesting(false)
                 InputCaptureView(model: model)
                 if model.document.strokes.isEmpty && model.document.activeStroke == nil
-                    && model.inkCache.layers(for: model.document).isEmpty
+                    && !model.inkCache.hasInk(model.document)
                 {
                     VStack(spacing: 6) {
                         Image(systemName: "pencil.tip").font(.system(size: 28, weight: .light))

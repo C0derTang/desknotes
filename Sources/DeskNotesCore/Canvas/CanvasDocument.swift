@@ -17,6 +17,10 @@ public struct CanvasDocument: Sendable, Codable, Equatable {
     public private(set) var capturedInk: [CapturedInkPatch]
     /// Changes whenever the committed strokes or the visible captured ink change (render caches key on it).
     public private(set) var revision: Int
+    /// Changes whenever captured ink is removed, hidden or shown again, or strokes are removed (undo, redo, clear,
+    /// cancel). While it stays the same, strokes and captured ink only grow: new strokes are appended, and new ink is
+    /// appended to `capturedInk` or to the pixels of one of its patches, so caches can update incrementally.
+    public private(set) var capturedInkEpoch: Int
     private var undoStack: [Change]
     private var redoStack: [Change]
 
@@ -26,6 +30,7 @@ public struct CanvasDocument: Sendable, Codable, Equatable {
         activeStroke = nil
         capturedInk = []
         revision = 0
+        capturedInkEpoch = 0
         undoStack = []
         redoStack = []
     }
@@ -62,6 +67,7 @@ public struct CanvasDocument: Sendable, Codable, Equatable {
         activeStroke = nil
         pruneUnreachableInk()
         revision += 1
+        capturedInkEpoch += 1
     }
 
     public var canUndo: Bool { !undoStack.isEmpty }
@@ -78,6 +84,7 @@ public struct CanvasDocument: Sendable, Codable, Equatable {
         }
         redoStack.append(change)
         revision += 1
+        capturedInkEpoch += 1
     }
 
     /// Re-applies the most recently undone change.
@@ -93,6 +100,7 @@ public struct CanvasDocument: Sendable, Codable, Equatable {
             strokes = []
         }
         revision += 1
+        capturedInkEpoch += 1
     }
 
     /// Removes all strokes, captured ink (and any active stroke) as one undoable step; no-op if there is nothing.
@@ -101,12 +109,14 @@ public struct CanvasDocument: Sendable, Codable, Equatable {
             activeStroke = nil
             pruneUnreachableInk()
             revision += 1
+            capturedInkEpoch += 1
         }
         guard !strokes.isEmpty || capturedInk.contains(where: { $0.strokeID == nil }) else { return }
         undoStack.append(.cleared(strokes, pageInk: takePageInk()))
         strokes = []
         dropRedo()
         revision += 1
+        capturedInkEpoch += 1
     }
 
     // MARK: Captured ink
@@ -154,7 +164,9 @@ public struct CanvasDocument: Sendable, Codable, Equatable {
     private mutating func pruneUnreachableInk() {
         guard capturedInk.contains(where: { $0.strokeID != nil }) else { return }
         let reachable = reachableStrokeIDs()
+        let before = capturedInk.count
         capturedInk.removeAll { patch in patch.strokeID.map { !reachable.contains($0) } ?? false }
+        if capturedInk.count != before { capturedInkEpoch += 1 }
     }
 
     /// Strokes on the canvas, in progress, or restorable by undo / redo.
