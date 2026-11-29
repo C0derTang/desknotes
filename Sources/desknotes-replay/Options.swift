@@ -40,8 +40,8 @@ struct ReplayOptions {
           desknotes-replay live --seconds N [--camera <name-substring>] [--calibration <json>] [--json]
         labels.json: {"intervals": [{"start": t0, "end": t1}], "tips": [{"t": t, "x": nx, "y": ny}]}
           (recording timestamps, image-space tips) or a bare [{"start", "end"}] array.
-          Label starts are the first new-ink frame minus 1 (estimated touch), ends the last new-ink frame, tips are
-          dated 1.2 frames before their ink appeared. --label-tolerance K (default 1) ignores the K frames on each
+          Label starts are the first new-ink frame (ink dated to when it was laid) minus 1, ends the last new-ink
+          frame, tips are dated 1.2 frames before their ink was first seen clean. --label-tolerance K (default 1) ignores the K frames on each
           side of every labeled start/end when scoring contact; tips are compared at the same timestamp.
         """
 
