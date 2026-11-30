@@ -83,10 +83,10 @@ extension InkCapture {
     static let unexplainedSlowdown: Float = 10
 
     /// Basins: how much more shifting an alignment by `basinStep` raster pixels along x or y costs (the curvature). A
-    /// jump candidate needs a curvature of at least `basinRatio`; the frame's own fine step is off any basin (misaligned
-    /// by more than the structure is wide, so nothing fits) when its curvature's excess over 1 is below `basinShare`
-    /// of the median excess over the last `curvatureWindow` frames without a sudden mismatch (real pages are blurrier
-    /// than synthetic ones, and their basins shallower).
+    /// jump candidate needs a curvature of at least `basinRatio`; the frame's own fine step is off any basin
+    /// (misaligned by more than the structure is wide, so nothing fits) when its curvature's excess over 1 is below
+    /// `basinShare` of the median excess over the last `curvatureWindow` frames without a sudden mismatch (real pages
+    /// are blurrier than synthetic ones, and their basins shallower).
     static let basinStep = 2.0
     static let basinRatio: Float = 1.3
     static let basinShare = 0.15
@@ -98,16 +98,26 @@ extension InkCapture {
     static let seedSpacing = 6.0
     static let candidateSpread: Float = 3
 
+    /// Anchor tiles: when a frame's points say little about x (below `anchorNeed`, their squared x gradients summed,
+    /// each at most `anchorCap`), the `anchorTiles` other tiles whose structure says most about x (a margin, captured
+    /// ink) add points too. Only points at least as steep along x as along y, and only their x gradient counts
+    /// (captured ink also carries the lag the drift had in y when it was laid; y is the rules').
+    static let anchorTiles = 2
+    static let anchorNeed: Float = 0.3
+    static let anchorCap: Float = 0.01
+
     /// Frame counts (`jumpWindow`, `doubtWindow`, `calmFrames`) are frames at 30 fps: each counts as `referenceStep`
-    /// seconds of `FrameInput.timestamp`, so a slower camera waits as long (one frame's step is at most `maxFrameStep`).
+    /// seconds of `FrameInput.timestamp`, so a slower camera waits as long (one frame's step is at most `maxFrameStep`;
+    /// a timestamp that repeats or goes back counts as one `referenceStep`).
     static let referenceStep = 1.0 / 30
     static let maxFrameStep = 0.2
 
     /// A jump is applied once `jumpVotes` frames within the last `jumpWindow` found targets within `jumpAgreement`
-    /// raster pixels of each other, with a total gain at least `dominance` times that of the best cluster elsewhere.
-    /// A candidate whose cost is flat along x (rules run across the page and fix only y: such a shift matches them and
-    /// little else) does not vote, and its frame is not judged.
+    /// raster pixels of each other, with a total gain of at least `jumpScore` and at least `dominance` times that of
+    /// the best cluster elsewhere. A candidate whose cost is flat along x (rules run across the page and fix only y:
+    /// such a shift matches them and little else) does not vote, and its frame is not judged.
     static let jumpVotes = 3
+    static let jumpScore: Float = 2
     static let jumpWindow = 8
     /// ... or within the last `doubtWindow` while in doubt (see `align`): a knock seen mostly on repeating rules yields
     /// a candidate only now and then.
@@ -131,6 +141,13 @@ extension InkCapture {
     static let calmFrames = 10
     static let calmExcess = 2 * Double(basinRatio - 1)
 
+    /// Frames with too few points to check the registration keep the last verdict for this long (seconds), then are
+    /// judged on the smoothed drift: on a blank page nothing may ever check it again.
+    static let maxCarry = 0.3
+    /// After this long (seconds) without a judged frame nothing the search can reach explains the mismatch: it becomes
+    /// the norm, so capture never stays off.
+    static let maxUnjudged = 1.0
+
     /// Largest |log residual| one alignment point contributes.
     static let alignResidualClamp: Float = 0.2
 
@@ -138,10 +155,12 @@ extension InkCapture {
     /// frames settle) and whether the frame may be judged at all.
     ///
     /// Points: every other pixel of the `tiles` whose frozen structure (rules, margin, holes, old and captured ink) has
-    /// a gradient, away from hands and the pen (`nearOccluders`) and from the fresh ink around the pen (`pen`, page
-    /// raster, within `freshRadius`). The cost of a shift is the robust (clamped) sum of squared log-luma residuals
-    /// frame − structure, each small block's mean residual removed (shadows and exposure scale luma, so they cancel in
-    /// log).
+    /// a gradient, away from hands and the pen (`nearOccluders`), from the fresh ink around the pen (`pen`, page
+    /// raster, within `freshRadius`) and from pixels showing ink not decided yet: without old ink, a few such points
+    /// outweigh every rule, and the cheapest shift is whichever moves them off the fresh ink. Frames whose points say
+    /// little about x add anchor tiles (see `anchorTiles`). The cost of a shift is the robust (clamped) sum of squared
+    /// log-luma residuals frame − structure, each small block's mean residual removed (shadows and exposure scale luma,
+    /// so they cancel in log).
     /// 1. Fine: `alignIterations` Lucas–Kanade steps δ = −A⁻¹ b (A = Σ g gᵀ, b = Σ g r), restricted to the directions
     ///    the points constrain (eigenvalue ≥ `minAlignEigen` per point: rules only fix the vertical), each at most a
     ///    pixel. What it explains (a slide, the page rocking by a pixel) is not a jump.
@@ -165,16 +184,23 @@ extension InkCapture {
         frameShift = .zero
         frameSure = true
         let t = frame.timestamp
-        frameStep = alignTime.map { min(max(t - $0, 0), Self.maxFrameStep) } ?? Self.referenceStep
+        let step = alignTime.map { t - $0 } ?? 0
+        frameStep = step > 0 ? min(step, Self.maxFrameStep) : Self.referenceStep
         alignTime = t
+        alignClock += frameStep
         guard c.alignSearch > 0 else { return (false, true) }
         gatherAlignPoints(
             tiles: tiles, frame: frame, mapping: mapping, nearOccluders: nearOccluders, pen: pen,
             freshRadius: freshRadius)
         let count = alignPoints.globalCount
         // Too few points to check the registration (a hand over most of the page): the frame keeps the last
-        // frame's verdict on the smoothed drift (whether it was in doubt, and whether the drift fit).
-        guard count >= max(c.minAlignPoints, 1) else { return (false, true) }
+        // frame's verdict on the smoothed drift (whether it was in doubt, and whether the drift fit), for `maxCarry`.
+        guard count >= max(c.minAlignPoints, 1) else {
+            carriedTime += frameStep
+            if carriedTime > Self.maxCarry { doubting = false }
+            return (false, true)
+        }
+        carriedTime = 0
         doubting = false
         let blocks = alignPoints.globalBlocks
         let luma = frame.luma
@@ -183,6 +209,10 @@ extension InkCapture {
         let fineCost = fine == .zero ? still : alignmentCost(fine, blocks: blocks, luma: luma)
         let explained = min(still, fineCost)
         let level = explained / Float(count)
+        if unjudgedTime > Self.maxUnjudged {
+            stillLevel = max(stillLevel, level)
+            doubtLevel = nil
+        }
         let sudden = level >= Self.jumpSurge * stillLevel
         // Whether the fine step lands in a basin, relative to how curved the cost usually is (real pages are blurrier
         // and their basins shallower than synthetic ones).
@@ -255,12 +285,19 @@ extension InkCapture {
         return (delta.length > c.settleStep, !(sudden && !inBasin))
     }
 
+    /// Whether the registration `align` found may be judged on (on some tile at least).
+    var registrationFits: Bool {
+        guard frameShift != .zero else { return !doubting || smoothFits }
+        return frameSure ? !doubting || ownFits : halves && (!doubting || halvesFit)
+    }
+
     /// Where tile `t` lies in this frame (page → desk raster pixels) and whether it may be judged (see `align`).
     func tileRegistration(_ t: Int) -> (drift: Vec2, judge: Bool) {
-        guard frameShift != .zero else { return (pageDrift, !doubting || smoothFits) }
+        let fits = registrationFits
+        guard frameShift != .zero else { return (pageDrift, fits) }
         // The frame's own step was measured from the drift before this frame's update.
-        if frameSure { return (priorDrift + frameShift, !doubting || ownFits) }
-        guard halves, !doubting || halvesFit else { return (pageDrift, false) }
+        if frameSure { return (priorDrift + frameShift, fits) }
+        guard fits else { return (pageDrift, false) }
         let x = (Double(t % tileColumns) + 0.5) * Double(configuration.tileSize)
         return (priorDrift + (x < splitX ? halfLeft : halfRight), true)
     }
@@ -344,7 +381,7 @@ extension InkCapture {
         _ candidates: [(d: Vec2, cost: Float)], blocks: [Int], luma: LumaImage, explained: Float
     ) -> Bool {
         let now = frameNumber
-        let nowTime = alignTime ?? 0
+        let nowTime = alignClock
         let frames = doubtLevel == nil ? Self.jumpWindow : Self.doubtWindow
         let window = Double(frames) * Self.referenceStep + 1e-6
         recentJumps.removeAll { nowTime - $0.time > window }
@@ -382,7 +419,7 @@ extension InkCapture {
         for cluster in clusters where cluster.center.distance(to: best.center) > 2 * Self.jumpAgreement {
             rival = max(rival, cluster.score)
         }
-        guard best.score >= Self.dominance * rival else { return false }
+        guard best.score >= Self.jumpScore, best.score >= Self.dominance * rival else { return false }
         pageDrift = best.center
         recentJumps.removeAll()
         return true
@@ -458,8 +495,8 @@ extension InkCapture {
         return result
     }
 
-    /// Collects this frame's alignment points (see `align`); the page-wide estimate uses at most `maxAlignPoints` of
-    /// them (every k-th block).
+    /// Collects this frame's alignment points (see `align`) from `tiles`, and from anchor tiles when those say little
+    /// about x (see `anchorTiles`); the page-wide estimate uses at most `maxAlignPoints` of them (every k-th block).
     private mutating func gatherAlignPoints(
         tiles: [Int], frame: FrameInput, mapping: any DeskMapping, nearOccluders: Occluders, pen: Vec2?,
         freshRadius: Double
@@ -475,7 +512,13 @@ extension InkCapture {
         let penY = pen?.y ?? -1e9
         let minGradient = c.minAlignGradient
         let table = Self.logTable
-        for t in tiles {
+        let ink = inkAlpha
+        let spell = Int32(c.pendingFrames)
+        for (k, t) in (tiles + anchorTiles(excluding: tiles)).enumerated() {
+            // Anchor tiles come after the frame's own, and only when those say little about x.
+            let anchor = k >= tiles.count
+            if k == tiles.count, xEvidence(from: 0) >= Self.anchorNeed { break }
+            let first = alignPoints.count
             let x0 = (t % tileColumns) * size
             let y0 = (t / tileColumns) * size
             let x1 = min(x0 + size, w)
@@ -516,6 +559,13 @@ extension InkCapture {
                                 let gx = (table[Int(sr)] - table[Int(sl)]) / 2
                                 let gy = (table[Int(sd)] - table[Int(su)]) / 2
                                 guard gx * gx + gy * gy >= minGradient * minGradient else { continue }
+                                if anchor, abs(gx) < abs(gy) { continue }
+                                // Ink being laid is not page structure yet: a pixel in a dark spell since it was last
+                                // clean would pull the registration off its own page.
+                                let state = px[g]
+                                let dark = state.run > 0 || frameNumber - state.firstDark <= spell
+                                let pending = state.clean != Self.unknown && state.firstDark > state.clean && dark
+                                guard !pending || ink[g] > 0 else { continue }
                                 let fx = Double(x - x0) + 0.5
                                 let fy = Double(y - y0) + 0.5
                                 let p = c00 + jx * fx + jy * fy
@@ -525,7 +575,7 @@ extension InkCapture {
                                 alignPoints.jy.append(jy)
                                 alignPoints.e.append(table[Int(s0)])
                                 alignPoints.gx.append(gx)
-                                alignPoints.gy.append(gy)
+                                alignPoints.gy.append(anchor ? 0 : gy)
                                 alignPoints.u.append(Float(x) + 0.5)
                             }
                         }
@@ -537,6 +587,8 @@ extension InkCapture {
                     }
                 }
             }
+            let evidence = xEvidence(from: first)
+            if open || evidence > tileXEvidence[t] { tileXEvidence[t] = evidence }
         }
         let total = alignPoints.count
         alignPoints.blockStart.append(total)
@@ -550,6 +602,27 @@ extension InkCapture {
         if alignPoints.residual.count < total {
             alignPoints.residual = [Float](repeating: 0, count: total)
         }
+    }
+
+    /// How much the alignment points from index `first` on say about x: their squared x gradients, each at most
+    /// `anchorCap`.
+    private func xEvidence(from first: Int) -> Float {
+        var sum: Float = 0
+        for g in alignPoints.gx[first...] { sum += min(g * g, Self.anchorCap) }
+        return sum
+    }
+
+    /// The `anchorTiles` tiles (not in `excluding`) whose structure said most about x when they were last gathered.
+    private func anchorTiles(excluding: [Int]) -> [Int] {
+        var best: [Int] = []
+        for t in tileXEvidence.indices where tileXEvidence[t] > 0 {
+            if best.count == Self.anchorTiles, tileXEvidence[t] <= tileXEvidence[best[best.count - 1]] { continue }
+            if excluding.contains(t) { continue }
+            let at = best.firstIndex { tileXEvidence[$0] < tileXEvidence[t] } ?? best.count
+            best.insert(t, at: at)
+            if best.count > Self.anchorTiles { best.removeLast() }
+        }
+        return best
     }
 
     /// Residuals log(frame) − structure − block mean of the points of `blocks` into `alignPoints.residual` (NaN

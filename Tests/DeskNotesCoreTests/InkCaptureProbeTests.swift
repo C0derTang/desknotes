@@ -20,6 +20,11 @@ import Testing
             var slide = Vec2.zero
             /// Every `stride`-th frame only (2: a 15 fps camera), at the frames' own timestamps.
             var stride = 1
+            /// Page texture other than the scene's lined paper, and no earlier writing on it.
+            var desk: DeskTexture?
+            var fresh = false
+            /// Every frame at the same timestamp (a camera that repeats timestamps).
+            var frozenClock = false
 
             var description: String { "\(name) seed \(seed)" }
 
@@ -27,6 +32,13 @@ import Testing
                 var s = InkCaptureScenario.scene(
                     seed: seed, slide: slide, nudge: nudge, nudgeFrames: nudgeFrames, nudgeAt: nudgeAt,
                     returnAfter: returnAfter, wobble: wobble, writes: writes)
+                for i in s.frames.indices {
+                    if let desk { s.frames[i].spec.desk = desk }
+                    if frozenClock { s.frames[i].timestamp = 0 }
+                    guard fresh else { continue }
+                    s.frames[i].spec.inkStrokes = Array(s.frames[i].spec.inkStrokes.dropFirst(s.oldInk.count))
+                }
+                if fresh { s.oldInk = [] }
                 if stride > 1 {
                     s.frames = Swift.stride(from: 0, to: s.frames.count, by: stride).map { s.frames[$0] }
                 }
@@ -124,11 +136,13 @@ import Testing
             #expect(hover.falseOnOldInk <= hover.truePixels / 50)
         }
 
-        /// A floor on a known loss, not proof that 15 fps holds: at 15 fps (every other frame) still pages fall well below
-        /// `development`, and (4, 3) knocks did on other seeds (300–319: 0.739 against 0.756). Capture is locked at 30 fps;
-        /// a follow-up. Seeds 400–409 were fixed before anyone ran them, and all ten count. Mean IoU at 15 fps when measured (713c001), gated at that mean minus 0.02 per case:
+        /// A floor on a known loss, not proof that 15 fps holds: at 15 fps (every other frame) still pages fall well
+        /// below `development`, and (4, 3) knocks did on other seeds (300–319: 0.739 against 0.756). Capture is locked
+        /// at 30 fps; a follow-up. Seeds 400–409 were fixed before anyone ran them, and all ten count. Mean IoU at
+        /// 15 fps when measured (713c001), gated at that mean minus 0.02 per case:
         /// - still: 0.720 (`development` 0.757; 30 fps 0.760), worst seed 402 at 0.641 (`development`'s worst 0.753).
-        /// - (4, 3) knock: 0.755 (`development` 0.754; 30 fps 0.762), worst seed 409 at 0.748 (`development`'s worst 0.748).
+        /// - (4, 3) knock: 0.755 (`development` 0.754; 30 fps 0.762), worst seed 409 at 0.748 (`development`'s worst
+        ///   0.748).
         @Test(arguments: [
             (name: "still", nudge: Vec2.zero, floor: 0.700), (name: "(4, 3) knock", nudge: Vec2(4, 3), floor: 0.735),
         ])
@@ -143,6 +157,59 @@ import Testing
             let mean = total / Double(seeds.count)
             print(String(format: "[ink probe] 15 fps %@: mean writing IoU %.4f (floor %.3f)", name, mean, floor))
             #expect(mean >= floor)
+        }
+
+        /// Blank pages without earlier writing, knocked or sliding a little: nothing but the fresh word can register
+        /// them, and a doubt that nothing ever checks again must not keep capture off (these runs captured 35–295 px
+        /// before that was bounded; `development` about 1450).
+        @Test(arguments: [
+            Probe(name: "(4, 3) knock at 15%", seed: 2026, nudge: Vec2(4, 3), nudgeAt: 0.15),
+            Probe(name: "(4, 3) knock at 15%", seed: 2033, nudge: Vec2(4, 3), nudgeAt: 0.15),
+            Probe(name: "(4, 3) knock at 15%", seed: 2034, nudge: Vec2(4, 3), nudgeAt: 0.15),
+            Probe(name: "(4, 3) knock at 50%", seed: 2047, nudge: Vec2(4, 3)),
+            Probe(name: "(3, 4) slide", seed: 2060, slide: Vec2(3, 4)),
+        ])
+        func freshBlankPageKeepsCapturing(_ probe: Probe) {
+            var p = probe
+            p.desk = .paper
+            p.fresh = true
+            let s = Self.run(p, writes: true).score
+            print("[ink probe] blank \(p.description): \(s.capturedPixels) px, writing IoU \(s.iou)")
+            #expect(s.capturedPixels >= 1000)
+        }
+
+        /// A blank page knocked halfway through its first word: the half already written registers the rest.
+        @Test func freshBlankPageSurvivesKnock() {
+            let seeds = UInt64(3000)...3005
+            var total = 0.0
+            for seed in seeds {
+                var p = Probe(name: "blank (4, 3) knock", seed: seed, nudge: Vec2(4, 3))
+                p.desk = .paper
+                p.fresh = true
+                total += Self.run(p, writes: true).score.iou
+            }
+            let mean = total / Double(seeds.count)
+            print(String(format: "[ink probe] fresh blank (4, 3) knock: mean writing IoU %.4f", mean))
+            #expect(mean >= 0.7)
+        }
+
+        /// Ruled pages without earlier writing sliding along their rules' normal: the fresh word must not fake a jump
+        /// (these runs jumped by about a third of a rule spacing, with over 200 false px).
+        @Test(arguments: [UInt64(2307), 2308, 2313, 2318])
+        func freshRuledPageSurvivesSlide(seed: UInt64) {
+            var p = Probe(name: "ruled (0, 6) slide", seed: seed, slide: Vec2(0, 6))
+            p.desk = .ruledPaper(spacing: 40)
+            p.fresh = true
+            let s = Self.run(p, writes: true).score
+            print("[ink probe] fresh \(p.description): writing IoU \(s.iou), false \(s.falsePixels)")
+            #expect(s.iou >= 0.65)
+            #expect(s.falseShare < 0.05)
+        }
+
+        /// A camera that repeats timestamps must not stop the registration's clock (doubts and candidates expire by
+        /// it).
+        @Test func survivesFrozenTimestamps() {
+            Self.check(Probe(name: "(-11, -9) knock, frozen clock", seed: 7, nudge: Vec2(-11, -9), frozenClock: true))
         }
 
         /// Hover-only knocks inside the search on seeds picked before they were run and never tuned on
@@ -170,9 +237,9 @@ import Testing
         }
 
         /// A fresh seed range (DESKNOTES_INK_SWEEP=1 only: about 9 minutes): still, (3, 4)-sliding and (4, 3)-nudged
-        /// pages, at least 95 % of which meet the probe bounds; and pages sliding (8, 6) or (−6, 8) px while the word is
-        /// written (the drift lags such a slide), at least 75 % of which do (`development` before #77: 4 of 16 on seeds
-        /// 33–40).
+        /// pages, at least 95 % of which meet the probe bounds; and pages sliding (8, 6) or (−6, 8) px while the word
+        /// is written (the drift lags such a slide), at least 75 % of which do (`development` before #77: 4 of 16 on
+        /// seeds 33–40).
         @Test func freshSeeds() {
             guard ProcessInfo.processInfo.environment["DESKNOTES_INK_SWEEP"] == "1" else { return }
             var cases = 0

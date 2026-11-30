@@ -42,10 +42,10 @@ public struct InkCapturePen: Sendable, Equatable {
 /// ink) is matched with the frame on log luma (shadows and exposure scale luma, so they cancel), away from hands, the
 /// pen and the fresh ink around it. Smoothed Lucas–Kanade steps follow slow creep (a sub-pixel page *drift*); a coarse
 /// search finds knocks of up to ±`alignSearch` pixels, applied once several frames agree on one unique target in a
-/// basin of its own; a frame whose own fine step is long (the page rocking, or a slide the drift lags) is judged on that
-/// step when the left and right halves of the page agree on it, else each half on its own step when they are close
-/// (the page bends). When registration is uncertain — a knock not yet confirmed, a sudden mismatch off any basin, halves
-/// far apart — the frame is not judged: a skipped frame is cheap, false ink is permanent. Per page pixel:
+/// basin of its own; a frame whose own fine step is long (the page rocking, or a slide the drift lags) is judged on
+/// that step when the left and right halves of the page agree on it, else each half on its own step when they are close
+/// (the page bends). When registration is uncertain — a knock not yet confirmed, a sudden mismatch off any basin,
+/// halves far apart — the frame is not judged: a skipped frame is cheap, false ink is permanent. Per page pixel:
 /// - a *reference* of the page (luma) as last seen, refreshed wherever the pixel is visible: it brightens on any
 ///   reading (something dark moved off) but darkens only on clean ones, so faint, blurred or half-covered ink never
 ///   fades into it;
@@ -82,8 +82,8 @@ public struct InkCapturePen: Sendable, Equatable {
 /// count, so without them fresh ink would wait for the round-robin and a stray clean
 /// reading in between would undo it. Those extra readings only advance new ink on blank page (no dark reference
 /// structure nearby) and end runs; they leave clean times, the reference and the alignment structure alone. Storage
-/// (about 24 bytes per raster pixel) is allocated once; per frame only those tiles are sampled (bilinear, through the desk
-/// mapping). Pure and deterministic.
+/// (about 24 bytes per raster pixel) is allocated once; per frame only those tiles are sampled (bilinear, through the
+/// desk mapping). Pure and deterministic.
 public struct InkCapture: Sendable {
     /// Tunables. Distances marked "× palm" scale with the pen hand's palm size (image pixels); raster distances are
     /// page-raster pixels.
@@ -266,9 +266,16 @@ public struct InkCapture: Sendable {
     var halvesFit = true
     /// Recent alignment cost per point of the best alignment found (see `align`).
     var stillLevel: Float = 0.001
-    /// The last aligned frame's timestamp and its step from the one before (see `referenceStep`).
+    /// The last aligned frame's timestamp, its step from the one before (see `referenceStep`) and the sum of the steps.
     var alignTime: Double?
     var frameStep = 1.0 / 30
+    var alignClock = 0.0
+    /// Time since a frame last had enough points to check the registration (see `maxCarry`).
+    var carriedTime = 0.0
+    /// Time since a frame was last judged (see `maxUnjudged`).
+    var unjudgedTime = 0.0
+    /// What each tile's structure said about x when it was last gathered (see `anchorTiles`).
+    var tileXEvidence: [Float] = []
     /// Whether this frame dropped a candidate flat along x (see `jumpVotes`).
     var flatDropped = false
     /// Recent frames' jump candidates.
@@ -346,6 +353,7 @@ public struct InkCapture: Sendable {
             tiles: tilesToProcess, frame: frame, mapping: mapping,
             nearOccluders: occluders.grown(by: c.alignClearance * palm), pen: penDesk.map { $0 - pageDrift },
             freshRadius: confirmRadius)
+        unjudgedTime = alignment.judge && registrationFits ? 0 : unjudgedTime + frameStep
         if alignment.settle { unsettledUntil = now + Int32(c.settleFrames) }
         // The pen's position on the page.
         let penPage = penDesk.map { $0 - pageDrift }
@@ -418,6 +426,7 @@ public struct InkCapture: Sendable {
         tileVisit = [Int32](repeating: Self.unknown, count: tiles)
         tilePending = [Int32](repeating: Self.unknown, count: tiles)
         tilePendingRead = [Int32](repeating: Self.unknown, count: tiles)
+        tileXEvidence = [Float](repeating: 0, count: tiles)
         strokeRing = [Int32](repeating: -1, count: Self.strokeRingSize)
         strokeRingFrame = [Int32](repeating: Self.unknown, count: Self.strokeRingSize)
         let side = c.tileSize + 2 * (c.ridgeDistance + c.slack)
