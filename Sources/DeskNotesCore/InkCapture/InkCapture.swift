@@ -274,6 +274,11 @@ public struct InkCapture: Sendable {
     var carriedTime = 0.0
     /// Time since a frame was last judged (see `maxUnjudged`).
     var unjudgedTime = 0.0
+    /// The recent cost level from before a mismatch was accepted as the norm (see `maxUnjudged`).
+    var acceptedLevel: Float?
+    /// The first of this frame's blocks that anchor tiles gave (see `anchorTiles`), and its points off captured ink.
+    var firstAnchorBlock = Int.max
+    var structurePoints = 0
     /// What each tile's structure said about x when it was last gathered (see `anchorTiles`).
     var tileXEvidence: [Float] = []
     /// Whether this frame dropped a candidate flat along x (see `jumpVotes`).

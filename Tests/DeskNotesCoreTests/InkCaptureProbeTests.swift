@@ -138,8 +138,9 @@ import Testing
 
         /// A floor on a known loss, not proof that 15 fps holds: at 15 fps (every other frame) still pages fall well
         /// below `development`, and (4, 3) knocks did on other seeds (300–319: 0.739 against 0.756). Capture is locked
-        /// at 30 fps; a follow-up. Seeds 400–409 were fixed before anyone ran them, and all ten count. Mean IoU at
-        /// 15 fps when measured (713c001), gated at that mean minus 0.02 per case:
+        /// at 30 fps; a follow-up. Seeds 400–409 were fixed before anyone ran them, and all ten count; later
+        /// changes were compared on them too. Mean IoU at 15 fps when measured (713c001), gated at that mean minus 0.02
+        /// per case:
         /// - still: 0.720 (`development` 0.757; 30 fps 0.760), worst seed 402 at 0.641 (`development`'s worst 0.753).
         /// - (4, 3) knock: 0.755 (`development` 0.754; 30 fps 0.762), worst seed 409 at 0.748 (`development`'s worst
         ///   0.748).
@@ -206,15 +207,24 @@ import Testing
             #expect(s.falseShare < 0.05)
         }
 
+        /// Hover-only knocks inside the search that anchor tiles used to hide from it (over 160 px of false ink).
+        @Test(arguments: [UInt64(7012), 7018])
+        func hoverKnockWithAnchors(seed: UInt64) {
+            let h = Self.run(Probe(name: "(-15, -13) knock", seed: seed, nudge: Vec2(-15, -13)), writes: false).score
+            print("[ink probe] hover (-15, -13) knock seed \(seed): \(h.capturedPixels) px")
+            #expect(h.capturedPixels * 100 < h.truePixels)
+        }
+
         /// A camera that repeats timestamps must not stop the registration's clock (doubts and candidates expire by
         /// it).
         @Test func survivesFrozenTimestamps() {
             Self.check(Probe(name: "(-11, -9) knock, frozen clock", seed: 7, nudge: Vec2(-11, -9), frozenClock: true))
         }
 
-        /// Hover-only knocks inside the search on seeds picked before they were run and never tuned on
-        /// (DESKNOTES_INK_SWEEP=1 only: about 3 minutes). Measured 54 of 60 within the hover bound (under 1 % of the
-        /// word's area captured; `development`: 0 of 60); the 90 % gate is that measured rate, with no margin.
+        /// Hover-only knocks inside the search (DESKNOTES_INK_SWEEP=1 only: about 3 minutes). A regression check, not
+        /// held-out evidence: the seeds were picked before they were run, but variants of later changes were compared
+        /// on them. Measured 60 of 60 within the hover bound (under 1 % of the word's area captured; `development` 0 of
+        /// 60); gated at 90 %.
         @Test func hoverKnocks() {
             guard ProcessInfo.processInfo.environment["DESKNOTES_INK_SWEEP"] == "1" else { return }
             let knocks: [(nudge: Vec2, seeds: ClosedRange<UInt64>)] = [

@@ -36,6 +36,27 @@ extension InkCapture {
             u.removeLast(u.count - n)
         }
 
+        /// Drops the points `suspects` (indices, ascending) that the frame reads darker than the structure by more than
+        /// `margin` (log) below the brightest reading of their block, the points from `start` on.
+        mutating func dropDark(_ suspects: [Int], from start: Int, luma: LumaImage, margin: Float) {
+            func reading(_ i: Int) -> Float {
+                let x = min(max(Int(image[i].x), 0), luma.width - 1)
+                let y = min(max(Int(image[i].y), 0), luma.height - 1)
+                return InkCapture.logTable[Int(luma.pixels[y * luma.width + x])] - e[i]
+            }
+            var brightest = -Float.infinity
+            for i in start..<count { brightest = max(brightest, reading(i)) }
+            for i in suspects.reversed() where reading(i) < brightest - margin {
+                image.remove(at: i)
+                jx.remove(at: i)
+                jy.remove(at: i)
+                e.remove(at: i)
+                gx.remove(at: i)
+                gy.remove(at: i)
+                u.remove(at: i)
+            }
+        }
+
         mutating func removeAll() {
             image.removeAll(keepingCapacity: true)
             jx.removeAll(keepingCapacity: true)
@@ -144,9 +165,12 @@ extension InkCapture {
     /// Frames with too few points to check the registration keep the last verdict for this long (seconds), then are
     /// judged on the smoothed drift: on a blank page nothing may ever check it again.
     static let maxCarry = 0.3
-    /// After this long (seconds) without a judged frame nothing the search can reach explains the mismatch: it becomes
-    /// the norm, so capture never stays off.
+    /// After this long (seconds) without a judged frame, on a frame with fewer than `littleStructure` points off
+    /// captured ink (a blank page: nothing but the word itself can register it) and no jump candidate within
+    /// `doubtWindow`, the mismatch is accepted as the norm, so capture does not stay off. The search goes on until a
+    /// jump, or until the mismatch is gone.
     static let maxUnjudged = 1.0
+    static let littleStructure = 150
 
     /// Largest |log residual| one alignment point contributes.
     static let alignResidualClamp: Float = 0.2
@@ -173,7 +197,7 @@ extension InkCapture {
     ///    Such a mismatch also raises a doubt: until a jump, a fitting registration or `calmFrames` frames in a basin
     ///    clear it, a frame is judged only on a registration that fits (a knock out of reach must not be judged half by
     ///    half on wrong steps, its false ink turning into page structure), and candidates count for longer (see
-    ///    `doubtWindow`).
+    ///    `doubtWindow`). A page with little structure is judged again after a while (see `maxUnjudged`).
     /// 3. The smoothed drift takes `fineGain` of the fine step. A frame whose own fine step is long (the page rocking,
     ///    or the drift lagging a slide) is judged on that step, or each half of the page on its own (see `ownStep`).
     mutating func align(
@@ -209,10 +233,7 @@ extension InkCapture {
         let fineCost = fine == .zero ? still : alignmentCost(fine, blocks: blocks, luma: luma)
         let explained = min(still, fineCost)
         let level = explained / Float(count)
-        if unjudgedTime > Self.maxUnjudged {
-            stillLevel = max(stillLevel, level)
-            doubtLevel = nil
-        }
+        acceptMismatch(level: level)
         let sudden = level >= Self.jumpSurge * stillLevel
         // Whether the fine step lands in a basin, relative to how curved the cost usually is (real pages are blurrier
         // and their basins shallower than synthetic ones).
@@ -241,8 +262,8 @@ extension InkCapture {
         flatDropped = false
         var bestCost = explained
         var candidates: [(d: Vec2, cost: Float)] = []
-        if sudden {
-            let found = jumpCandidates(blocks: blocks, luma: luma, still: still, explained: explained, count: count)
+        if sudden || acceptedLevel != nil {
+            let found = searchJumps(blocks: blocks, luma: luma, fine: fine, still: still, explained: explained)
             candidates = found.candidates
             bestCost = min(bestCost, found.best)
             if doubtLevel != nil, bestCost <= (1 - c.alignHysteresis) * explained { doubtSupported = true }
@@ -252,11 +273,15 @@ extension InkCapture {
         let slow = sudden && candidates.isEmpty && !flatDropped && !inBasin
         let rate = slow ? Self.stillLevelRate / Self.unexplainedSlowdown : Self.stillLevelRate
         stillLevel += (bestCost / Float(count) - stillLevel) * rate
-        if flatDropped, candidates.isEmpty { return (false, false) }
+        if flatDropped, candidates.isEmpty, acceptedLevel == nil { return (false, false) }
         if !candidates.isEmpty {
-            let jumped = vote(candidates, blocks: blocks, luma: luma, explained: explained)
-            if jumped { doubtLevel = nil }
-            return (jumped, false)
+            let jumped = vote(candidates, explained: explained)
+            if jumped {
+                doubtLevel = nil
+                acceptedLevel = nil
+            }
+            // An accepted mismatch is judged while the search goes on.
+            if jumped || acceptedLevel == nil { return (jumped, false) }
         }
         // How sure the frame's own fine step is: the points left and right of their median must agree on it.
         if fine.length > Self.ownStep {
@@ -323,7 +348,57 @@ extension InkCapture {
         return (x / c, y / c)
     }
 
-    /// This frame's jump candidates (see `align`) and the cheapest cost found.
+    /// Accepts a mismatch that has kept frames from being judged (see `maxUnjudged`); `level` is this frame's cost per
+    /// point after the fine step.
+    private mutating func acceptMismatch(level: Float) {
+        if let accepted = acceptedLevel, level < Self.jumpSurge * accepted { acceptedLevel = nil }
+        let window = Double(Self.doubtWindow) * Self.referenceStep
+        let searching = recentJumps.last.map { alignClock - $0.time <= window } ?? false
+        guard unjudgedTime > Self.maxUnjudged, structurePoints < Self.littleStructure, !searching else { return }
+        acceptedLevel = acceptedLevel ?? stillLevel
+        stillLevel = max(stillLevel, level)
+        doubtLevel = nil
+    }
+
+    /// This frame's jump candidates, refined by Lucas–Kanade, and the cheapest cost found. The frame's own tiles are
+    /// searched first, and the anchor tiles (see `anchorTiles`) join in only when those give no candidate: after a
+    /// knock the pen or a hand may lie where an anchor would be found, and its few, strong points outweigh the rest.
+    /// Costs are scaled to those of all `blocks` (`explained`).
+    private mutating func searchJumps(
+        blocks: [Int], luma: LumaImage, fine: Vec2, still: Float, explained: Float
+    ) -> (candidates: [(d: Vec2, cost: Float)], best: Float) {
+        let own = blocks.filter { $0 < firstAnchorBlock }
+        let starts = alignPoints.blockStart
+        func points(_ set: [Int]) -> Int { set.reduce(0) { $0 + starts[$1 + 1] - starts[$1] } }
+        var sets = [blocks]
+        if own.count < blocks.count, points(own) >= configuration.minAlignPoints { sets.insert(own, at: 0) }
+        var candidates: [(d: Vec2, cost: Float)] = []
+        var best = explained
+        for (k, set) in sets.enumerated() where candidates.isEmpty {
+            var setStill = still
+            var setExplained = explained
+            if k + 1 < sets.count {
+                setStill = alignmentCost(.zero, blocks: set, luma: luma)
+                setExplained = min(setStill, alignmentCost(fine, blocks: set, luma: luma))
+            }
+            let found = jumpCandidates(
+                blocks: set, luma: luma, still: setStill, explained: setExplained, count: points(set))
+            let scale = explained / max(setExplained, 1e-9)
+            for candidate in found.candidates {
+                var delta = candidate.d
+                for _ in 0..<max(configuration.alignIterations, 0) {
+                    let step = lucasKanadeStep(delta, blocks: set, luma: luma).step
+                    delta += step
+                    if step.length < 0.01 { break }
+                }
+                candidates.append((delta, candidate.cost * scale))
+            }
+            best = min(best, found.best * scale)
+        }
+        return (candidates, best)
+    }
+
+    /// The jump candidates `blocks` give (see `align`) and the cheapest cost found.
     private mutating func jumpCandidates(
         blocks: [Int], luma: LumaImage, still: Float, explained: Float, count: Int
     ) -> (candidates: [(d: Vec2, cost: Float)], best: Float) {
@@ -377,23 +452,15 @@ extension InkCapture {
 
     /// Adds this frame's candidates to the recent ones and applies a jump once a cluster of them wins (see
     /// `jumpVotes`); returns whether it did.
-    private mutating func vote(
-        _ candidates: [(d: Vec2, cost: Float)], blocks: [Int], luma: LumaImage, explained: Float
-    ) -> Bool {
+    private mutating func vote(_ candidates: [(d: Vec2, cost: Float)], explained: Float) -> Bool {
         let now = frameNumber
         let nowTime = alignClock
-        let frames = doubtLevel == nil ? Self.jumpWindow : Self.doubtWindow
+        let frames = doubtLevel == nil && acceptedLevel == nil ? Self.jumpWindow : Self.doubtWindow
         let window = Double(frames) * Self.referenceStep + 1e-6
         recentJumps.removeAll { nowTime - $0.time > window }
         for candidate in candidates {
-            var delta = candidate.d
-            for _ in 0..<max(configuration.alignIterations, 0) {
-                let step = lucasKanadeStep(delta, blocks: blocks, luma: luma).step
-                delta += step
-                if step.length < 0.01 { break }
-            }
             let gain = 1 - candidate.cost / max(explained, 1e-9)
-            recentJumps.append(JumpCandidate(frame: now, time: nowTime, target: pageDrift + delta, gain: gain))
+            recentJumps.append(JumpCandidate(frame: now, time: nowTime, target: pageDrift + candidate.d, gain: gain))
         }
         // Clusters of agreeing targets (one per frame), scored by their total gain.
         var winner: (members: Int, score: Float, center: Vec2)?
@@ -502,6 +569,8 @@ extension InkCapture {
         freshRadius: Double
     ) {
         alignPoints.removeAll()
+        firstAnchorBlock = .max
+        structurePoints = 0
         let c = configuration
         let w = rasterW
         let h = rasterH
@@ -514,10 +583,15 @@ extension InkCapture {
         let table = Self.logTable
         let ink = inkAlpha
         let spell = Int32(c.pendingFrames)
+        let inkMargin = -log(c.newRatio)
+        var suspects: [Int] = []
         for (k, t) in (tiles + anchorTiles(excluding: tiles)).enumerated() {
             // Anchor tiles come after the frame's own, and only when those say little about x.
             let anchor = k >= tiles.count
-            if k == tiles.count, xEvidence(from: 0) >= Self.anchorNeed { break }
+            if k == tiles.count {
+                if xEvidence(from: 0) >= Self.anchorNeed { break }
+                firstAnchorBlock = alignPoints.blockStart.count
+            }
             let first = alignPoints.count
             let x0 = (t % tileColumns) * size
             let y0 = (t / tileColumns) * size
@@ -544,6 +618,7 @@ extension InkCapture {
                 for by in Swift.stride(from: y0, to: y1, by: block) {
                     for bx in Swift.stride(from: x0, to: x1, by: block) {
                         let start = alignPoints.count
+                        suspects.removeAll(keepingCapacity: true)
                         for y in Swift.stride(from: max(by, 1), to: min(by + block, y1, h - 1), by: 2) {
                             for x in Swift.stride(from: max(bx, 1), to: min(bx + block, x1, w - 1), by: 2) {
                                 let ex = Double(x) + 0.5 - penX
@@ -577,7 +652,18 @@ extension InkCapture {
                                 alignPoints.gx.append(gx)
                                 alignPoints.gy.append(anchor ? 0 : gy)
                                 alignPoints.u.append(Float(x) + 0.5)
+                                // Nor is a pixel the pen visited since it was last clean and that the frame now reads
+                                // as ink: undecided ink is only marked on judged frames.
+                                if ink[g] == 0, state.clean != Self.unknown, state.visit > state.clean {
+                                    suspects.append(alignPoints.count - 1)
+                                }
+                                let captured =
+                                    ink[g] > 0 || ink[g - 1] > 0 || ink[g + 1] > 0 || ink[g - w] > 0 || ink[g + w] > 0
+                                if !captured, !anchor { structurePoints += 1 }
                             }
+                        }
+                        if !suspects.isEmpty {
+                            alignPoints.dropDark(suspects, from: start, luma: frame.luma, margin: inkMargin)
                         }
                         if alignPoints.count - start >= Self.minBlockPoints {
                             alignPoints.blockStart.append(start)
