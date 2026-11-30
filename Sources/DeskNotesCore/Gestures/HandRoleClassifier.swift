@@ -1,7 +1,8 @@
 import Foundation
 
 /// Classifies each hand as pen grip / pointing / idle from landmark geometry (pen grips also from image evidence,
-/// see `PenGripClassifier`), with per-hand temporal hysteresis.
+/// see `PenGripClassifier`), with per-hand temporal hysteresis. The pen-grip decision uses the whole hand; pointing
+/// uses the index and middle fingers only, on hands that hold no pen (see `PointingTracker`).
 public struct HandRoleClassifier: HandRoleClassifying {
     /// Thresholds (hand-relative, see `HandMetrics`) and hysteresis length.
     public struct Parameters: Sendable {
@@ -50,12 +51,12 @@ public struct HandRoleClassifier: HandRoleClassifying {
     private struct Track {
         var anchor: Vec2
         var palmSize: Double
-        var role: HandRole
-        var candidate: HandRole
-        var candidateCount: Int
+        var holdsPen: Bool
+        /// Pose a hand holding a pen may be leaving it for, and for how many consecutive frames it was seen; or the
+        /// frames a pen grip was seen on a hand without one.
+        var candidate: HandRole = .penGrip
+        var candidateCount = 0
         var missedFrames = 0
-        /// Consecutive frames in which a pointing role was kept only for lack of evidence.
-        var noEvidenceFrames = 0
         /// Image evidence of a pen on recent frames, one bit per frame (bit 0 = this frame).
         var evidenceHistory: UInt32 = 0
         /// Frames since the image evidence was last checked.
@@ -65,6 +66,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
     }
 
     private var tracks: [Track] = []
+    private var pointing: PointingTracker
 
     /// Pen-tracing state shared with the engine's tip stage (trace cache, skin-exit switch).
     public let context: PenTraceContext
@@ -74,6 +76,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
     public init(parameters: Parameters = .init(), context: PenTraceContext = PenTraceContext()) {
         self.parameters = parameters
         self.context = context
+        pointing = PointingTracker(parameters: parameters)
     }
 
     /// Returns one hysteresis-filtered role per entry of `frame.hands`, same order.
@@ -113,58 +116,33 @@ public struct HandRoleClassifier: HandRoleClassifying {
         }
 
         var newTracks: [Track] = []
-        var roles: [HandRole] = []
+        var holdsPen: [Bool] = []
         let penGrip = PenGripClassifier(parameters: parameters.penGrip)
         for (h, hand) in hands.enumerated() {
             var raw = instantaneousRole(hand, imageSize: imageSize)
-            var track: Track
-            if let t = trackForHand[h] {
-                track = tracks[t]
-            } else {
-                // New hands start idle, except a pen grip, which is trusted at once (it only suppresses navigation).
-                let seed: HandRole = raw == .penGrip ? .penGrip : .idle
-                track = Track(anchor: .zero, palmSize: 0, role: seed, candidate: seed, candidateCount: 0)
-            }
+            // A new hand's pen grip is trusted at once (it only suppresses navigation).
+            var track =
+                trackForHand[h].map { tracks[$0] }
+                ?? Track(anchor: .zero, palmSize: 0, holdsPen: raw == .penGrip)
             track.missedFrames = 0
             if let anchor = anchors[h] { track.anchor = anchor }
             track.palmSize = palms[h] ?? (track.palmSize > 0 ? track.palmSize : parameters.fallbackPalmSize)
             // Image evidence of a held pen comes first: a writing hand's fingers can look like pointing.
-            let holdsPen = applyImageGrip(penGrip, handIndex: h, hand: hand, frame: frame, raw: &raw, track: &track)
-            var evidence = true
-            if !holdsPen, raw == .idle, case .pointing = track.role {
-                if let m = PointingClassifier.measure(hand, imageSize: imageSize) {
-                    // Hysteresis: a pointing hand keeps its pose on weaker evidence than it took to enter it.
-                    if PointingClassifier(parameters: parameters.pointing).holds(track.role, m) { raw = track.role }
-                } else if track.noEvidenceFrames < parameters.maxNoEvidenceFrames {
-                    // Too few joints to judge the pose (motion blur, Vision dropout): no evidence either way, so
-                    // a pointing hand keeps pointing for a while instead of decaying to idle.
-                    evidence = false
-                } else {
-                    // Still nothing to judge: let it go idle at once rather than hold the pose indefinitely.
-                    track.role = .idle
-                    track.candidate = .idle
-                    track.candidateCount = 0
-                }
-            }
-            track.noEvidenceFrames = evidence ? 0 : track.noEvidenceFrames + 1
-            if evidence, raw == track.role {
-                track.candidate = raw
+            _ = applyImageGrip(penGrip, handIndex: h, hand: hand, frame: frame, raw: &raw, track: &track)
+            // Entering takes `framesToEnterPenGrip` frames of a grip, leaving `framesToSwitch` frames of one other pose.
+            if (raw == .penGrip) == track.holdsPen {
                 track.candidateCount = 0
-            } else if evidence {
-                if raw == track.candidate {
-                    track.candidateCount += 1
-                } else {
-                    track.candidate = raw
-                    track.candidateCount = 1
-                }
-                var needed = raw == .penGrip ? parameters.framesToEnterPenGrip : parameters.framesToSwitch
-                if case .pointing = raw, case .pointing = track.role { needed = parameters.framesToSwitchFingers }
+                track.candidate = .penGrip
+            } else {
+                track.candidateCount = raw == track.candidate ? track.candidateCount + 1 : 1
+                track.candidate = raw
+                let needed = raw == .penGrip ? parameters.framesToEnterPenGrip : parameters.framesToSwitch
                 if track.candidateCount >= max(1, needed) {
-                    track.role = raw
+                    track.holdsPen.toggle()
                     track.candidateCount = 0
                 }
             }
-            roles.append(track.role)
+            holdsPen.append(track.holdsPen)
             if anchors[h] != nil { newTracks.append(track) }
         }
         // Keep unmatched tracks for a few frames so a brief detection dropout does not reset the hand's role.
@@ -173,7 +151,8 @@ public struct HandRoleClassifier: HandRoleClassifying {
             if track.missedFrames <= parameters.maxMissedFrames { newTracks.append(track) }
         }
         tracks = newTracks
-        return roles
+        pointing.parameters = parameters
+        return pointing.update(hands, holdsPen: holdsPen, imageSize: imageSize)
     }
 
     /// Real writing hands often hide the pinch: a hand holding a visible pen becomes a pen grip, even when its
@@ -196,7 +175,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
         }
         track.framesSinceCheck += 1
         let recheck =
-            track.role != .penGrip || track.evidenceTip == nil
+            !track.holdsPen || track.evidenceTip == nil
             || track.framesSinceCheck >= parameters.imageGripRecheckInterval
         var found: PenGripClassifier.Evidence?
         if recheck {
@@ -209,11 +188,11 @@ public struct HandRoleClassifier: HandRoleClassifying {
                         before: frame.timestamp, anchor: anchor, palm: palm, maxAge: Self.acceptedTipMaxAge)
                 }
             }
-            let fallback = penGrip.fallbackUse(hand, imageSize: size, isPenGrip: track.role == .penGrip)
+            let fallback = penGrip.fallbackUse(hand, imageSize: size, isPenGrip: track.holdsPen)
             found = penGrip.imageGrip(
                 hand, in: frame, prior: accepted ?? track.evidenceTip, context: context, handIndex: handIndex,
                 fallback: fallback)
-            if found == nil, track.role == .penGrip, let accepted,
+            if found == nil, track.holdsPen, let accepted,
                 penGrip.proposesGrip(hand, imageSize: frame.image.size)
             {
                 found = PenGripClassifier.Evidence(
@@ -232,7 +211,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
         let window = UInt32((1 << span) - 1)
         let recent = (track.evidenceHistory & window).nonzeroBitCount
         guard let found else { return false }
-        let keeps = track.role == .penGrip
+        let keeps = track.holdsPen
         let enters = found.isStrong && recent >= parameters.framesToConfirmImageGrip
         guard keeps || enters else { return false }
         raw = .penGrip
@@ -245,6 +224,7 @@ public struct HandRoleClassifier: HandRoleClassifying {
     /// Forgets all tracked hands.
     public mutating func reset() {
         tracks.removeAll()
+        pointing.reset()
         context.reset()
     }
 

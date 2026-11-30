@@ -95,22 +95,21 @@ private enum RealLike {
         }
     }
 
-    @Test func thumbLabelOnIndexTipStillPointsAtTheIndexTip() throws {
+    /// Vision put the thumb label on the index tip: the thumb never stands in for the index finger, so there is no tip
+    /// to follow and no evidence for a one-finger pose.
+    @Test func thumbLabelOnIndexTipIsNotTheIndexTip() {
         var rng = SeededRandom(seed: 1)
         let hand = DeskViewGestureHand(pose: .pointResting, knuckles: Vec2(520, 650), rotation: -0.4)
         let obs = hand.observation(
             imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0, thumbLabelOnIndexTip: true), rng: &rng)
         #expect(obs.point(.indexTip) == nil)
-        #expect(HandRoleClassifier().instantaneousRole(obs, imageSize: RealLike.size) == RealLike.one)
-        let tips = PointingClassifier().trackedTips(for: [.index], in: obs, imageSize: RealLike.size)
-        let tip = try #require(tips.first)
-        let error = tip.distance(to: hand.tip(.index))
-        #expect(error < 1)
+        #expect(HandRoleClassifier().instantaneousRole(obs, imageSize: RealLike.size) == .idle)
+        #expect(PointingClassifier().trackedTips(for: [.index], in: obs, imageSize: RealLike.size).isEmpty)
     }
 
-    /// A writing hand seen from above: the real thumb reaches past the (bent) index tip. The thumb label must not
-    /// stand in for the pointer when the index tip is reported elsewhere.
-    @Test func leadingRealThumbWithIndexTipIsNotPointing() {
+    /// A writing hand seen from above: the index finger is bent (its tip folded back behind its PIP) and the thumb
+    /// reaches past it. Judged by the index finger alone, it does not point.
+    @Test func bentIndexFingerIsNotPointing() {
         var rng = SeededRandom(seed: 3)
         let hand = DeskViewGestureHand(pose: .pointResting, knuckles: Vec2(520, 640), rotation: -0.3)
         let width = hand.knuckleWidth
@@ -118,19 +117,18 @@ private enum RealLike {
         let across = Vec2(cos(hand.rotation), sin(hand.rotation))
         let joints = hand.pixelJoints()
         var obs = hand.observation(imageSize: RealLike.size, artifacts: DeskViewArtifacts(jitter: 0), rng: &rng)
-        // Index bent (tip folded back behind its PIP); thumb tip 0.3 knuckle widths beyond where the index tip was, to the side.
         let indexTip = joints[.indexPIP]! - forward * (0.1 * width)
         let thumbTip = joints[.indexTip]! + forward * (0.3 * width) - across * (0.3 * width)
         obs.joints[.indexTip] = JointPoint(location: indexTip / RealLike.size, confidence: 0.9)
         obs.joints[.thumbTip] = JointPoint(location: thumbTip / RealLike.size, confidence: 0.9)
-        let role = PointingClassifier().role(obs, imageSize: RealLike.size)
-        #expect(role == .idle)
+        #expect(PointingClassifier().role(obs, imageSize: RealLike.size) == .idle)
         let m = PointingClassifier.measure(obs, imageSize: RealLike.size)
-        #expect(m?.pointer == .index)
+        let indexExtension = m?.indexExtension ?? 1
+        #expect(indexExtension < 0.7)
     }
 
-    /// Only index and middle parted while ring and little stay together (a hand letting go of a pen): not a zoom.
-    @Test func partedIndexWithClosedOuterFingersIsNotTwoFingers() {
+    /// Index and middle parted are two fingers, whether ring and little lie beside them, spread or are not reported.
+    @Test func partedIndexAndMiddleAreTwoFingersWhateverRingAndLittleDo() {
         var rng = SeededRandom(seed: 4)
         let hand = DeskViewGestureHand(pose: .flat, knuckles: Vec2(520, 640), rotation: -0.3)
         let across = Vec2(cos(hand.rotation), sin(hand.rotation))
@@ -139,12 +137,9 @@ private enum RealLike {
             let p = obs.joints[joint]!.location * RealLike.size - across * (0.3 * hand.knuckleWidth)
             obs.joints[joint] = JointPoint(location: p / RealLike.size, confidence: 0.9)
         }
-        let m = PointingClassifier.measure(obs, imageSize: RealLike.size)
-        let spread = m?.pairSpread ?? 0
-        let outer = m?.outerSpread ?? 1
-        #expect(spread > 0.4)
-        #expect(outer < 0.26)
-        #expect(PointingClassifier().role(obs, imageSize: RealLike.size) == .idle)
+        #expect(PointingClassifier().role(obs, imageSize: RealLike.size) == RealLike.two)
+        for joint in Finger.ring.joints + Finger.little.joints { obs.joints[joint] = nil }
+        #expect(PointingClassifier().role(obs, imageSize: RealLike.size) == RealLike.two)
     }
 
     /// A resting spread hand with 3 % landmark jitter for 3 s neither zooms nor pans noticeably (several seeds).
