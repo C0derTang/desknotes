@@ -92,6 +92,8 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
     private var wantsRunning = false
     private var frameHandler: (@Sendable (FrameInput) -> Void)?
     private var timedHandler: (@Sendable (FrameInput, CaptureTiming) -> Void)?
+    private var sourceHandler: (@Sendable (FrameInput, BGRAImage?, CaptureTiming) -> Void)?
+    private var copiesSourceFrames_ = false
     private var previewHandler: (@Sendable (CVPixelBuffer, TimeInterval) -> Void)?
     private var activeCameraID: String?
     private var input: AVCaptureDeviceInput?
@@ -117,6 +119,20 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
     public var onFrameTimed: (@Sendable (FrameInput, CaptureTiming) -> Void)? {
         get { lock.withLock { timedHandler } }
         set { lock.withLock { timedHandler = newValue } }
+    }
+
+    /// Like `onFrameTimed`, plus a copy of the camera frame at its native size (nil unless `copiesSourceFrames` is
+    /// set). The copy is made before the camera buffer is recycled. Does not change the analysis image.
+    public var onFrameWithSource: (@Sendable (FrameInput, BGRAImage?, CaptureTiming) -> Void)? {
+        get { lock.withLock { sourceHandler } }
+        set { lock.withLock { sourceHandler = newValue } }
+    }
+
+    /// Whether `onFrameWithSource` receives a native-size copy of each camera frame (costs one memcpy per frame on
+    /// the capture queue, so turn it on only while recording full-resolution frames).
+    public var copiesSourceFrames: Bool {
+        get { lock.withLock { copiesSourceFrames_ } }
+        set { lock.withLock { copiesSourceFrames_ = newValue } }
     }
 
     /// Called on the capture queue with the camera pixel buffer, no extra work (full-res unless `hardwareScaling`).
@@ -321,7 +337,8 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
         onPreviewFrame?(buffer, time)
         let handler = onFrame
         let timedHandler = onFrameTimed
-        guard handler != nil || timedHandler != nil else { return }
+        let (sourceHandler, copySource) = lock.withLock { (self.sourceHandler, copiesSourceFrames_) }
+        guard handler != nil || timedHandler != nil || sourceHandler != nil else { return }
         guard let image = PixelBufferConversion.bgraImage(from: buffer, width: configuration.analysisWidth) else {
             return
         }
@@ -331,11 +348,16 @@ public final class DeskCameraSession: NSObject, @unchecked Sendable, AVCaptureVi
             hands = (try? detector.detect(in: image)) ?? []
         }
         let frame = FrameInput(timestamp: time, image: image, hands: hands)
+        var source: BGRAImage?
+        if copySource, sourceHandler != nil {
+            // Native size; the analysis image is already that when the buffer is analysis-sized.
+            source = CVPixelBufferGetWidth(buffer) == image.width ? image : PixelBufferConversion.copyBGRA(buffer)
+        }
         let done = CACurrentMediaTime()
         handler?(frame)
-        timedHandler?(
-            frame,
-            CaptureTiming(
-                cameraDelay: delivered - hostTime, processing: done - delivered, cameraFPS: cameraFPS))
+        let timing = CaptureTiming(
+            cameraDelay: delivered - hostTime, processing: done - delivered, cameraFPS: cameraFPS)
+        timedHandler?(frame, timing)
+        sourceHandler?(frame, source, timing)
     }
 }

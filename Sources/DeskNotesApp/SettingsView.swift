@@ -96,6 +96,13 @@ struct SettingsView: View {
                 .font(.caption).foregroundStyle(.secondary)
             }
             Section("Recording") {
+                Toggle("Record full-resolution frames", isOn: $model.recordFullResolution)
+                    .disabled(model.isRecording)
+                Text(
+                    "Full-resolution frames take roughly 1 to 1.5 GB of disk per minute "
+                        + "(about 13 to 26 MB/s at 30 fps, more for noisy scenes)."
+                )
+                .font(.caption).foregroundStyle(.secondary)
                 Button(
                     model.isRecording ? "Stop Recording" : "Record Frames",
                     systemImage: model.isRecording ? "stop.circle.fill" : "record.circle"

@@ -48,6 +48,11 @@ public enum PixelBufferConversion {
             data: base, height: vImagePixelCount(CVPixelBufferGetHeight(pixelBuffer)),
             width: vImagePixelCount(CVPixelBufferGetWidth(pixelBuffer)),
             rowBytes: CVPixelBufferGetBytesPerRow(pixelBuffer))
+        return scale(&src, width: width, height: height)
+    }
+
+    /// The one scaling step shared by the live path (camera buffer) and replay (decoded full-resolution frame).
+    private static func scale(_ src: inout vImage_Buffer, width: Int, height: Int) -> BGRAImage? {
         var ok = true
         let pixels = [UInt8](unsafeUninitializedCapacity: width * height * 4) { buf, count in
             var dst = vImage_Buffer(
@@ -60,8 +65,24 @@ public enum PixelBufferConversion {
         return ok ? BGRAImage(width: width, height: height, pixels: pixels) : nil
     }
 
+    /// Scales a BGRA image to `width` (keeping aspect) with the same vImage conversion the live path applies to
+    /// camera buffers, so a recorded full-resolution frame reproduces the live analysis image.
+    public static func downscale(_ image: BGRAImage, width: Int) -> BGRAImage? {
+        guard image.width > 0, image.height > 0, width > 0 else { return nil }
+        if image.width == width { return image }
+        let height = max(1, Int((Double(image.height) * Double(width) / Double(image.width)).rounded()))
+        return image.pixels.withUnsafeBytes { raw -> BGRAImage? in
+            // vImage only reads the source.
+            var src = vImage_Buffer(
+                data: UnsafeMutableRawPointer(mutating: raw.baseAddress), height: vImagePixelCount(image.height),
+                width: vImagePixelCount(image.width),
+                rowBytes: image.width * 4)
+            return scale(&src, width: width, height: height)
+        }
+    }
+
     /// Row-by-row copy of a 32BGRA buffer (no scaling), honoring the buffer's row stride.
-    static func copyBGRA(_ pixelBuffer: CVPixelBuffer) -> BGRAImage? {
+    public static func copyBGRA(_ pixelBuffer: CVPixelBuffer) -> BGRAImage? {
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
         guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess,
