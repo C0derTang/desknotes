@@ -81,8 +81,8 @@ final class TrackingController: @unchecked Sendable {
         self.settings = settings
         session.setFrameRate(frameRate)
         engine = StageFactory.makeEngine(settings: settings, mapping: mapping)
-        session.onFrameTimed = { [weak self] frame, timing in
-            self?.enqueue(frame, cameraFPS: timing.cameraFPS, source: .camera)
+        session.onFrameWithSource = { [weak self] frame, source, timing in
+            self?.enqueue(frame, fullResolution: source, cameraFPS: timing.cameraFPS, source: .camera)
         }
         synthetic = SyntheticCameraSource { [weak self] frame, fps in
             self?.enqueue(frame, cameraFPS: fps, source: .synthetic)
@@ -154,7 +154,11 @@ final class TrackingController: @unchecked Sendable {
     func setPreviewEnabled(_ enabled: Bool) { lock.withLock { previewEnabled = enabled } }
 
     /// Starts appending every analyzed frame to `sink`.
-    func startRecording(_ sink: RecordingSink) { lock.withLock { recorder = sink } }
+    func startRecording(_ sink: RecordingSink) {
+        // The native-size copy is made on the capture queue (before the camera buffer is recycled), only while needed.
+        session.copiesSourceFrames = sink.recordsFullResolution
+        lock.withLock { recorder = sink }
+    }
 
     /// Stops recording; `completion` runs on the main queue after the files are flushed.
     func stopRecording(completion: @escaping @MainActor (RecordingSink.Summary) -> Void) {
@@ -162,6 +166,7 @@ final class TrackingController: @unchecked Sendable {
             defer { recorder = nil }
             return recorder
         }
+        session.copiesSourceFrames = false
         sink?.finish(completion: completion)
     }
 
@@ -172,6 +177,7 @@ final class TrackingController: @unchecked Sendable {
             defer { recorder = nil }
             return recorder
         }
+        session.copiesSourceFrames = false
         return sink?.finishSynchronously()
     }
 
@@ -179,7 +185,9 @@ final class TrackingController: @unchecked Sendable {
 
     /// Tags the frame with the generation at delivery and hops onto `processQueue`; drops it when the source is not
     /// the active one or the processing queue is already behind.
-    private func enqueue(_ frame: FrameInput, cameraFPS: Double, source: FrameSource) {
+    private func enqueue(
+        _ frame: FrameInput, fullResolution: BGRAImage? = nil, cameraFPS: Double, source: FrameSource
+    ) {
         let deliveredGeneration = lock.withLock { () -> Int? in
             guard accepting, source == activeSource, queuedFrames < Self.maxQueuedFrames else { return nil }
             queuedFrames += 1
@@ -188,11 +196,14 @@ final class TrackingController: @unchecked Sendable {
         guard let deliveredGeneration else { return }
         processQueue.async { [self] in
             lock.withLock { queuedFrames -= 1 }
-            process(frame, cameraFPS: cameraFPS, deliveredGeneration: deliveredGeneration)
+            process(
+                frame, fullResolution: fullResolution, cameraFPS: cameraFPS, deliveredGeneration: deliveredGeneration)
         }
     }
 
-    private func process(_ frame: FrameInput, cameraFPS: Double, deliveredGeneration: Int) {
+    private func process(
+        _ frame: FrameInput, fullResolution: BGRAImage?, cameraFPS: Double, deliveredGeneration: Int
+    ) {
         let state = lock.withLock { () -> (FrameState)? in
             guard accepting, generation == deliveredGeneration else { return nil }
             defer {
@@ -232,7 +243,7 @@ final class TrackingController: @unchecked Sendable {
         }
         engine.externalPenDown = penDown
 
-        sink?.append(frame)
+        sink?.append(frame, fullResolution: fullResolution)
         let output = engine.process(frame)
         if engineWasReset { captureSession += 1 }
         var strokeOrdinals: [Int] = []
@@ -276,6 +287,7 @@ final class TrackingController: @unchecked Sendable {
 }
 
 /// Writes analyzed frames with `FrameRecorder` on its own serial queue so JPEG encoding never stalls capture.
+/// With `recordsFullResolution` the stored frames are the camera's native size (analysis still runs on the copy).
 final class RecordingSink: @unchecked Sendable {
     /// Result of a finished recording.
     struct Summary: Sendable {
@@ -286,9 +298,13 @@ final class RecordingSink: @unchecked Sendable {
 
     /// Frames waiting to be encoded before new frames are dropped.
     static let maxPending = 8
+    /// JPEG quality for full-resolution frames (see the encode-throughput numbers in the PR for the choice).
+    static let fullResolutionQuality = 0.8
 
     let directory: URL
     private let recorder: FrameRecorder
+    /// Whether the session should hand over native-size frames for this recording.
+    let recordsFullResolution: Bool
     private let queue = DispatchQueue(label: "desknotes.recording", qos: .utility)
     private let lock = NSLock()
     private var pending = 0
@@ -299,9 +315,11 @@ final class RecordingSink: @unchecked Sendable {
     private var closed = false
 
     /// Creates the recording directory and its files.
-    init(directory: URL) throws {
+    init(directory: URL, fullResolution: Bool = false) throws {
         self.directory = directory
-        recorder = try FrameRecorder(directory: directory)
+        recordsFullResolution = fullResolution
+        recorder = try FrameRecorder(
+            directory: directory, jpegQuality: fullResolution ? Self.fullResolutionQuality : 0.9)
     }
 
     /// Recording root: `~/Library/Application Support/DeskNotes/Recordings`.
@@ -321,7 +339,7 @@ final class RecordingSink: @unchecked Sendable {
 
     /// Queues one frame (called on the capture queue); drops it if the encoder is too far behind.
     /// Enqueuing happens under the same lock as the `finished` check, so no frame is queued after `finish`.
-    func append(_ frame: FrameInput) {
+    func append(_ frame: FrameInput, fullResolution: BGRAImage? = nil) {
         lock.withLock {
             guard !finished else { return }
             guard pending < Self.maxPending else {
@@ -330,7 +348,7 @@ final class RecordingSink: @unchecked Sendable {
             }
             pending += 1
             queue.async { [self] in
-                let ok = (try? recorder.append(frame)) != nil
+                let ok = (try? recorder.append(frame, fullResolution: fullResolution)) != nil
                 lock.withLock {
                     pending -= 1
                     if ok { written += 1 } else { dropped += 1 }

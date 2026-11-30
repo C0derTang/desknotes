@@ -31,6 +31,13 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(showCameraPreview, forKey: "DeskNotes.showCameraPreview")
         }
     }
+    /// Whether recordings keep the camera's full-resolution frames (persisted). Tracking still runs on the analysis copy.
+    @Published var recordFullResolution =
+        UserDefaults.standard.object(forKey: "DeskNotes.recordFullResolution")
+        as? Bool ?? true
+    {
+        didSet { UserDefaults.standard.set(recordFullResolution, forKey: "DeskNotes.recordFullResolution") }
+    }
     @Published var showDebugOverlay = UserDefaults.standard.bool(forKey: "DeskNotes.showDebugOverlay") {
         didSet { UserDefaults.standard.set(showDebugOverlay, forKey: "DeskNotes.showDebugOverlay") }
     }
@@ -435,7 +442,7 @@ final class AppModel: ObservableObject {
         }
         do {
             let directory = try RecordingSink.newRecordingDirectory()
-            let sink = try RecordingSink(directory: directory)
+            let sink = try RecordingSink(directory: directory, fullResolution: recordFullResolution)
             try? calibration.encoded().write(to: directory.appendingPathComponent("calibration.json"))
             controller.startRecording(sink)
             isRecording = true

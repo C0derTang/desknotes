@@ -96,6 +96,8 @@ struct SettingsView: View {
                 .font(.caption).foregroundStyle(.secondary)
             }
             Section("Recording") {
+                Toggle("Record full-resolution frames", isOn: $model.recordFullResolution)
+                    .disabled(model.isRecording)
                 Button(
                     model.isRecording ? "Stop Recording" : "Record Frames",
                     systemImage: model.isRecording ? "stop.circle.fill" : "record.circle"
