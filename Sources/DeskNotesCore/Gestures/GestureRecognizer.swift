@@ -175,7 +175,8 @@ public struct GestureRecognizer: GestureRecognizing {
         public var nominalFrameInterval: Double = 1.0 / 30
         /// The outlier gate widens by half its size per frame since the last accepted one, up to this many frames.
         public var maxGateFrames: Double = 3
-        /// Pointer selection (which tip a one-finger hand pans with); keep in sync with the role classifier's.
+        /// Pose thresholds (a one-finger pose's fingertip distances are no zoom reference); keep in sync with the role
+        /// classifier's.
         public var pointing = PointingClassifier.Parameters()
         /// Weight of the newest measurement in the smoothed hand scale.
         public var scaleSmoothing: Double = 0.2
@@ -405,8 +406,11 @@ public struct GestureRecognizer: GestureRecognizing {
                 return []
             }
         }
+        // An idle hand only counts when its index tip is reported (a lost fingertip is a dropout, whatever the role).
+        let indexHands = frame.hands.indices.filter { frame.hands[$0].point(.indexTip) != nil }
         let handIdle =
-            tips.isEmpty && !frame.hands.isEmpty && !roles.contains { if case .pointing = $0 { true } else { false } }
+            tips.isEmpty && !indexHands.isEmpty
+            && !indexHands.contains { if $0 < roles.count, case .pointing = roles[$0] { true } else { false } }
         return handleMiss(mode: mode, handIdle: handIdle)
     }
 
@@ -625,7 +629,7 @@ public struct GestureRecognizer: GestureRecognizing {
         let hand = frame.hands[0]
         let size = frame.image.size
         if let tip = HandMetrics.pixel(.indexTip, hand, size) {
-            updateTipJitter(tip, at: t, scale: PointingClassifier.knuckleWidth(hand, imageSize: size) ?? lastScale)
+            updateTipJitter(tip, at: t, scale: PointingClassifier.pointingScale(hand, imageSize: size) ?? lastScale)
             lone.tips.append((t, tip))
             if lone.tips.count > keep { lone.tips.removeFirst(lone.tips.count - keep) }
         }
@@ -1042,7 +1046,7 @@ public struct GestureRecognizer: GestureRecognizing {
     }
 
     /// Fingertips (pixel space) of all pointing hands, ordered by hand then finger, with the hands' mean scale
-    /// (knuckle width) when measurable. One-finger hands contribute their leading tip (see `PointingClassifier`).
+    /// (knuckle width) when measurable. One-finger hands contribute their index tip (see `PointingClassifier`).
     private func pointerTips(_ frame: FrameInput, roles: [HandRole]) -> Pointers {
         var out = Pointers()
         var scaleSum = 0.0
@@ -1055,7 +1059,7 @@ public struct GestureRecognizer: GestureRecognizing {
             guard !tips.isEmpty else { continue }
             out.tips += tips
             out.handCount += 1
-            if let scale = PointingClassifier.knuckleWidth(frame.hands[i], imageSize: size) {
+            if let scale = PointingClassifier.pointingScale(frame.hands[i], imageSize: size) {
                 scaleSum += scale
                 scaleCount += 1
             }
