@@ -150,6 +150,8 @@ public struct SceneSpec: Sendable {
     /// Extra skin capsules drawn (and shadowed) with the hands, under the pen: pixel-space segments with a radius in
     /// pixels (e.g. a middle finger the pen rests on).
     public var extraSkin: [(a: Vec2, b: Vec2, radius: Double)]
+    /// Opacity of the ink strokes (0.92 = the usual pen; lower for faint ink).
+    public var inkOpacity: Float = 0.92
 
     /// Creates a scene; defaults to an empty 960×720 wood desk under the default light.
     public init(

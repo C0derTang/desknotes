@@ -53,12 +53,15 @@ public enum InkCaptureScenario {
     /// with the hands gone. `slide` is the page offset in pixels reached by the end of the writing (eased in over the
     /// script); `nudge` is a further offset added at fraction `nudgeAt` of the script over `nudgeFrames` frames (the
     /// page knocked by the hand), taken back `returnAfter` frames later when set; `wobble` adds a square wave of that
-    /// amplitude flipping sign every `wobblePeriod` frames over the script (the page rocking). With `writes` false the pen goes through the same motions without leaving ink (`newInk`
-    /// still holds the word, as the area reference).
+    /// amplitude flipping sign every `wobblePeriod` frames over the script (the page rocking). With `writes` false the
+    /// pen goes through the same motions without leaving ink (`newInk` still holds the word, as the area reference).
+    /// `inkOpacity` makes all ink fainter; with `coverFrames` the pen is put away after the word and another hand rests
+    /// over its last letters for that many frames before the tail.
     public static func scene(
         seed: UInt64, slide: Vec2 = .zero, nudge: Vec2 = .zero, nudgeFrames: Int = 1, nudgeAt: Double = 0.5,
         returnAfter: Int? = nil, wobble: Vec2 = .zero, wobblePeriod: Int = 4, writes: Bool = true,
-        strokeLimit: Int = .max, leadFrames: Int = 10, tailFrames: Int = 24
+        strokeLimit: Int = .max, leadFrames: Int = 10, tailFrames: Int = 24, inkOpacity: Float = 0.92,
+        coverFrames: Int = 0
     ) -> Scene {
         let size = Vec2(Double(Scenarios.frameSize.width), Double(Scenarios.frameSize.height))
         let strokes = Array(strokesPx.prefix(max(strokeLimit, 1))).map { $0.map { $0 / size } }
@@ -100,6 +103,18 @@ public enum InkCaptureScenario {
         var done = script[script.count - 1].spec
         done.pen = nil
         done.hands = []
+        if coverFrames > 0 {
+            let at = (strokesPx[strokesPx.count - 2][0] + Vec2(14, 18)) / size
+            let cover = SyntheticHand.placement(
+                pose: .fist, joint: .middleMCP, at: at, rotation: -Double.pi / 2, scale: Scenarios.handScale,
+                imageSize: size)
+            for k in 0..<coverFrames {
+                var spec = done
+                spec.hands = [cover]
+                spec.seed = done.seed &+ UInt64(8000 + k)
+                frames.append(ScenarioFrame(timestamp: 0, spec: spec))
+            }
+        }
         for k in 0..<tailFrames {
             var spec = done
             spec.seed = done.seed &+ UInt64(9000 + k)
@@ -111,6 +126,7 @@ public enum InkCaptureScenario {
             frames[i].timestamp = Double(i) / 30
             frames[i].spec.desk = .linedPaper(seed: seed, marginX: 170)
             frames[i].spec.inkStrokes = old + (writes ? frames[i].spec.inkStrokes : [])
+            frames[i].spec.inkOpacity = inkOpacity
             let progress = min(max(Double(i - scriptStart) / Double(max(scriptCount - 1, 1)), 0), 1)
             let eased = progress * progress * (3 - 2 * progress)
             var knocked = min(max(Double(i - nudgeStart + 1) / Double(max(nudgeFrames, 1)), 0), 1)
@@ -226,7 +242,8 @@ public enum InkCaptureScenario {
             let down = scene.penTouching && dropDown == 0
             dropTip = max(dropTip - 1, 0)
             dropDown = max(dropDown - 1, 0)
-            let hand = scene.hands.isEmpty ? nil : 0
+            // No pen in the scene: no pen hand either (another hand resting on the page is not the pen's).
+            let hand = scene.hands.isEmpty || scene.trueTip == nil ? nil : 0
             out.append(InkCapturePen(tip: tip, handIndex: hand, down: down, probability: down ? 0.9 : 0.1))
         }
         return out

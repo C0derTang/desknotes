@@ -257,6 +257,31 @@ private struct NoGestures: GestureRecognizing {
                 }
             }
         }
+
+        /// Release only: after the word the pen is put away and another hand rests over its last letters for 120
+        /// frames (4 s, far longer than the ink-delay window counts) before leaving: the ink it uncovers still counts
+        /// as fresh (hidden frames are not readings), so the word stays as whole as without the hand.
+        @Test func keepsInkUncoveredLate() throws {
+            let r = Scenes.render(InkCaptureScenario.scene(seed: 1, coverFrames: 120))
+            let s = score(capture(r).capture, r)
+            let plain = score(capture(Scenes.still).capture, Scenes.still)
+            report("hand over the last letters for 120 frames", s)
+            let loss = plain.iou - s.iou
+            #expect(s.iou >= 0.7)
+            #expect(loss < 0.02)
+            #expect(s.falseShare < 0.05)
+        }
+
+        /// Release only: faint ink (opacity 0.5 instead of 0.92: a light pen, a half-blurred stroke) is still mostly
+        /// captured, and nothing else is.
+        @Test func capturesFaintInk() throws {
+            let r = Scenes.render(InkCaptureScenario.scene(seed: 2, inkOpacity: 0.5))
+            let s = score(capture(r).capture, r)
+            report("faint ink (opacity 0.5)", s)
+            #expect(s.iou >= 0.45)
+            #expect(s.falseShare < 0.05)
+            #expect(s.falseOnOldInk <= s.truePixels / 50)
+        }
     #endif
 
     /// Without a tip track nothing is captured: ink appearing where the pen never went is not writing.

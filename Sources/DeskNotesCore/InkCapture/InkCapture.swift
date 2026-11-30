@@ -37,12 +37,15 @@ public struct InkCapturePen: Sendable, Equatable {
 ///
 /// The tracked stroke is too coarse for small handwriting, but the pen leaves real ink. Ink capture keeps a raster
 /// (`rasterWidth × rasterHeight` over desk space [0, 1]²) in *page coordinates*: desk space as the page lay when it was
-/// first seen. The page slides and gets knocked under the hand, so a sub-pixel page *drift* is tracked on every frame
-/// before its tiles are judged (see `align`): the page's frozen structure (rules, margin, holes, old and captured ink)
-/// is matched with the frame on log luma (shadows and exposure scale luma, so they cancel), away from hands, the pen
-/// and the fresh ink around it — a coarse search finds knocks of up to ±`alignSearch` pixels (applied once confirmed
-/// by several frames), smoothed Lucas–Kanade steps follow slow creep along the directions the page constrains. While
-/// the page jumps, readings do not count toward new ink. Per page pixel:
+/// first seen. The page slides, gets knocked, bends and turns a little under the hand, so it is registered on every
+/// frame before its tiles are judged (see `align`): the page's frozen structure (rules, margin, holes, old and captured
+/// ink) is matched with the frame on log luma (shadows and exposure scale luma, so they cancel), away from hands, the
+/// pen and the fresh ink around it. Smoothed Lucas–Kanade steps follow slow creep (a sub-pixel page *drift*); a coarse
+/// search finds knocks of up to ±`alignSearch` pixels, applied once several frames agree on one unique target in a
+/// basin of its own; a frame whose own fine step is long (the page rocking, or a slide the drift lags) is judged on
+/// that step when the left and right halves of the page agree on it, else each half on its own step when they are close
+/// (the page bends). When registration is uncertain — a knock not yet confirmed, a sudden mismatch off any basin,
+/// halves far apart — the frame is not judged: a skipped frame is cheap, false ink is permanent. Per page pixel:
 /// - a *reference* of the page (luma) as last seen, refreshed wherever the pixel is visible: it brightens on any
 ///   reading (something dark moved off) but darkens only on clean ones, so faint, blurred or half-covered ink never
 ///   fades into it;
@@ -62,12 +65,15 @@ public struct InkCapturePen: Sendable, Equatable {
 /// joints), the pen (a capsule from the tip to past the grip) or the nib (a disc around the tip) are not judged, nor
 /// are pixels whose ridge test would read a covered side.
 ///
-/// A pixel showing new ink on `confirmReadings` frames at least `confirmDistance` from the pen (near it the nib, its
-/// cone and its shadow's apex are thin dark lines too), without a clean reading in between, is *decided*: when the pen
-/// visited it after (or at most `visitGraceFrames` before) its last clean reading, it is captured — and stays: ink
-/// never disappears; its opacity comes from how dark it got. Otherwise, once `visitWaitFrames` pass without such a
-/// visit, the dark line is old (a mark uncovered after being hidden since before the pen came, a never-seen page) and
-/// goes into the reference.
+/// A pixel showing new ink on `confirmReadings` readings at least `confirmDistance` from the pen (near it the nib, its
+/// cone and its shadow's apex are thin dark lines too), without a clean reading or two other readings in a row in
+/// between, is *decided*: when the pen visited it after (or at most `visitGraceFrames` before) its last clean reading,
+/// and it first showed dark within `maxInkDelayReadings` judged readings after that visit (a line that appears only
+/// after the pixel was read quiet several times since the pen left is the page seen misaligned, not writing; frames it
+/// is hidden or not judged do not count), it is captured —
+/// and stays: ink never disappears; its opacity comes from how dark it got. Otherwise, once `visitWaitFrames` pass
+/// without such a visit, the dark line is old (a mark uncovered after being hidden since before the pen came, a
+/// never-seen page) and goes into the reference.
 ///
 /// Work is per square tile (`tileSize` raster pixels): every frame, the tiles touching the visit corridor around the
 /// pen; a budget of tiles the pen visited recently (`retainFrames`), round-robin, so ink revealed when the hand moves
@@ -75,9 +81,9 @@ public struct InkCapturePen: Sendable, Equatable {
 /// undecided new ink on blank page are also read every few frames (`pendingInterval`): readings near the pen do not
 /// count, so without them fresh ink would wait for the round-robin and a stray clean
 /// reading in between would undo it. Those extra readings only advance new ink on blank page (no dark reference
-/// structure nearby) and reset runs; they leave clean times, the reference and the alignment structure alone. Storage (about
-/// 21 bytes per raster pixel) is allocated once; per frame only those tiles are sampled (bilinear, through the desk
-/// mapping). Pure and deterministic.
+/// structure nearby) and end runs; they leave clean times, the reference and the alignment structure alone. Storage
+/// (about 24 bytes per raster pixel) is allocated once; per frame only those tiles are sampled (bilinear, through the
+/// desk mapping). Pure and deterministic.
 public struct InkCapture: Sendable {
     /// Tunables. Distances marked "× palm" scale with the pen hand's palm size (image pixels); raster distances are
     /// page-raster pixels.
@@ -123,6 +129,9 @@ public struct InkCapture: Sendable {
         public var visitWaitFrames = 45
         /// A visit up to this many frames before the last clean reading still counts.
         public var visitGraceFrames = 30
+        /// ... and new ink must first show at most this many of the pixel's judged readings after the visit (frames
+        /// the pixel is hidden or not judged do not count).
+        public var maxInkDelayReadings = 8
         /// Consecutive visits up to this many frames and this far apart (× palm) are joined by a corridor segment.
         public var maxVisitGapFrames = 6
         public var maxVisitJump = 0.5
@@ -140,18 +149,18 @@ public struct InkCapture: Sendable {
         /// linearly to `maxSpread` times their size over `spreadFrames` frames (the estimate drifts off the pen).
         public var maxSpread = 2.0
         public var spreadFrames = 30
-        /// Page drift tracking (`alignSearch` 0 disables it), on every frame before its tiles are judged: an integer
-        /// search within ±`alignSearch` raster pixels of the last drift (coarse to fine, steps of 4, 2, 1), kept as a
-        /// jump when at least 2 pixels and its robust cost is at least `alignHysteresis` (relative) and `minJumpGain`
-        /// per point below no change's, then `alignIterations` Lucas–Kanade
-        /// steps (see `align`). A direction counts with an eigenvalue of at least `minAlignEigen` per point; frames with
-        /// fewer than `minAlignPoints` points keep the drift.
-        public var alignSearch = 12
+        /// Page registration (`alignSearch` 0 disables it), on every frame before its tiles are judged (see `align`):
+        /// `alignIterations` Lucas–Kanade steps, and on a sudden mismatch a search within ±`alignSearch` raster pixels
+        /// (steps of 4, then 2 and 1 around several of the cheapest), whose shifts of at least 2 pixels and at least
+        /// `alignHysteresis` (relative) and `minJumpGain` per point cheaper than the fine step's cost are jump
+        /// candidates. A direction counts with an eigenvalue of at least `minAlignEigen` per point; frames with fewer
+        /// than `minAlignPoints` points keep the drift.
+        public var alignSearch = 20
         public var alignHysteresis: Float = 0.25
         /// ... and at least this much cheaper per alignment point.
         public var minJumpGain: Float = 0.0005
         public var alignIterations = 3
-        /// Fraction of the refined shift applied when there was no coarse jump (smooths fine-tracking noise).
+        /// Fraction of the refined shift applied when there was no jump (smooths fine-tracking noise).
         public var fineGain = 0.15
         public var minAlignEigen = 0.0002
         public var minAlignPoints = 60
@@ -160,7 +169,7 @@ public struct InkCapture: Sendable {
         public var minAlignGradient: Float = 0.01
         /// When a jump is applied, or the drift moves more than `settleStep` raster pixels in a frame, new-ink readings
         /// are not counted (nor pixels decided) on that frame and the next `settleFrames` (the frame and the page may
-        /// be misaligned); nor on a frame that found a jump not yet confirmed.
+        /// be misaligned); nor on a frame whose registration is uncertain (see `align`).
         public var settleStep = 0.5
         public var settleFrames = 3
         /// Frame samples within this (× palm) of a hand or the pen are not used for alignment.
@@ -199,6 +208,12 @@ public struct InkCapture: Sendable {
         var structure: UInt8 = 0
         /// Captured as the rim of neighboring ink (rims do not grow further).
         var rim = false
+        /// Judged readings without new ink since the pen's last visit, and their count when the current dark spell
+        /// began (see `maxInkDelayReadings`).
+        var quiet: UInt8 = 0
+        var late: UInt8 = 0
+        /// Readings neither new nor clean in a row within the current run.
+        var misses: UInt8 = 0
     }
 
     public let configuration: Configuration
@@ -226,12 +241,50 @@ public struct InkCapture: Sendable {
     private var pendingCursor = 0
     /// Page drift, page → desk raster pixels.
     var pageDrift = Vec2.zero
-    /// Recent alignment cost per point at no change (see `align`).
+    /// This frame's own fine step, when it is used instead of the smoothed drift, whether it is sure, and the drift it
+    /// was measured from (see `align`).
+    var frameShift = Vec2.zero
+    var frameSure = true
+    var priorDrift = Vec2.zero
+    /// The two halves' own steps (left and right of page raster x `splitX`) for a frame whose step is not sure, when
+    /// usable (`halves`).
+    var halves = false
+    var splitX = 0.0
+    var halfLeft = Vec2.zero
+    var halfRight = Vec2.zero
+    /// Recent frames' cost curvature excess (see `basinShare`).
+    var recentCurvature: [Double] = []
+    /// A doubt about the registration (see `align`): the cost level from before it, whether a frame supported it,
+    /// in-basin time seen since, the two halves' cost at their own steps, and which registrations fit this frame.
+    var doubtLevel: Float?
+    var doubtSupported = false
+    var calmTime = 0.0
+    var halvesCost: Float = .infinity
+    var doubting = false
+    var smoothFits = true
+    var ownFits = true
+    var halvesFit = true
+    /// Recent alignment cost per point of the best alignment found (see `align`).
     var stillLevel: Float = 0.001
-    /// Recent frames' coarse jump targets (absolute drift).
-    var jumpCandidates: [(frame: Int32, target: Vec2)] = []
-    /// Frame the pending jump was found on (that frame is not judged: it may be misaligned).
-    var pendingJumpFrame = InkCapture.unknown
+    /// The last aligned frame's timestamp, its step from the one before (see `referenceStep`) and the sum of the steps.
+    var alignTime: Double?
+    var frameStep = 1.0 / 30
+    var alignClock = 0.0
+    /// Time since a frame last had enough points to check the registration (see `maxCarry`).
+    var carriedTime = 0.0
+    /// Time since a frame was last judged (see `maxUnjudged`).
+    var unjudgedTime = 0.0
+    /// The recent cost level from before a mismatch was accepted as the norm (see `maxUnjudged`).
+    var acceptedLevel: Float?
+    /// The first of this frame's blocks that anchor tiles gave (see `anchorTiles`), and its points off captured ink.
+    var firstAnchorBlock = Int.max
+    var structurePoints = 0
+    /// What each tile's structure said about x when it was last gathered (see `anchorTiles`).
+    var tileXEvidence: [Float] = []
+    /// Whether this frame dropped a candidate flat along x (see `jumpVotes`).
+    var flatDropped = false
+    /// Recent frames' jump candidates.
+    var recentJumps: [JumpCandidate] = []
     /// Readings do not count toward new ink until after this frame (the page just moved).
     var unsettledUntil = InkCapture.unknown
     /// Alignment points of the current frame (structure-of-arrays scratch).
@@ -299,13 +352,14 @@ public struct InkCapture: Sendable {
         let confirmRadius = max(c.confirmDistance * spread * palm, c.minConfirmDistance) * scale
         let visitRadius = max(c.visitRadius * spread * palm, c.minVisitRadius) * scale
 
-        // Tiles (chosen around the pen on the page as of the last frame), then this frame's page drift.
+        // Tiles (chosen around the pen on the page as of the last frame), then this frame's page registration.
         let tilesToProcess = chooseTiles(pen: penDesk.map { $0 - pageDrift }, radius: visitRadius, now: now)
-        let moved = align(
+        let alignment = align(
             tiles: tilesToProcess, frame: frame, mapping: mapping,
             nearOccluders: occluders.grown(by: c.alignClearance * palm), pen: penDesk.map { $0 - pageDrift },
             freshRadius: confirmRadius)
-        if moved { unsettledUntil = now + Int32(c.settleFrames) }
+        unjudgedTime = alignment.judge && registrationFits ? 0 : unjudgedTime + frameStep
+        if alignment.settle { unsettledUntil = now + Int32(c.settleFrames) }
         // The pen's position on the page.
         let penPage = penDesk.map { $0 - pageDrift }
 
@@ -329,12 +383,22 @@ public struct InkCapture: Sendable {
         var credits: [Int: Int] = [:]
         let context = TileContext(
             frame: frame, mapping: mapping, occluders: occluders, now: now, pen: penPage, confirmRadius: confirmRadius,
-            judging: now > unsettledUntil && pendingJumpFrame != now)
+            judging: now > unsettledUntil && alignment.judge)
         let pending = pendingTiles(excluding: tilesToProcess, now: now)
-        for t in tilesToProcess where processTile(t, context, credits: &credits) { tiles.append(tileContents(t)) }
+        for t in tilesToProcess {
+            let r = tileRegistration(t)
+            if processTile(t, context, drift: r.drift, judge: r.judge, credits: &credits) {
+                tiles.append(tileContents(t))
+            }
+        }
         var pendingContext = context
         pendingContext.extraReading = true
-        for t in pending where processTile(t, pendingContext, credits: &credits) { tiles.append(tileContents(t)) }
+        for t in pending {
+            let r = tileRegistration(t)
+            if processTile(t, pendingContext, drift: r.drift, judge: r.judge, credits: &credits) {
+                tiles.append(tileContents(t))
+            }
+        }
         guard !tiles.isEmpty || !credits.isEmpty else { return nil }
         return CapturedInkUpdate(
             rasterWidth: rasterW, rasterHeight: rasterH, tiles: tiles, strokeCredits: credits)
@@ -367,6 +431,7 @@ public struct InkCapture: Sendable {
         tileVisit = [Int32](repeating: Self.unknown, count: tiles)
         tilePending = [Int32](repeating: Self.unknown, count: tiles)
         tilePendingRead = [Int32](repeating: Self.unknown, count: tiles)
+        tileXEvidence = [Float](repeating: 0, count: tiles)
         strokeRing = [Int32](repeating: -1, count: Self.strokeRingSize)
         strokeRingFrame = [Int32](repeating: Self.unknown, count: Self.strokeRingSize)
         let side = c.tileSize + 2 * (c.ridgeDistance + c.slack)
@@ -554,6 +619,7 @@ public struct InkCapture: Sendable {
                     let t = l2 > 1e-12 ? min(max((p - a).dot(ab) / l2, 0), 1) : 0
                     guard (p - (a + ab * t)).lengthSquared <= r2 else { continue }
                     px[y * w + x].visit = now
+                    px[y * w + x].quiet = 0
                 }
             }
         }

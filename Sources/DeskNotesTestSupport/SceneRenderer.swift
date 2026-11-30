@@ -33,7 +33,7 @@ public enum SceneRenderer {
                 mask.addCapsule(pts[i - 1], pts[i], ra: inkRadius, rb: inkRadius, softA: 0.5, softB: 0.5)
             }
         }
-        mask.blend(into: canvas, color: inkColor, alpha: 0.92)
+        mask.blend(into: canvas, color: inkColor, alpha: spec.inkOpacity)
         mask.clear()
 
         // Shadows.
