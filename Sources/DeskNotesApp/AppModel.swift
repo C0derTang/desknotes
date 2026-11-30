@@ -436,7 +436,8 @@ final class AppModel: ObservableObject {
             recordingMessage = "Finishing recording…"
             controller.stopRecording { [weak self] summary in
                 self?.recordingMessage =
-                    "Saved \(summary.written) frames (\(summary.dropped) dropped) to \(summary.directory.path)"
+                    "Saved \(summary.written) frames (\(summary.dropped) dropped by the recorder, "
+                    + "\(summary.missing) missing by timestamps) to \(summary.directory.path)"
             }
             return
         }

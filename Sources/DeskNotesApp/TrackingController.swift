@@ -197,12 +197,13 @@ final class TrackingController: @unchecked Sendable {
         processQueue.async { [self] in
             lock.withLock { queuedFrames -= 1 }
             process(
-                frame, fullResolution: fullResolution, cameraFPS: cameraFPS, deliveredGeneration: deliveredGeneration)
+                frame, fullResolution: fullResolution, isCamera: source == .camera, cameraFPS: cameraFPS,
+                deliveredGeneration: deliveredGeneration)
         }
     }
 
     private func process(
-        _ frame: FrameInput, fullResolution: BGRAImage?, cameraFPS: Double, deliveredGeneration: Int
+        _ frame: FrameInput, fullResolution: BGRAImage?, isCamera: Bool, cameraFPS: Double, deliveredGeneration: Int
     ) {
         let state = lock.withLock { () -> (FrameState)? in
             guard accepting, generation == deliveredGeneration else { return nil }
@@ -243,7 +244,7 @@ final class TrackingController: @unchecked Sendable {
         }
         engine.externalPenDown = penDown
 
-        sink?.append(frame, fullResolution: fullResolution)
+        sink?.append(frame, fullResolution: fullResolution, isCamera: isCamera)
         let output = engine.process(frame)
         if engineWasReset { captureSession += 1 }
         var strokeOrdinals: [Int] = []
@@ -293,13 +294,15 @@ final class RecordingSink: @unchecked Sendable {
     struct Summary: Sendable {
         var directory: URL
         var written: Int
+        /// Frames the recorder rejected (backlog, encode failure, or no native copy in a full-resolution recording).
         var dropped: Int
+        /// Frames missing between the written frames' timestamps (dropped ones, frames rejected before the recorder,
+        /// frames the camera discarded).
+        var missing: Int
     }
 
     /// Frames waiting to be encoded before new frames are dropped.
     static let maxPending = 8
-    /// JPEG quality for full-resolution frames (see the encode-throughput numbers in the PR for the choice).
-    static let fullResolutionQuality = 0.8
 
     let directory: URL
     private let recorder: FrameRecorder
@@ -310,6 +313,7 @@ final class RecordingSink: @unchecked Sendable {
     private var pending = 0
     private var written = 0
     private var dropped = 0
+    private var timestamps: [TimeInterval] = []
     private var finished = false
     /// Recording queue only.
     private var closed = false
@@ -318,8 +322,7 @@ final class RecordingSink: @unchecked Sendable {
     init(directory: URL, fullResolution: Bool = false) throws {
         self.directory = directory
         recordsFullResolution = fullResolution
-        recorder = try FrameRecorder(
-            directory: directory, jpegQuality: fullResolution ? Self.fullResolutionQuality : 0.9)
+        recorder = try FrameRecorder(directory: directory, fullResolution: fullResolution)
     }
 
     /// Recording root: `~/Library/Application Support/DeskNotes/Recordings`.
@@ -339,7 +342,7 @@ final class RecordingSink: @unchecked Sendable {
 
     /// Queues one frame (called on the capture queue); drops it if the encoder is too far behind.
     /// Enqueuing happens under the same lock as the `finished` check, so no frame is queued after `finish`.
-    func append(_ frame: FrameInput, fullResolution: BGRAImage? = nil) {
+    func append(_ frame: FrameInput, fullResolution: BGRAImage? = nil, isCamera: Bool = true) {
         lock.withLock {
             guard !finished else { return }
             guard pending < Self.maxPending else {
@@ -348,10 +351,16 @@ final class RecordingSink: @unchecked Sendable {
             }
             pending += 1
             queue.async { [self] in
-                let ok = (try? recorder.append(frame, fullResolution: fullResolution)) != nil
+                let result = try? recorder.append(frame, fullResolution: fullResolution, cameraSource: isCamera)
                 lock.withLock {
                     pending -= 1
-                    if ok { written += 1 } else { dropped += 1 }
+                    switch result {
+                    case .written:
+                        written += 1
+                        timestamps.append(frame.timestamp)
+                    case .skippedAwaitingFirstNativeFrame: break
+                    case .dropped, nil: dropped += 1
+                    }
                 }
             }
         }
@@ -386,6 +395,10 @@ final class RecordingSink: @unchecked Sendable {
             try? recorder.finish()
             closed = true
         }
-        return lock.withLock { Summary(directory: directory, written: written, dropped: dropped) }
+        return lock.withLock {
+            Summary(
+                directory: directory, written: written, dropped: dropped,
+                missing: RecordingGaps.missingFrames(timestamps: timestamps))
+        }
     }
 }
